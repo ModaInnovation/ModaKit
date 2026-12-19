@@ -1,0 +1,54 @@
+// swift-tools-version: 6.0
+import Foundation
+import PackageDescription
+
+let sparkle: Target
+if let archive = ProcessInfo.processInfo.environment["MODA_SPARKLE_ARCHIVE"], !archive.isEmpty {
+    sparkle = .binaryTarget(name: "Sparkle", path: archive)
+} else {
+    sparkle = .binaryTarget(
+        name: "Sparkle",
+        url: "https://github.com/sparkle-project/Sparkle/releases/download/2.11.0/Sparkle-for-Swift-Package-Manager.zip",
+        checksum: "f5328479d1cc4474e22ee872b4bba05f1db736490aedf9edfa50cf07f98a6c15"
+    )
+}
+
+let package = Package(
+    name: "ModaKit",
+    defaultLocalization: "en",
+    platforms: [.macOS(.v15)],
+    products: [
+        .library(name: "ModaDesign", targets: ["ModaDesign"]),
+        .library(name: "ModaAppCore", targets: ["ModaAppCore"]),
+        .library(name: "ModaUpdate", targets: ["ModaUpdate"]),
+    ],
+    targets: [
+        sparkle,
+        .target(
+            name: "ModaDesign",
+            resources: [
+                .process("Resources"),
+            ]
+        ),
+        .target(
+            name: "ModaAppCore"
+        ),
+        .target(
+            name: "ModaUpdate",
+            dependencies: ["ModaDesign", "ModaAppCore", "Sparkle"]
+        ),
+        .testTarget(
+            name: "ModaDesignTests",
+            dependencies: ["ModaDesign"]
+        ),
+        .testTarget(
+            name: "ModaAppCoreTests",
+            dependencies: ["ModaAppCore"]
+        ),
+        .testTarget(
+            name: "ModaUpdateTests",
+            dependencies: ["ModaUpdate"]
+        ),
+    ],
+    swiftLanguageModes: [.v5]
+)

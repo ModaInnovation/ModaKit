@@ -171,8 +171,18 @@ public struct ShortcutRecorder: View {
             managedRevision &+= 1
         }
         .onDisappear {
-            if case .standalone = mode {
-                stopStandaloneRecording(clearError: false)
+            handleDisappear()
+        }
+    }
+
+    @MainActor
+    internal func handleDisappear() {
+        switch mode {
+        case .standalone:
+            stopStandaloneRecording(clearError: false)
+        case .managed(_, _, let isRecording, _, let cancel, _, _, _):
+            if isRecording() {
+                cancel()
             }
         }
     }

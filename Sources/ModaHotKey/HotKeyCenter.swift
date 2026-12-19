@@ -45,6 +45,27 @@ public final class CarbonHotKeyBackend: HotKeyRegistrationBackend {
         }
     }
 
+    private struct CleanupTransfer: @unchecked Sendable {
+        let handler: EventHandlerRef?
+        let hotKeys: [EventHotKeyRef]
+        let callbackBox: CallbackBox?
+
+        var isEmpty: Bool {
+            handler == nil && hotKeys.isEmpty && callbackBox == nil
+        }
+
+        func performOnMainThread() {
+            if let handler {
+                RemoveEventHandler(handler)
+            }
+            for ref in hotKeys {
+                UnregisterEventHotKey(ref)
+            }
+            callbackBox?.onHotKey = nil
+            withExtendedLifetime(callbackBox) {}
+        }
+    }
+
     public let signature: OSType
     private var handler: EventHandlerRef?
     private var callbackBox: CallbackBox?
@@ -56,7 +77,15 @@ public final class CarbonHotKeyBackend: HotKeyRegistrationBackend {
     }
 
     deinit {
-        tearDownUnsafe()
+        let transfer = takeCleanupTransfer()
+        guard !transfer.isEmpty else { return }
+        if Thread.isMainThread {
+            transfer.performOnMainThread()
+        } else {
+            DispatchQueue.main.async {
+                transfer.performOnMainThread()
+            }
+        }
     }
 
     @MainActor
@@ -106,7 +135,8 @@ public final class CarbonHotKeyBackend: HotKeyRegistrationBackend {
 
     @MainActor
     public func removeHandler() {
-        tearDownUnsafe()
+        let transfer = takeCleanupTransfer()
+        transfer.performOnMainThread()
     }
 
     @MainActor
@@ -141,22 +171,26 @@ public final class CarbonHotKeyBackend: HotKeyRegistrationBackend {
         UnregisterEventHotKey(ref)
     }
 
-    private func tearDownUnsafe() {
-        callbackBox?.onHotKey = nil
-        for ref in hotKeys.values {
-            UnregisterEventHotKey(ref)
-        }
+    private func takeCleanupTransfer() -> CleanupTransfer {
+        let transfer = CleanupTransfer(
+            handler: handler,
+            hotKeys: Array(hotKeys.values),
+            callbackBox: callbackBox
+        )
+        handler = nil
         hotKeys.removeAll()
-        if let handler {
-            RemoveEventHandler(handler)
-            self.handler = nil
-        }
         callbackBox = nil
+        return transfer
     }
 }
 
 internal final class LocalKeyEventMonitor {
     private var token: Any?
+
+    @MainActor
+    var isActive: Bool {
+        token != nil
+    }
 
     @MainActor
     func start(handler: @escaping @MainActor (NSEvent) -> NSEvent?) {
@@ -208,6 +242,10 @@ public final class HotKeyCenter<Action: HotKeyAction>: ObservableObject {
     private var registrations: [UInt32: HotKeyRegistrationToken] = [:]
     private var isStarted = false
     private var handlerFailed = false
+
+    internal var isMonitoringLocalEvents: Bool {
+        monitor.isActive
+    }
 
     public init(
         defaults: UserDefaults = .standard,
@@ -399,11 +437,16 @@ public final class HotKeyCenter<Action: HotKeyAction>: ObservableObject {
         }
         var updated = bindings
         updated[action] = combo
-        return apply(updated)
+        return apply(updated, retrying: action)
     }
 
     @discardableResult
     public func apply(_ updated: [Action: KeyCombo]) -> Bool {
+        apply(updated, retrying: editing)
+    }
+
+    @discardableResult
+    private func apply(_ updated: [Action: KeyCombo], retrying targetAction: Action?) -> Bool {
         if let conflict = firstDuplicateConflict(in: updated) {
             message = HotKeyValidationError.alreadyAssigned(conflict.combo, actionTitle: conflict.other.title)
                 .localizedMessage(in: locale)
@@ -421,7 +464,7 @@ public final class HotKeyCenter<Action: HotKeyAction>: ObservableObject {
         if isStarted {
             var pending: [UInt32: HotKeyRegistrationToken] = [:]
             for (action, combo) in updated where registrations[combo.id] == nil && pending[combo.id] == nil {
-                if bindings[action] == combo && editing != action && !failed.contains(action) && !isActionActive(action) {
+                if bindings[action] == combo && action != targetAction {
                     continue
                 }
                 switch registerCombo(combo) {

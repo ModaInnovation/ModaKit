@@ -345,4 +345,112 @@ struct ModaHotKeyTests {
         #expect(!backend.handlerInstalled)
         #expect(backend.activeRegistrations.isEmpty)
     }
+
+    @Test("Managed ShortcutRecorder cancels active recording and removes local monitor on disappear")
+    @MainActor
+    func managedRecorderCancelsRecordingOnDisappear() {
+        let suiteName = "ModaHotKeyTests.disappear.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let backend = MockHotKeyBackend()
+        let center = HotKeyCenter<SampleAction>(
+            defaults: defaults,
+            storageKey: "shortcuts",
+            locale: makeLocale(.english),
+            backend: backend
+        )
+        var performed: [SampleAction] = []
+        center.perform = { performed.append($0) }
+        center.start()
+
+        let captureRecorder = ShortcutRecorder(action: .capture, center: center)
+        let pauseRecorder = ShortcutRecorder(action: .pause, center: center)
+
+        center.beginRecording(.capture)
+        #expect(center.editing == .capture)
+        #expect(center.isMonitoringLocalEvents)
+
+        // Disappearance of an unrelated row must not cancel `.capture` recording.
+        pauseRecorder.handleDisappear()
+        #expect(center.editing == .capture)
+        #expect(center.isMonitoringLocalEvents)
+
+        // Disappearance of the recording row cancels recording and removes the local monitor.
+        captureRecorder.handleDisappear()
+        #expect(center.editing == nil)
+        #expect(center.message.isEmpty)
+        #expect(!center.isMonitoringLocalEvents)
+
+        // Global hotkey dispatch works normally once recording is cancelled.
+        let captureCombo = SampleAction.capture.defaultCombo!
+        backend.onHotKey?(captureCombo.id)
+        #expect(performed == [.capture])
+
+        center.unregisterAll()
+    }
+
+    @Test("Unchanged failed binding does not block updating unrelated shortcuts while preserving rollback")
+    @MainActor
+    func unchangedFailedBindingDoesNotBlockUnrelatedUpdates() {
+        let suiteName = "ModaHotKeyTests.failedBypass.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let backend = MockHotKeyBackend()
+        let captureDefault = SampleAction.capture.defaultCombo!
+        backend.failingCombos[captureDefault] = OSStatus(-9876)
+
+        let center = HotKeyCenter<SampleAction>(
+            defaults: defaults,
+            storageKey: "shortcuts",
+            locale: makeLocale(.english),
+            backend: backend
+        )
+        center.start()
+
+        #expect(center.failed == [.capture])
+        #expect(Set(backend.activeRegistrations.values) == Set([SampleAction.pause.defaultCombo!, SampleAction.stop.defaultCombo!]))
+
+        // Updating an unrelated action succeeds even though `.capture` remains failed.
+        let newPause = KeyCombo(code: UInt32(kVK_ANSI_U), modifiers: UInt32(controlKey | optionKey), name: "U")
+        #expect(center.assign(newPause, to: .pause))
+        #expect(center.bindings[.pause] == newPause)
+        #expect(center.failed == [.capture])
+        #expect(backend.activeRegistrations.values.contains(newPause))
+
+        // Direct apply() of another unrelated action also succeeds.
+        let newItemA = KeyCombo(code: UInt32(kVK_ANSI_I), modifiers: UInt32(controlKey | optionKey), name: "I")
+        var updated = center.bindings
+        updated[.itemA] = newItemA
+        #expect(center.apply(updated))
+        #expect(center.bindings[.itemA] == newItemA)
+        #expect(center.failed == [.capture])
+
+        // Transactional rollback still triggers when a newly modified combo fails.
+        let nextItemA = KeyCombo(code: UInt32(kVK_ANSI_O), modifiers: UInt32(controlKey | optionKey), name: "O")
+        let blockedItemB = KeyCombo(code: UInt32(kVK_ANSI_L), modifiers: UInt32(controlKey | optionKey), name: "L")
+        backend.failingCombos[blockedItemB] = OSStatus(-9877)
+
+        let bindingsBeforeRollback = center.bindings
+        let activeBeforeRollback = Set(backend.activeRegistrations.values)
+        var badBatch = center.bindings
+        badBatch[.itemA] = nextItemA
+        badBatch[.itemB] = blockedItemB
+        #expect(!center.apply(badBatch))
+        #expect(center.bindings == bindingsBeforeRollback)
+        #expect(Set(backend.activeRegistrations.values) == activeBeforeRollback)
+
+        // Explicitly retrying the failed action reports failure while occupied, then recovers once free.
+        #expect(!center.assign(captureDefault, to: .capture))
+        #expect(center.failed.contains(.capture))
+        #expect(!center.message.isEmpty)
+
+        backend.failingCombos.removeValue(forKey: captureDefault)
+        #expect(center.assign(captureDefault, to: .capture))
+        #expect(center.failed.isEmpty)
+        #expect(backend.activeRegistrations.values.contains(captureDefault))
+
+        center.unregisterAll()
+    }
 }

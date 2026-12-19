@@ -1,0 +1,58 @@
+import AppKit
+import CoreGraphics
+import Foundation
+import ModaAppCore
+
+public enum ScreenCaptureAccess: Sendable {
+    public static let settingsURL = URL(
+        string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+    )!
+
+    public static func preflight() -> Bool {
+        CGPreflightScreenCaptureAccess()
+    }
+
+    @discardableResult
+    public static func request() -> Bool {
+        CGRequestScreenCaptureAccess()
+    }
+
+    @MainActor
+    @discardableResult
+    public static func openSettings(
+        opener: (URL) -> Bool = { NSWorkspace.shared.open($0) }
+    ) -> Bool {
+        opener(settingsURL)
+    }
+
+    @MainActor
+    @discardableResult
+    public static func requestOrOpenSettings(
+        preflight: () -> Bool = preflight,
+        request: () -> Bool = request,
+        opener: (URL) -> Bool = { NSWorkspace.shared.open($0) }
+    ) -> Bool {
+        if preflight() || request() {
+            return true
+        }
+        _ = openSettings(opener: opener)
+        return false
+    }
+
+    public static func paneTitle(in locale: ModaLocale = .shared) -> String {
+        locale.string("屏幕与系统音频录制", "Screen & System Audio Recording")
+    }
+
+    public static func shortPath(in locale: ModaLocale = .shared) -> String {
+        let pane = paneTitle(in: locale)
+        return locale.string("隐私与安全性 → \(pane)", "Privacy & Security → \(pane)")
+    }
+
+    public static func guidance(appName: String, locale: ModaLocale = .shared) -> String {
+        let path = shortPath(in: locale)
+        return locale.string(
+            "在「\(path)」中打开 \(appName)，按系统提示重新打开应用。",
+            "Enable \(appName) in \(path), then reopen the app if prompted."
+        )
+    }
+}

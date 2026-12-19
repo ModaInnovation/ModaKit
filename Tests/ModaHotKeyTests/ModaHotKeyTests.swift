@@ -1,0 +1,348 @@
+import Carbon.HIToolbox
+import Foundation
+import ModaAppCore
+import Testing
+@testable import ModaHotKey
+
+private enum SampleAction: String, CaseIterable, HotKeyAction {
+    case capture
+    case pause
+    case stop
+    case itemA
+    case itemB
+
+    var title: String {
+        switch self {
+        case .capture: "Capture"
+        case .pause: "Pause"
+        case .stop: "Stop"
+        case .itemA: "Item A"
+        case .itemB: "Item B"
+        }
+    }
+
+    var isRecordingOnly: Bool {
+        self == .pause || self == .stop
+    }
+
+    var defaultCombo: KeyCombo? {
+        switch self {
+        case .capture:
+            KeyCombo(code: UInt32(kVK_ANSI_A), modifiers: UInt32(controlKey | optionKey), name: "A")
+        case .pause:
+            KeyCombo(code: UInt32(kVK_ANSI_P), modifiers: UInt32(controlKey | optionKey), name: "P")
+        case .stop:
+            KeyCombo(code: UInt32(kVK_ANSI_S), modifiers: UInt32(controlKey | optionKey), name: "S")
+        case .itemA, .itemB:
+            nil
+        }
+    }
+}
+
+private enum LegacyBarAction: Hashable, Codable, Sendable {
+    case toggle
+    case find
+    case item(String)
+
+    init(from decoder: Decoder) throws {
+        let value = try decoder.singleValueContainer().decode(String.self)
+        switch value {
+        case "toggle": self = .toggle
+        case "find": self = .find
+        default: self = .item(value)
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        switch self {
+        case .toggle: try container.encode("toggle")
+        case .find: try container.encode("find")
+        case .item(let key): try container.encode(key)
+        }
+    }
+}
+
+private final class MockHotKeyBackend: HotKeyRegistrationBackend {
+    var installStatus: OSStatus = noErr
+    var handlerInstalled = false
+    var onHotKey: (@MainActor (UInt32) -> Void)?
+    var reservedCombos: Set<KeyCombo> = []
+    var failingCombos: [KeyCombo: OSStatus] = [:]
+    var activeRegistrations: [HotKeyRegistrationToken: KeyCombo] = [:]
+    var registerCalls: [KeyCombo] = []
+    var unregisterCalls: [HotKeyRegistrationToken] = []
+    private var nextToken: UInt64 = 1
+
+    @MainActor
+    func installHandler(onHotKey: @escaping @MainActor (UInt32) -> Void) -> OSStatus {
+        guard installStatus == noErr else { return installStatus }
+        handlerInstalled = true
+        self.onHotKey = onHotKey
+        return noErr
+    }
+
+    @MainActor
+    func removeHandler() {
+        handlerInstalled = false
+        onHotKey = nil
+    }
+
+    @MainActor
+    func isReservedBySystem(_ combo: KeyCombo) -> Bool {
+        reservedCombos.contains(combo)
+    }
+
+    @MainActor
+    func register(_ combo: KeyCombo) -> Result<HotKeyRegistrationToken, HotKeyFailureReason> {
+        registerCalls.append(combo)
+        if let status = failingCombos[combo] {
+            return .failure(.registrationFailed(status))
+        }
+        let token = HotKeyRegistrationToken(rawValue: nextToken)
+        nextToken += 1
+        activeRegistrations[token] = combo
+        return .success(token)
+    }
+
+    @MainActor
+    func unregister(_ token: HotKeyRegistrationToken) {
+        unregisterCalls.append(token)
+        activeRegistrations.removeValue(forKey: token)
+    }
+}
+
+private func makeLocale(_ language: ModaLanguage) -> ModaLocale {
+    let suiteName = "ModaHotKeyTests.locale.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suiteName)!
+    defaults.set(language.rawValue, forKey: ModaLocale.defaultsKey)
+    return ModaLocale(defaults: defaults, preferredLanguages: { ["en-US"] })
+}
+
+@Suite("ModaHotKey")
+struct ModaHotKeyTests {
+    @Test("Decodes legacy modaBar, modaTile, and modaShot JSON and preserves exact schema on encode")
+    func legacyJSONCompatibility() throws {
+        let ctrlOpt = UInt32(controlKey | optionKey)
+
+        // modaBar format: [Action: KeyCombo] encodes as alternating array when Action is not String RawRepresentable,
+        // and Space was stored with Chinese name "空格".
+        let modaBarJSON = """
+        [
+          "toggle", {"code": \(kVK_ANSI_B), "modifiers": \(ctrlOpt), "name": "B"},
+          "find", {"code": \(kVK_Space), "modifiers": \(ctrlOpt), "name": "空格"},
+          "com.apple.controlcenter/WiFi", {"code": \(kVK_ANSI_W), "modifiers": \(ctrlOpt), "name": "W"}
+        ]
+        """
+        let barMap = try JSONDecoder().decode([LegacyBarAction: KeyCombo].self, from: Data(modaBarJSON.utf8))
+        #expect(barMap[.toggle] == KeyCombo(code: UInt32(kVK_ANSI_B), modifiers: ctrlOpt, name: "B"))
+        #expect(barMap[.find] == KeyCombo(code: UInt32(kVK_Space), modifiers: ctrlOpt, name: "Space"))
+        #expect(barMap[.item("com.apple.controlcenter/WiFi")]?.name == "W")
+
+        // modaTile / modaShot format: Swift's JSONEncoder encodes `[Enum: KeyCombo]` as an alternating JSON array
+        // when the enum does not conform to `CodingKeyRepresentable`, with Space stored as "Space" or "空格".
+        let modaTileJSON = """
+        [
+          "capture", {"code": \(kVK_ANSI_T), "modifiers": \(ctrlOpt), "name": "T"},
+          "pause", {"code": \(kVK_Space), "modifiers": \(ctrlOpt), "name": "Space"}
+        ]
+        """
+        let tileMap = try JSONDecoder().decode([SampleAction: KeyCombo].self, from: Data(modaTileJSON.utf8))
+        #expect(tileMap[.capture]?.display(in: makeLocale(.english)) == "⌃⌥T")
+        #expect(tileMap[.pause]?.display(in: makeLocale(.chinese)) == "⌃⌥空格")
+        #expect(tileMap[.pause]?.display(in: makeLocale(.english)) == "⌃⌥Space")
+
+        // String-keyed JSON object also decodes cleanly.
+        let stringKeyedJSON = """
+        {
+          "screenshot": {"code": \(kVK_ANSI_A), "modifiers": \(ctrlOpt), "name": "A"},
+          "space": {"code": \(kVK_Space), "modifiers": \(ctrlOpt), "name": "空格"}
+        }
+        """
+        let stringMap = try JSONDecoder().decode([String: KeyCombo].self, from: Data(stringKeyedJSON.utf8))
+        #expect(stringMap["screenshot"]?.display(in: makeLocale(.english)) == "⌃⌥A")
+        #expect(stringMap["space"]?.display(in: makeLocale(.english)) == "⌃⌥Space")
+
+        // Missing or empty `name` falls back safely to keyCode-derived name.
+        let minimalJSON = #"{"code": \#(kVK_F5), "modifiers": 0}"#
+        let f5 = try JSONDecoder().decode(KeyCombo.self, from: Data(minimalJSON.utf8))
+        #expect(f5.name == "F5")
+        #expect(f5.labels(in: makeLocale(.english)) == ["F5"])
+
+        // Round-trip encodes exact legacy field names (`code`, `modifiers`, `name`).
+        let encoded = try JSONEncoder().encode(f5)
+        let raw = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        #expect(Set(raw.keys) == Set(["code", "modifiers", "name"]))
+        #expect((raw["code"] as? NSNumber)?.uint32Value == UInt32(kVK_F5))
+        #expect((raw["modifiers"] as? NSNumber)?.uint32Value == 0)
+        #expect(raw["name"] as? String == "F5")
+    }
+
+    @Test("Renders modifier order ⌃⌥⇧⌘ and localized key caps in Chinese and English")
+    func rendersKeyCapsAndLocales() {
+        let zh = makeLocale(.chinese)
+        let en = makeLocale(.english)
+
+        let allMods = UInt32(cmdKey | shiftKey | optionKey | controlKey)
+        let spaceCombo = KeyCombo(code: UInt32(kVK_Space), modifiers: allMods, name: "空格")
+        #expect(spaceCombo.labels(in: zh) == ["⌃", "⌥", "⇧", "⌘", "空格"])
+        #expect(spaceCombo.display(in: zh) == "⌃⌥⇧⌘空格")
+        #expect(spaceCombo.labels(in: en) == ["⌃", "⌥", "⇧", "⌘", "Space"])
+        #expect(spaceCombo.display(in: en) == "⌃⌥⇧⌘Space")
+
+        let arrowCombo = KeyCombo(code: UInt32(kVK_LeftArrow), modifiers: UInt32(controlKey | optionKey), name: "Left")
+        #expect(arrowCombo.labels(in: en) == ["⌃", "⌥", "←"])
+
+        let returnCombo = KeyCombo(code: UInt32(kVK_Return), modifiers: UInt32(cmdKey), name: "Return")
+        #expect(returnCombo.labels(in: zh) == ["⌘", "↩"])
+
+        let deleteCombo = KeyCombo(code: UInt32(kVK_Delete), modifiers: UInt32(optionKey), name: "Delete")
+        #expect(deleteCombo.labels(in: en) == ["⌥", "⌫"])
+    }
+
+    @Test("Validates editing blacklist, custom blocked combos, modifiers, and system symbolic hotkeys")
+    func validationPoliciesAndSystemHotKeys() {
+        let cmdC = KeyCombo(code: UInt32(kVK_ANSI_C), modifiers: UInt32(cmdKey), name: "C")
+        let cmdShiftZ = KeyCombo(code: UInt32(kVK_ANSI_Z), modifiers: UInt32(cmdKey | shiftKey), name: "Z")
+        let cmdShiftC = KeyCombo(code: UInt32(kVK_ANSI_C), modifiers: UInt32(cmdKey | shiftKey), name: "C")
+        let bareA = KeyCombo(code: UInt32(kVK_ANSI_A), modifiers: 0, name: "A")
+        let f8 = KeyCombo(code: UInt32(kVK_F8), modifiers: 0, name: "F8")
+
+        let standard = HotKeyValidationPolicy.standard
+        #expect(throws: HotKeyValidationError.reservedForEditing(cmdC)) {
+            try standard.validate(cmdC, systemReservedChecker: { _ in false })
+        }
+        #expect(throws: HotKeyValidationError.reservedForEditing(cmdShiftZ)) {
+            try standard.validate(cmdShiftZ, systemReservedChecker: { _ in false })
+        }
+        #expect(throws: HotKeyValidationError.missingModifier) {
+            try standard.validate(bareA, systemReservedChecker: { _ in false })
+        }
+        #expect(throws: Never.self) {
+            try standard.validate(f8, systemReservedChecker: { _ in false })
+            try standard.validate(cmdShiftC, systemReservedChecker: { _ in false })
+        }
+
+        // Custom extension & opt-out
+        var custom = HotKeyValidationPolicy(
+            blockStandardEditingShortcuts: false,
+            allowFunctionKeysWithoutModifiers: false,
+            checkSystemReservedHotKeys: true,
+            additionalBlockedCombos: [cmdShiftC]
+        )
+        #expect(throws: Never.self) {
+            try custom.validate(cmdC, systemReservedChecker: { _ in false })
+        }
+        #expect(throws: HotKeyValidationError.reservedForEditing(cmdShiftC)) {
+            try custom.validate(cmdShiftC, systemReservedChecker: { _ in false })
+        }
+        #expect(throws: HotKeyValidationError.missingModifier) {
+            try custom.validate(f8, systemReservedChecker: { _ in false })
+        }
+
+        // System symbolic hotkeys matching
+        let symbolic: [[String: Any]] = [
+            [
+                kHISymbolicHotKeyEnabled: true,
+                kHISymbolicHotKeyCode: NSNumber(value: kVK_Space),
+                kHISymbolicHotKeyModifiers: NSNumber(value: cmdKey),
+            ],
+            [
+                kHISymbolicHotKeyEnabled: false,
+                kHISymbolicHotKeyCode: NSNumber(value: kVK_ANSI_K),
+                kHISymbolicHotKeyModifiers: NSNumber(value: controlKey | optionKey),
+            ],
+        ]
+        let spotlight = KeyCombo(code: UInt32(kVK_Space), modifiers: UInt32(cmdKey), name: "Space")
+        let disabledKey = KeyCombo(code: UInt32(kVK_ANSI_K), modifiers: UInt32(controlKey | optionKey), name: "K")
+        #expect(spotlight.isReservedBySystem(in: symbolic))
+        #expect(!disabledKey.isReservedBySystem(in: symbolic))
+
+        custom.blockStandardEditingShortcuts = false
+        #expect(throws: HotKeyValidationError.reservedBySystem(spotlight)) {
+            try custom.validate(spotlight, systemReservedChecker: { $0.isReservedBySystem(in: symbolic) })
+        }
+    }
+
+    @Test("HotKeyCenter supports same-app conflict checks, transactional rollback, conditional subsets, migration, and cleanup")
+    @MainActor
+    func centerLifecycleAndTransactions() {
+        let suiteName = "ModaHotKeyTests.center.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let backend = MockHotKeyBackend()
+        let en = makeLocale(.english)
+        var recordingActive = false
+        var failures: [(SampleAction?, KeyCombo?, HotKeyFailureReason)] = []
+
+        let center = HotKeyCenter<SampleAction>(
+            defaults: defaults,
+            storageKey: "globalShortcuts",
+            locale: en,
+            isActionActive: { !recordingActive ? !$0.isRecordingOnly : true },
+            backend: backend
+        )
+        center.onFailure = { action, combo, reason in
+            failures.append((action, combo, reason))
+        }
+
+        center.start()
+        #expect(backend.handlerInstalled)
+        // Only `.capture` is active while not recording; `.pause` and `.stop` stay deferred.
+        #expect(Set(backend.activeRegistrations.values) == Set([SampleAction.capture.defaultCombo!]))
+
+        // Enable recording subset -> pause & stop register immediately.
+        recordingActive = true
+        center.setActiveFilter { !recordingActive ? !$0.isRecordingOnly : true }
+        #expect(backend.activeRegistrations.count == 3)
+
+        // Same-app conflict check.
+        let pauseCombo = SampleAction.pause.defaultCombo!
+        let conflictOK = center.assign(pauseCombo, to: .capture)
+        #expect(!conflictOK)
+        #expect(center.message.contains("Pause"))
+
+        // Transactional apply rollback: first combo succeeds, second fails -> first is unregistered and original bindings remain.
+        let newCapture = KeyCombo(code: UInt32(kVK_ANSI_K), modifiers: UInt32(controlKey | optionKey), name: "K")
+        let blockedPause = KeyCombo(code: UInt32(kVK_ANSI_L), modifiers: UInt32(controlKey | optionKey), name: "L")
+        backend.failingCombos[blockedPause] = OSStatus(-9876)
+
+        let beforeBindings = center.bindings
+        let beforeActive = Set(backend.activeRegistrations.values)
+        var candidate = center.bindings
+        candidate[.capture] = newCapture
+        candidate[.pause] = blockedPause
+
+        let applied = center.apply(candidate)
+        #expect(!applied)
+        #expect(center.bindings == beforeBindings)
+        #expect(Set(backend.activeRegistrations.values) == beforeActive)
+        #expect(failures.last?.2 == .registrationFailed(OSStatus(-9876)))
+
+        // Assign itemA and migrate itemA -> itemB cleanly.
+        let itemCombo = KeyCombo(code: UInt32(kVK_ANSI_J), modifiers: UInt32(controlKey | optionKey), name: "J")
+        #expect(center.assign(itemCombo, to: .itemA))
+        #expect(center.bindings[.itemA] == itemCombo)
+
+        center.migrate([.itemA: .itemB])
+        #expect(center.bindings[.itemA] == nil)
+        #expect(center.bindings[.itemB] == itemCombo)
+
+        // Dispatch hotkey triggers perform callback.
+        var performed: [SampleAction] = []
+        center.perform = { performed.append($0) }
+        backend.onHotKey?(itemCombo.id)
+        #expect(performed == [.itemB])
+
+        // Reset builtins while keeping itemB.
+        #expect(center.reset(keeping: { $0 == .itemB }))
+        #expect(center.bindings[.itemB] == itemCombo)
+        #expect(center.bindings[.capture] == SampleAction.capture.defaultCombo)
+
+        // Clean teardown unregisters everything and removes Carbon handler.
+        center.unregisterAll()
+        #expect(!backend.handlerInstalled)
+        #expect(backend.activeRegistrations.isEmpty)
+    }
+}

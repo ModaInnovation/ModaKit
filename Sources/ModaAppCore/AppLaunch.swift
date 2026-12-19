@@ -35,7 +35,9 @@ public enum AppLaunch: Equatable, Sendable {
 
     public func claimInstance(at url: URL, reopen: () -> Void) -> Bool {
         guard let fd = acquireLock(at: url, reopen: reopen) else { return false }
-        Self.heldLocks.withLock { $0.append(fd) }
+        if fd >= 0 {
+            Self.heldLocks.withLock { $0.append(fd) }
+        }
         return true
     }
 

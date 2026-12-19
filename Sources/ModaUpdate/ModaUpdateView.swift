@@ -66,7 +66,7 @@ public struct ModaUpdateView: View {
                         .padding(.top, 12)
                 }
 
-                if let blocker = center.blocker {
+                if let blocker = center.blocker, center.phase != .failed(blocker) {
                     Text(blocker)
                         .font(.system(size: 12))
                         .foregroundStyle(ModaTheme.warning)

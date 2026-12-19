@@ -3,6 +3,8 @@ import CoreText
 import SwiftUI
 import os
 
+private final class ModaDesignBundleToken {}
+
 public enum ModaTheme {
     public static let accent = Color(red: 0x51 / 255, green: 0x5A / 255, blue: 0xDD / 255)
     public static let tint = accent
@@ -21,13 +23,37 @@ public enum ModaTheme {
 
     public static let brandFontName = "Outfit-Thin_SemiBold"
 
+    private static let resourceBundleName = "ModaKit_ModaDesign.bundle"
+
+    internal static func resolveResourceBundle(
+        mainBundle: Bundle = .main,
+        tokenBundle: Bundle = Bundle(for: ModaDesignBundleToken.self)
+    ) -> Bundle? {
+        let candidates: [URL?] = [
+            mainBundle.resourceURL,
+            tokenBundle.resourceURL,
+            mainBundle.bundleURL,
+            tokenBundle.bundleURL.deletingLastPathComponent(),
+        ]
+        for candidate in candidates {
+            if let url = candidate?.appendingPathComponent(resourceBundleName),
+               let bundle = Bundle(url: url) {
+                return bundle
+            }
+        }
+        if mainBundle.bundleURL.pathExtension == "app" {
+            return nil
+        }
+        return Bundle.module
+    }
+
     public static var brandFontURL: URL? {
-        Bundle.module.url(forResource: "Outfit", withExtension: "ttf")
+        resolveResourceBundle()?.url(forResource: "Outfit", withExtension: "ttf")
             ?? Bundle.main.url(forResource: "Outfit", withExtension: "ttf")
     }
 
     public static var brandLicenseURL: URL? {
-        Bundle.module.url(forResource: "Outfit-OFL", withExtension: "txt")
+        resolveResourceBundle()?.url(forResource: "Outfit-OFL", withExtension: "txt")
             ?? Bundle.main.url(forResource: "Outfit-OFL", withExtension: "txt")
     }
 

@@ -119,7 +119,7 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
 
     public func updaterShouldRelaunchApplication(_ updater: SPUUpdater) -> Bool {
         guard let reason = updateBlocker?() else { return true }
-        blocker = reason
+        blocker = nil
         phase = .failed(reason)
         onEvent?(.blocked(reason))
         return false

@@ -397,6 +397,9 @@ public enum IssueReportBuilder {
             items.append(URLQueryItem(name: bodyQueryName, value: bodyValue))
         }
         components.queryItems = items
+        if let encodedQuery = components.percentEncodedQuery {
+            components.percentEncodedQuery = encodedQuery.replacingOccurrences(of: "+", with: "%2B")
+        }
         return components.url ?? baseURL
     }
 

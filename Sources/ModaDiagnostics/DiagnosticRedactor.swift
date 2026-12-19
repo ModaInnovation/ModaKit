@@ -38,9 +38,15 @@ public enum DiagnosticRedactor {
             ),
             (
                 "auth_header",
-                #"\b(Bearer|Basic|Token)\s+[A-Za-z0-9\-._~+/]{6,}=*"#,
-                "$1 [REDACTED]",
+                #"\b(authorization\s*[:=]\s*(?:Bearer|Basic|Token)\s+)[A-Za-z0-9\-._~+/]{6,}=*"#,
+                "$1[REDACTED]",
                 [.caseInsensitive]
+            ),
+            (
+                "bearer_credential",
+                #"\b(?i:Bearer|Basic|Token)\s+(?=[A-Za-z0-9\-._~+/=]*(?:[0-9+/=]|_[A-Za-z0-9]|[a-z][A-Z][A-Z]|[A-Z]{2,}[a-z]))[A-Za-z0-9\-._~+/]{16,}=*"#,
+                "[REDACTED_TOKEN]",
+                []
             ),
             (
                 "github_token",

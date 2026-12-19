@@ -73,6 +73,21 @@ public enum DiagnosticBundleExporter {
         return trimmed
     }
 
+    internal static func makeStagingDirectory(
+        fileManager: FileManager = .default,
+        baseDirectory: URL? = nil
+    ) throws -> URL {
+        let base = baseDirectory ?? fileManager.temporaryDirectory
+        let staging = base.appendingPathComponent("moda-diag-\(UUID().uuidString)", isDirectory: true)
+        try fileManager.createDirectory(
+            at: staging,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        try fileManager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: staging.path)
+        return staging
+    }
+
     public static func exportArchive(
         environment: DiagnosticEnvironment,
         logText: String,
@@ -84,8 +99,7 @@ public enum DiagnosticBundleExporter {
         homeDirectory: String = NSHomeDirectory()
     ) throws {
         let fm = FileManager.default
-        let staging = fm.temporaryDirectory.appendingPathComponent("moda-diag-\(UUID().uuidString)", isDirectory: true)
-        try fm.createDirectory(at: staging, withIntermediateDirectories: true)
+        let staging = try makeStagingDirectory(fileManager: fm)
         defer { try? fm.removeItem(at: staging) }
 
         let encoder = JSONEncoder()

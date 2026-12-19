@@ -320,7 +320,12 @@ public final class DiagnosticCenter: @unchecked Sendable {
                 let next = tail.index(after: newline)
                 return String(decoding: tail[next...], as: UTF8.self)
             }
-            return String(decoding: tail, as: UTF8.self)
+            // Skip leading UTF-8 continuation bytes (10xxxxxx) so multi-byte characters are not split.
+            var start = tail.startIndex
+            while start < tail.endIndex && (tail[start] & 0xC0) == 0x80 {
+                start = tail.index(after: start)
+            }
+            return String(decoding: tail[start...], as: UTF8.self)
         }
     }
 

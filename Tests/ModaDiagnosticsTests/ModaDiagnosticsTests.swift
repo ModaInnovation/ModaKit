@@ -718,4 +718,173 @@ struct ModaDiagnosticsTests {
         _ = section.body
         _ = feedback.body
     }
+
+    @Test("Staging directory enforces 0o700 permissions during exportArchive")
+    func stagingDirectoryEnforcesOwnerOnlyPermissions() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // Direct check on makeStagingDirectory
+        let staging = try DiagnosticBundleExporter.makeStagingDirectory(baseDirectory: dir)
+        defer { try? FileManager.default.removeItem(at: staging) }
+        let attrs = try FileManager.default.attributesOfItem(atPath: staging.path)
+        let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue
+        #expect(perms == 0o700)
+
+        // End-to-end check inside exportArchive using a wrapper compressor script that records staging mode
+        let modeFile = dir.appendingPathComponent("staging-mode.txt")
+        let wrapper = dir.appendingPathComponent("check-ditto.sh")
+        let script = """
+        #!/bin/sh
+        /usr/bin/stat -f %Lp "$4" > "\(modeFile.path)"
+        exec /usr/bin/ditto "$@"
+        """
+        try Data(script.utf8).write(to: wrapper)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: wrapper.path)
+
+        let zipURL = dir.appendingPathComponent("perm-check.zip")
+        try DiagnosticBundleExporter.exportArchive(
+            environment: sampleEnvironment(),
+            logText: "info=ok",
+            to: zipURL,
+            compressorPath: wrapper.path,
+            homeDirectory: "/Users/Jane Doe"
+        )
+
+        let recordedMode = try String(contentsOf: modeFile, encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        #expect(recordedMode == "700")
+    }
+
+    @Test("Encodes '+' as %2B in GitHub Issue and mailto query parameters while preserving length bounds")
+    func queryParametersEncodePlusAsPercent2B() {
+        let en = makeLocale(.english)
+        let config = FeedbackConfig(
+            appName: "modaShot",
+            issueURL: URL(string: "https://github.com/ModaInnovation/modashot/issues/new")!,
+            supportEmail: FeedbackConfig.defaultSupportEmail,
+            defaultLabels: ["shortcut+fix"],
+            maxGitHubURLLength: 6000,
+            maxMailtoURLLength: 2000
+        )
+        let draft = IssueReportDraft(
+            title: "Shortcut Cmd+Shift+4 not responding",
+            category: .bug,
+            summary: "Pressing Cmd+Shift+4 or Ctrl+Opt+1 does nothing."
+        )
+        let markdown = IssueReportBuilder.buildMarkdown(
+            draft: draft,
+            environment: sampleEnvironment(),
+            locale: en,
+            homeDirectory: "/Users/Jane Doe"
+        )
+
+        let ghPlan = IssueReportBuilder.buildGitHubIssuePlan(
+            config: config,
+            draft: draft,
+            fullMarkdown: markdown,
+            locale: en,
+            homeDirectory: "/Users/Jane Doe"
+        )
+        #expect(!ghPlan.wasTruncated)
+        let ghQuery = ghPlan.url.query ?? ""
+        #expect(!ghQuery.contains("+"))
+        #expect(ghPlan.url.absoluteString.contains("Cmd%2BShift%2B4"))
+        #expect(ghPlan.url.absoluteString.contains("shortcut%2Bfix"))
+        let ghItems = URLComponents(url: ghPlan.url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        #expect(ghItems.first(where: { $0.name == "title" })?.value == "Shortcut Cmd+Shift+4 not responding")
+        #expect(ghItems.first(where: { $0.name == "body" })?.value?.contains("Cmd+Shift+4") == true)
+
+        let mailPlan = IssueReportBuilder.buildMailtoPlan(
+            config: config,
+            draft: draft,
+            fullMarkdown: markdown,
+            locale: en,
+            homeDirectory: "/Users/Jane Doe"
+        )
+        #expect(mailPlan != nil)
+        let mailQuery = mailPlan?.url.query ?? ""
+        #expect(!mailQuery.contains("+"))
+        #expect(mailPlan?.url.absoluteString.contains("Cmd%2BShift%2B4") == true)
+        let mailItems = URLComponents(url: mailPlan!.url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        #expect(mailItems.first(where: { $0.name == "subject" })?.value == "Shortcut Cmd+Shift+4 not responding")
+
+        // Also verify truncated URL still encodes '+' as '%2B' and respects byte limit.
+        let tightConfig = FeedbackConfig(
+            appName: "modaShot",
+            issueURL: URL(string: "https://github.com/ModaInnovation/modashot/issues/new")!,
+            maxGitHubURLLength: 700
+        )
+        let longBody = String(repeating: "Cmd+Shift+4 ", count: 120)
+        let truncated = IssueReportBuilder.buildGitHubIssuePlan(
+            config: tightConfig,
+            draft: draft,
+            fullMarkdown: longBody,
+            locale: en,
+            homeDirectory: "/Users/Jane Doe"
+        )
+        #expect(truncated.wasTruncated)
+        #expect(truncated.url.absoluteString.utf8.count <= 700)
+        #expect(!(truncated.url.query ?? "").contains("+"))
+    }
+
+    @Test("Auth credential redaction avoids false positives on normal English while catching real credentials")
+    func authRedactionPreservesNormalEnglishAndCatchesRealCredentials() {
+        let home = "/Users/Jane Doe"
+        let benignPhrases = [
+            "Basic settings updated successfully",
+            "Token expired, please sign in again",
+            "Basic auth failed during handshake",
+            "Token refresh failed after retry",
+            "Basic AccessibilitySettings enabled",
+            "Bearer of bad news",
+        ]
+        for phrase in benignPhrases {
+            #expect(DiagnosticRedactor.sanitizeMultilineText(phrase, home: home) == phrase)
+            #expect(DiagnosticRedactor.detectSensitiveLeak(in: phrase, home: home) == nil)
+        }
+
+        let credentialCases: [(input: String, leakedSecret: String)] = [
+            ("Authorization: Bearer shortSecret123", "shortSecret123"),
+            ("Authorization: Basic dXNlcjpwYXNz", "dXNlcjpwYXNz"),
+            ("Authorization: Token tok_abc123", "tok_abc123"),
+            ("authorization=Bearer xyz789secret", "xyz789secret"),
+            ("Basic dXNlcjpwYXNzd29yZA==", "dXNlcjpwYXNzd29yZA=="),
+            ("Bearer abc123def456ghi789", "abc123def456ghi789"),
+            ("Token tok_1234567890abcdef", "tok_1234567890abcdef"),
+            ("ghp_1234567890abcdefghij1234567890abcd", "ghp_1234567890abcdefghij1234567890abcd"),
+            ("sk-proj-abcdefghijklmnopqrstuvwxyz123456", "sk-proj-abcdefghijklmnopqrstuvwxyz123456"),
+        ]
+        for item in credentialCases {
+            #expect(
+                DiagnosticRedactor.detectSensitiveLeak(in: item.input, home: home) != nil,
+                "Expected leak detection for: \(item.input)"
+            )
+            let sanitized = DiagnosticRedactor.sanitizeMultilineText(item.input, home: home)
+            #expect(!sanitized.contains(item.leakedSecret), "Secret leaked in: \(sanitized)")
+            #expect(
+                DiagnosticRedactor.detectSensitiveLeak(in: sanitized, home: home) == nil,
+                "Redacted output should not re-trigger leak detection: \(sanitized)"
+            )
+        }
+    }
+
+    @Test("recentLogs skips leading UTF-8 continuation bytes when truncating single line without newlines")
+    func recentLogsSingleLineTruncationPreservesValidUTF8() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let center = DiagnosticCenter(directoryURL: dir, fileName: "utf8.log", maxBackups: 0)
+        // 30 bytes of 3-byte Chinese characters with NO newline at all.
+        let singleLine = "中文诊断日志截断安全测试"
+        try Data(singleLine.utf8).write(to: center.activeFileURL)
+
+        // Test byte limits that slice into every byte offset (lead, cont1, cont2) of a 3-byte UTF-8 sequence.
+        for maxBytes in [1, 2, 3, 4, 5, 7, 8, 10, 11, 12, 16] {
+            let truncated = center.recentLogs(maxBytes: maxBytes)
+            #expect(truncated.utf8.count <= maxBytes)
+            #expect(!truncated.contains("\u{FFFD}"), "Broken UTF-8 replacement character at maxBytes=\(maxBytes)")
+            #expect(singleLine.hasSuffix(truncated))
+        }
+    }
 }

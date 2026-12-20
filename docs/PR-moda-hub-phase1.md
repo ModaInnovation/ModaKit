@@ -16,13 +16,13 @@ Moda Release Protocol v1 使用 `schemaVersion` 表示协议版本，当前版�
 - `HistoryEvent` 记录目录刷新、发现和更新过程。
 - `EntitlementSnapshot` 预留产品权益快照，第一批不会引入账户或计费行为。
 
-兼容策略允许同一主版本中的增量小版本字段，未知字段由解码器忽略。未来同主版本索引会在验签原始 payload 后再解码，避免旧 Hub 因为丢弃新字段而无法验证签名。主版本变化会在进入目录前拒绝。索引 payload 还携带签名的单调 `sequence`，已接受 sequence 会通过独立原子 sidecar 持久化，网络和缓存路径都会拒绝回退。缓存 envelope 已验签时，即使 mutable `acceptedSequence` 元数据不一致，也会恢复 document.sequence 作为 replay floor。
+兼容策略允许同一主版本中的增量小版本字段，未知字段由解码器忽略。未来同主版本索引会在验签原始 payload 后再解码，避免旧 Hub 因为丢弃新字段而无法验证签名。主版本变化会在进入目录前拒绝。索引 payload 还携带签名的单调 `sequence`，已接受 sequence 会通过独立原子 sidecar 持久化，网络和缓存路径都会拒绝回退。缓存 envelope 已验签时，即使 mutable `acceptedSequence` 元数据不一致，也会恢复 document.sequence 作为 replay floor。已有缓存但 sidecar 缺失、读取失败、格式错误或与缓存 document.sequence 不一致时会 fail closed，只有缓存和 sidecar 都不存在的全新安装才允许 bootstrap。
 
 ## 签名索引和热加载目录
 
 `ProductIndexStore` 接受可注入的 `ProductIndexSource`、`ProductIndexCache` 和可信公钥集合。默认 URL 源使用重新验证的网络请求，本地 fixture 可以直接使用 `DataProductIndexSource`。签名算法使用 Ed25519，签名消息绑定 schema 版本、`keyId` 和完整 canonical JSON payload。
 
-刷新成功后只缓存已验签的 envelope。新网络 sequence 会先写独立 replay floor，再原子写 envelope，后者失败时不会把网络结果报告为可持久化成功。`generatedAt`、缓存 TTL 和显式 `ProductIndexOfflinePolicy` 共同决定是否允许缓存回退，网络失败时读取并再次验签最后一份缓存，缓存不存在、损坏、过期或验签失败都会继续抛错。刷新后的新 `ProductDescriptor` 会直接出现在 `ProductIndexDocument.products` 中，Hub 无需升级即可加载新目录项。允许 stale 的离线策略也会拒绝未来时间戳，调用方可以依据 `cachedAt` 展示陈旧提示。
+刷新成功后只缓存已验签的 envelope。新网络 sequence 会先写独立 replay floor，再原子写 envelope，后者失败时不会把网络结果报告为可持久化成功，bootstrap 的 sidecar 写失败同样拒绝成功。`generatedAt`、缓存 TTL 和显式 `ProductIndexOfflinePolicy` 共同决定是否允许缓存回退，网络失败时读取并再次验签最后一份缓存，缓存不存在、损坏、过期或验签失败都会继续抛错。刷新后的新 `ProductDescriptor` 会直接出现在 `ProductIndexDocument.products` 中，Hub 无需升级即可加载新目录项。允许 stale 的离线策略也会拒绝未来时间戳，调用方可以依据 `cachedAt` 展示陈旧提示。
 
 `SparkleAppcastManifestAdapter` 只提供现有 Sparkle appcast 到部分 `ReleaseManifest` 的兼容映射。当前 appcast 不会被当作完整 Moda Release Protocol manifest。
 

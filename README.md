@@ -61,6 +61,9 @@ and retains the application path, version, build, architecture, code-signature s
 status. The current product state can therefore be represented explicitly as `arm64`, `selfSigned`, and
 `unnotarized`. Notarization uses the `spctl` exit status and structured `source` field, distinguishing
 `notarized`, `unnotarized`, `rejected`, `toolUnavailable`, and `unknown`.
+An existing cache with a missing, unreadable, malformed, or mismatched replay-floor sidecar fails closed.
+Only a cache-free and sidecar-free installation may bootstrap its first signed index, and the sidecar
+must be atomically persisted before the network result is reported as accepted.
 
 The existing Sparkle appcast remains an update transport. `SparkleAppcastManifestAdapter` exposes a
 compatibility mapping into a partial `ReleaseManifest` and does not treat an appcast as the complete

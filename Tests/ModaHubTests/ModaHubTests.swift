@@ -75,6 +75,44 @@ private actor FailingWriteIndexCache: ProductIndexCache {
     }
 }
 
+private actor SidecarReadFailureCache: ProductIndexCache {
+    let value: CachedProductIndex
+
+    init(value: CachedProductIndex) {
+        self.value = value
+    }
+
+    func read() async throws -> CachedProductIndex {
+        value
+    }
+
+    func write(_ value: CachedProductIndex) async throws {}
+
+    func readAcceptedSequence() async throws -> UInt64? {
+        throw TestCacheError.writeFailed
+    }
+
+    func writeAcceptedSequence(_ sequence: UInt64) async throws {}
+}
+
+private actor BootstrapWriteFailureCache: ProductIndexCache {
+    func read() async throws -> CachedProductIndex {
+        throw ModaReleaseProtocolError.cacheUnavailable
+    }
+
+    func write(_ value: CachedProductIndex) async throws {
+        throw TestCacheError.writeFailed
+    }
+
+    func readAcceptedSequence() async throws -> UInt64? {
+        nil
+    }
+
+    func writeAcceptedSequence(_ sequence: UInt64) async throws {
+        throw TestCacheError.writeFailed
+    }
+}
+
 private func makeProduct(
     id: String = "moda.bar",
     bundleID: String = "com.modainnovation.modabar",
@@ -307,7 +345,7 @@ struct ModaHubTests {
             envelope: try ProductIndexSigner(keyID: "test-key", privateKey: privateKey).sign(latest),
             cachedAt: now.addingTimeInterval(-101),
             acceptedSequence: 5
-        ))
+        ), acceptedSequence: 5)
         let offlineSource = DataProductIndexSource(data: Data("offline".utf8))
         let strictStore = ProductIndexStore(
             source: offlineSource,
@@ -357,7 +395,7 @@ struct ModaHubTests {
             envelope: envelope,
             cachedAt: now,
             acceptedSequence: 0
-        ))
+        ), acceptedSequence: 5)
         let store = ProductIndexStore(
             source: DataProductIndexSource(data: try signedData(document: replay, key: privateKey)),
             cache: cache,
@@ -365,12 +403,136 @@ struct ModaHubTests {
             freshnessPolicy: ProductIndexFreshnessPolicy(cacheTTL: 100, offlinePolicy: .allowWithinTTL),
             now: { now }
         )
+        let fallback = try await store.refresh()
+        #expect(fallback.source == .cache)
+        #expect(fallback.document.sequence == 5)
+        #expect(try await cache.read().envelope.decodeDocument().sequence == 5)
+    }
+
+    @Test("Fails closed when an existing cache has no replay floor sidecar")
+    func missingSidecarFailsClosed() async throws {
+        let privateKey = Curve25519.Signing.PrivateKey()
+        let verifier = try ProductIndexVerifier(rawTrustedKeys: ["test-key": privateKey.publicKey.rawRepresentation])
+        let now = Date(timeIntervalSince1970: 1_800_000_100)
+        let cachedDocument = ProductIndexDocument(sequence: 5, generatedAt: now.addingTimeInterval(-10), products: [makeProduct()])
+        let replayDocument = ProductIndexDocument(sequence: 4, generatedAt: now.addingTimeInterval(-10), products: [makeProduct(id: "old", bundleID: "com.example.old", name: "Old")])
+        let cache = MemoryProductIndexCache(value: CachedProductIndex(
+            envelope: try ProductIndexSigner(keyID: "test-key", privateKey: privateKey).sign(cachedDocument),
+            cachedAt: now,
+            acceptedSequence: 5
+        ))
+        let store = ProductIndexStore(
+            source: DataProductIndexSource(data: try signedData(document: replayDocument, key: privateKey)),
+            cache: cache,
+            verifier: verifier,
+            freshnessPolicy: ProductIndexFreshnessPolicy(cacheTTL: 100, offlinePolicy: .allowWithinTTL),
+            now: { now }
+        )
         do {
             _ = try await store.refresh()
-            Issue.record("A replayed sequence was accepted despite inconsistent cache metadata")
-        } catch ModaReleaseProtocolError.sequenceRollback {
+            Issue.record("A cache without a replay floor sidecar was accepted")
+        } catch ModaReleaseProtocolError.replayFloorUnavailable {
         }
-        #expect(try await cache.read().envelope.decodeDocument().sequence == 5)
+        do {
+            _ = try await store.loadVerifiedCache()
+            Issue.record("loadVerifiedCache accepted a cache without a replay floor sidecar")
+        } catch ModaReleaseProtocolError.replayFloorUnavailable {
+        }
+    }
+
+    @Test("Fails closed when replay floor sidecar read fails or disagrees with the cache")
+    func sidecarReadFailureAndMismatchFailClosed() async throws {
+        let privateKey = Curve25519.Signing.PrivateKey()
+        let verifier = try ProductIndexVerifier(rawTrustedKeys: ["test-key": privateKey.publicKey.rawRepresentation])
+        let now = Date(timeIntervalSince1970: 1_800_000_100)
+        let document = ProductIndexDocument(sequence: 5, generatedAt: now.addingTimeInterval(-10), products: [makeProduct()])
+        let envelope = try ProductIndexSigner(keyID: "test-key", privateKey: privateKey).sign(document)
+        let value = CachedProductIndex(envelope: envelope, cachedAt: now, acceptedSequence: 5)
+
+        let readFailureStore = ProductIndexStore(
+            source: DataProductIndexSource(data: try signedData(document: document, key: privateKey)),
+            cache: SidecarReadFailureCache(value: value),
+            verifier: verifier,
+            freshnessPolicy: ProductIndexFreshnessPolicy(cacheTTL: 100),
+            now: { now }
+        )
+        do {
+            _ = try await readFailureStore.refresh()
+            Issue.record("A sidecar read failure was accepted")
+        } catch ModaReleaseProtocolError.replayFloorUnavailable {
+        }
+
+        let mismatchCache = MemoryProductIndexCache(value: value, acceptedSequence: 4)
+        let mismatchStore = ProductIndexStore(
+            source: DataProductIndexSource(data: try signedData(document: document, key: privateKey)),
+            cache: mismatchCache,
+            verifier: verifier,
+            freshnessPolicy: ProductIndexFreshnessPolicy(cacheTTL: 100),
+            now: { now }
+        )
+        do {
+            _ = try await mismatchStore.loadVerifiedCache()
+            Issue.record("A mismatched sidecar floor was accepted")
+        } catch ModaReleaseProtocolError.replayFloorMismatch {
+        }
+        do {
+            _ = try await mismatchStore.refresh()
+            Issue.record("A network refresh accepted a mismatched sidecar floor")
+        } catch ModaReleaseProtocolError.replayFloorMismatch {
+        }
+    }
+
+    @Test("Fails closed on malformed file sidecar and does not bootstrap from an existing cache")
+    func malformedSidecarFailsClosed() async throws {
+        let privateKey = Curve25519.Signing.PrivateKey()
+        let verifier = try ProductIndexVerifier(rawTrustedKeys: ["test-key": privateKey.publicKey.rawRepresentation])
+        let now = Date(timeIntervalSince1970: 1_800_000_100)
+        let document = ProductIndexDocument(sequence: 5, generatedAt: now.addingTimeInterval(-10), products: [makeProduct()])
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ModaHubMalformedFloor-\(UUID().uuidString)")
+        let cacheURL = directory.appendingPathComponent("index.json")
+        let sequenceURL = directory.appendingPathComponent("index.sequence")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let cached = CachedProductIndex(
+            envelope: try ProductIndexSigner(keyID: "test-key", privateKey: privateKey).sign(document),
+            cachedAt: now,
+            acceptedSequence: 5
+        )
+        try ModaReleaseProtocol.makeEncoder().encode(cached).write(to: cacheURL)
+        try Data("not-a-sequence".utf8).write(to: sequenceURL)
+
+        let store = ProductIndexStore(
+            source: DataProductIndexSource(data: try signedData(document: document, key: privateKey)),
+            cache: FileProductIndexCache(fileURL: cacheURL, sequenceURL: sequenceURL),
+            verifier: verifier,
+            freshnessPolicy: ProductIndexFreshnessPolicy(cacheTTL: 100),
+            now: { now }
+        )
+        do {
+            _ = try await store.loadVerifiedCache()
+            Issue.record("A malformed sidecar was accepted")
+        } catch ModaReleaseProtocolError.replayFloorUnavailable {
+        }
+    }
+
+    @Test("Allows a fresh install bootstrap only after atomic sidecar persistence succeeds")
+    func bootstrapSidecarWriteFailureIsRejected() async throws {
+        let privateKey = Curve25519.Signing.PrivateKey()
+        let verifier = try ProductIndexVerifier(rawTrustedKeys: ["test-key": privateKey.publicKey.rawRepresentation])
+        let now = Date(timeIntervalSince1970: 1_800_000_100)
+        let document = ProductIndexDocument(sequence: 1, generatedAt: now.addingTimeInterval(-10), products: [makeProduct()])
+        let store = ProductIndexStore(
+            source: DataProductIndexSource(data: try signedData(document: document, key: privateKey)),
+            cache: BootstrapWriteFailureCache(),
+            verifier: verifier,
+            freshnessPolicy: ProductIndexFreshnessPolicy(cacheTTL: 100),
+            now: { now }
+        )
+        do {
+            _ = try await store.refresh()
+            Issue.record("Bootstrap succeeded without persisting its replay floor")
+        } catch ModaReleaseProtocolError.cachePersistenceFailed {
+        }
     }
 
     @Test("Refuses a network result when cache write fails and preserves its sequence floor after restart")
@@ -406,7 +568,7 @@ struct ModaHubTests {
         do {
             _ = try await restartedStore.refresh()
             Issue.record("The old sequence re-entered after a failed cache write and restart")
-        } catch ModaReleaseProtocolError.sequenceRollback {
+        } catch ModaReleaseProtocolError.replayFloorMismatch {
         }
     }
 

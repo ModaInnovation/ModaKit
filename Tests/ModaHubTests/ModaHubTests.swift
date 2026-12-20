@@ -52,6 +52,7 @@ private enum TestCacheError: Error {
 private actor FailingWriteIndexCache: ProductIndexCache {
     private let value: CachedProductIndex
     private var persistedSequence: UInt64?
+    private var initialized = true
 
     init(value: CachedProductIndex) {
         self.value = value
@@ -73,6 +74,14 @@ private actor FailingWriteIndexCache: ProductIndexCache {
     func writeAcceptedSequence(_ sequence: UInt64) async throws {
         persistedSequence = sequence
     }
+
+    func readInitializationMarker() async throws -> Bool? {
+        initialized
+    }
+
+    func writeInitializationMarker() async throws {
+        initialized = true
+    }
 }
 
 private actor SidecarReadFailureCache: ProductIndexCache {
@@ -93,6 +102,12 @@ private actor SidecarReadFailureCache: ProductIndexCache {
     }
 
     func writeAcceptedSequence(_ sequence: UInt64) async throws {}
+
+    func readInitializationMarker() async throws -> Bool? {
+        true
+    }
+
+    func writeInitializationMarker() async throws {}
 }
 
 private actor BootstrapWriteFailureCache: ProductIndexCache {
@@ -109,6 +124,14 @@ private actor BootstrapWriteFailureCache: ProductIndexCache {
     }
 
     func writeAcceptedSequence(_ sequence: UInt64) async throws {
+        throw TestCacheError.writeFailed
+    }
+
+    func readInitializationMarker() async throws -> Bool? {
+        nil
+    }
+
+    func writeInitializationMarker() async throws {
         throw TestCacheError.writeFailed
     }
 }
@@ -512,6 +535,157 @@ struct ModaHubTests {
             _ = try await store.loadVerifiedCache()
             Issue.record("A malformed sidecar was accepted")
         } catch ModaReleaseProtocolError.replayFloorUnavailable {
+        }
+    }
+
+    @Test("Round-trips FileProductIndexCache across Store restart and protects marker and sidecar state")
+    func fileProductIndexCacheRoundTripAndStateLoss() async throws {
+        let privateKey = Curve25519.Signing.PrivateKey()
+        let verifier = try ProductIndexVerifier(rawTrustedKeys: ["test-key": privateKey.publicKey.rawRepresentation])
+        let now = Date(timeIntervalSince1970: 1_800_000_100)
+        let accepted = ProductIndexDocument(sequence: 7, generatedAt: now.addingTimeInterval(-10), products: [makeProduct()])
+        let low = ProductIndexDocument(sequence: 6, generatedAt: now.addingTimeInterval(-10), products: [makeProduct(id: "old", bundleID: "com.example.old", name: "Old")])
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ModaHubFileCache-\(UUID().uuidString)")
+        let cacheURL = directory.appendingPathComponent("index.json")
+        let sequenceURL = directory.appendingPathComponent("index.sequence")
+        let markerURL = directory.appendingPathComponent("index.initialized")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let cache = FileProductIndexCache(
+            fileURL: cacheURL,
+            sequenceURL: sequenceURL,
+            initializationMarkerURL: markerURL
+        )
+        let policy = ProductIndexFreshnessPolicy(cacheTTL: 100, offlinePolicy: .allowWithinTTL)
+
+        // First install writes cache, replay floor, and initialization marker atomically enough
+        // that a newly created Store can restore the same accepted sequence.
+        let firstStore = ProductIndexStore(
+            source: DataProductIndexSource(data: try signedData(document: accepted, key: privateKey)),
+            cache: cache,
+            verifier: verifier,
+            freshnessPolicy: policy,
+            now: { now }
+        )
+        #expect(try await firstStore.refresh().document.sequence == 7)
+        #expect(FileManager.default.fileExists(atPath: cacheURL.path))
+        #expect(FileManager.default.fileExists(atPath: sequenceURL.path))
+        #expect(FileManager.default.fileExists(atPath: markerURL.path))
+        #expect(try await cache.readAcceptedSequence() == 7)
+        #expect(try await cache.readInitializationMarker() == true)
+
+        let restartedStore = ProductIndexStore(
+            source: DataProductIndexSource(data: try signedData(document: low, key: privateKey)),
+            cache: FileProductIndexCache(fileURL: cacheURL, sequenceURL: sequenceURL, initializationMarkerURL: markerURL),
+            verifier: verifier,
+            freshnessPolicy: policy,
+            now: { now }
+        )
+        let fallback = try await restartedStore.refresh()
+        #expect(fallback.source == .cache)
+        #expect(fallback.document.sequence == 7)
+
+        // A live Store retains its in-memory floor when the persisted sidecar is lowered or
+        // removed. Neither state may turn the next low network index into a bootstrap.
+        let liveSource = MutableIndexSource(data: try signedData(document: accepted, key: privateKey))
+        let liveStore = ProductIndexStore(
+            source: liveSource,
+            cache: FileProductIndexCache(fileURL: cacheURL, sequenceURL: sequenceURL, initializationMarkerURL: markerURL),
+            verifier: verifier,
+            freshnessPolicy: policy,
+            now: { now }
+        )
+        #expect(try await liveStore.refresh().document.sequence == 7)
+        try JSONEncoder().encode(UInt64(6)).write(to: sequenceURL)
+        do {
+            _ = try await liveStore.refresh()
+            Issue.record("A live Store accepted a lower sidecar floor")
+        } catch ModaReleaseProtocolError.replayFloorMismatch {
+        }
+        // Removing only the cache leaves a lower sidecar. The in-memory floor must remain 7.
+        try FileManager.default.removeItem(at: cacheURL)
+        await liveSource.setData(try signedData(document: low, key: privateKey))
+        do {
+            _ = try await liveStore.refresh()
+            Issue.record("A live Store accepted a sequence below its in-memory floor")
+        } catch ModaReleaseProtocolError.sequenceRollback {
+        }
+
+        // A sidecar read failure must preserve that same in-memory floor.
+        try FileManager.default.removeItem(at: sequenceURL)
+        try FileManager.default.createDirectory(at: sequenceURL, withIntermediateDirectories: true)
+        do {
+            _ = try await liveStore.refresh()
+            Issue.record("A live Store accepted a sequence after sidecar read failure")
+        } catch ModaReleaseProtocolError.sequenceRollback {
+        }
+        try FileManager.default.removeItem(at: sequenceURL)
+
+        // Restore the cache file for the missing-sidecar case below while keeping the marker.
+        let acceptedCached = CachedProductIndex(
+            envelope: try ProductIndexSigner(keyID: "test-key", privateKey: privateKey).sign(accepted),
+            cachedAt: now,
+            acceptedSequence: 7
+        )
+        try ModaReleaseProtocol.makeEncoder().encode(acceptedCached).write(to: cacheURL)
+
+        // Removing only the floor makes an existing cache fail closed.
+        let missingSidecarStore = ProductIndexStore(
+            source: DataProductIndexSource(data: try signedData(document: low, key: privateKey)),
+            cache: FileProductIndexCache(fileURL: cacheURL, sequenceURL: sequenceURL, initializationMarkerURL: markerURL),
+            verifier: verifier,
+            freshnessPolicy: policy,
+            now: { now }
+        )
+        do {
+            _ = try await missingSidecarStore.refresh()
+            Issue.record("An existing file cache bootstrapped after sidecar deletion")
+        } catch ModaReleaseProtocolError.replayFloorUnavailable {
+        }
+
+        // A malformed floor is equally fail closed.
+        try Data("broken".utf8).write(to: sequenceURL)
+        do {
+            _ = try await missingSidecarStore.loadVerifiedCache()
+            Issue.record("An existing file cache loaded with a malformed sidecar")
+        } catch ModaReleaseProtocolError.replayFloorUnavailable {
+        }
+
+        // With marker retained, removing both replaceable files does not create a new bootstrap.
+        try FileManager.default.removeItem(at: cacheURL)
+        try FileManager.default.removeItem(at: sequenceURL)
+        let noFilesStore = ProductIndexStore(
+            source: DataProductIndexSource(data: try signedData(document: low, key: privateKey)),
+            cache: FileProductIndexCache(fileURL: cacheURL, sequenceURL: sequenceURL, initializationMarkerURL: markerURL),
+            verifier: verifier,
+            freshnessPolicy: policy,
+            now: { now }
+        )
+        do {
+            _ = try await noFilesStore.refresh()
+            Issue.record("A marked file store bootstrapped after cache and sidecar deletion")
+        } catch ModaReleaseProtocolError.replayFloorUnavailable {
+        }
+
+        // A fresh cache with a blocked sidecar path must reject bootstrap success.
+        let blockedParent = directory.appendingPathComponent("blocked")
+        try Data("file".utf8).write(to: blockedParent)
+        let failingCache = FileProductIndexCache(
+            fileURL: directory.appendingPathComponent("fresh.json"),
+            sequenceURL: blockedParent.appendingPathComponent("sequence"),
+            initializationMarkerURL: directory.appendingPathComponent("fresh.initialized")
+        )
+        let failingBootstrap = ProductIndexStore(
+            source: DataProductIndexSource(data: try signedData(document: accepted, key: privateKey)),
+            cache: failingCache,
+            verifier: verifier,
+            freshnessPolicy: policy,
+            now: { now }
+        )
+        do {
+            _ = try await failingBootstrap.refresh()
+            Issue.record("Bootstrap succeeded while replay floor sidecar persistence failed")
+        } catch ModaReleaseProtocolError.cachePersistenceFailed {
         }
     }
 

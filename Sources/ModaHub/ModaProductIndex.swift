@@ -221,17 +221,29 @@ public protocol ProductIndexCache: Sendable {
     /// Persists the replay floor separately from the replaceable payload cache.
     func readAcceptedSequence() async throws -> UInt64?
     func writeAcceptedSequence(_ sequence: UInt64) async throws
+    /// Records that this store has accepted at least one signed index. It remains after the
+    /// replaceable cache and replay-floor files are removed, so a restarted Store cannot silently
+    /// become a first-install bootstrap.
+    func readInitializationMarker() async throws -> Bool?
+    func writeInitializationMarker() async throws
 }
 
 public actor FileProductIndexCache: ProductIndexCache {
     public let fileURL: URL
     private let fileManager: FileManager
     public let sequenceURL: URL
+    public let initializationMarkerURL: URL
 
-    public init(fileURL: URL, fileManager: FileManager = .default, sequenceURL: URL? = nil) {
+    public init(
+        fileURL: URL,
+        fileManager: FileManager = .default,
+        sequenceURL: URL? = nil,
+        initializationMarkerURL: URL? = nil
+    ) {
         self.fileURL = fileURL
         self.fileManager = fileManager
         self.sequenceURL = sequenceURL ?? fileURL.appendingPathExtension("sequence")
+        self.initializationMarkerURL = initializationMarkerURL ?? fileURL.appendingPathExtension("initialized")
     }
 
     public func read() async throws -> CachedProductIndex {
@@ -261,15 +273,34 @@ public actor FileProductIndexCache: ProductIndexCache {
         let data = try JSONEncoder().encode(sequence)
         try data.write(to: sequenceURL, options: [.atomic])
     }
+
+    public func readInitializationMarker() async throws -> Bool? {
+        guard fileManager.fileExists(atPath: initializationMarkerURL.path) else { return nil }
+        let data = try Data(contentsOf: initializationMarkerURL)
+        return try JSONDecoder().decode(Bool.self, from: data)
+    }
+
+    public func writeInitializationMarker() async throws {
+        let directory = initializationMarkerURL.deletingLastPathComponent()
+        try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+        let data = try JSONEncoder().encode(true)
+        try data.write(to: initializationMarkerURL, options: [.atomic])
+    }
 }
 
 public actor MemoryProductIndexCache: ProductIndexCache {
     private var value: CachedProductIndex?
     private var acceptedSequence: UInt64?
+    private var initializationMarker: Bool?
 
-    public init(value: CachedProductIndex? = nil, acceptedSequence: UInt64? = nil) {
+    public init(
+        value: CachedProductIndex? = nil,
+        acceptedSequence: UInt64? = nil,
+        initializationMarker: Bool? = nil
+    ) {
         self.value = value
         self.acceptedSequence = acceptedSequence
+        self.initializationMarker = initializationMarker
     }
 
     public func read() async throws -> CachedProductIndex {
@@ -287,6 +318,14 @@ public actor MemoryProductIndexCache: ProductIndexCache {
 
     public func writeAcceptedSequence(_ sequence: UInt64) async throws {
         acceptedSequence = sequence
+    }
+
+    public func readInitializationMarker() async throws -> Bool? {
+        initializationMarker
+    }
+
+    public func writeInitializationMarker() async throws {
+        initializationMarker = true
     }
 }
 
@@ -378,6 +417,9 @@ public actor ProductIndexStore {
             envelope = try ModaReleaseProtocol.makeDecoder().decode(SignedProductIndexEnvelope.self, from: data)
             document = try verifier.verify(envelope)
             try validateGeneratedAt(document.generatedAt)
+            if replayState.floor == nil && !replayState.canBootstrap {
+                throw ModaReleaseProtocolError.replayFloorUnavailable
+            }
             try validateSequence(document.sequence)
         } catch {
             return try fallbackToCache(replayState: replayState, after: error)
@@ -387,6 +429,7 @@ public actor ProductIndexStore {
             // This sidecar is atomic and independent from the replaceable envelope. It must be
             // durable before a network result is reported as accepted.
             try await cache.writeAcceptedSequence(document.sequence)
+            try await cache.writeInitializationMarker()
             try await cache.write(CachedProductIndex(
                 envelope: envelope,
                 cachedAt: now(),
@@ -418,6 +461,7 @@ public actor ProductIndexStore {
     private struct ReplayState {
         let cached: CachedProductIndex?
         let floor: UInt64?
+        let canBootstrap: Bool
     }
 
     private func readReplayState() async throws -> ReplayState {
@@ -431,27 +475,48 @@ public actor ProductIndexStore {
             throw ModaReleaseProtocolError.replayFloorUnavailable
         }
 
-        let floor: UInt64?
+        let sidecarFloor: UInt64?
+        var sidecarReadFailed = false
         do {
-            floor = try await cache.readAcceptedSequence()
+            sidecarFloor = try await cache.readAcceptedSequence()
         } catch {
             // Missing, malformed, or unreadable sidecar is fail-closed whenever it could guard
-            // a cache or a previously accepted network index.
+            // a cache or a previously accepted network index. A live Store may still retain its
+            // in-memory floor and repair the sidecar with a newer network index.
+            sidecarFloor = nil
+            sidecarReadFailed = true
+        }
+
+        let marker: Bool?
+        do {
+            marker = try await cache.readInitializationMarker()
+        } catch {
+            if cached == nil, sidecarFloor == nil, acceptedSequence == nil {
+                throw ModaReleaseProtocolError.initializationMarkerUnavailable
+            }
+            marker = nil
+        }
+
+        if cached != nil && (sidecarFloor == nil || sidecarReadFailed) {
             throw ModaReleaseProtocolError.replayFloorUnavailable
         }
 
-        if cached != nil && floor == nil {
-            throw ModaReleaseProtocolError.replayFloorUnavailable
-        }
-
-        if let cached, let floor {
+        if let cached, let sidecarFloor {
             let document = try verifier.verify(cached.envelope)
-            guard document.sequence == floor else {
+            guard document.sequence == sidecarFloor else {
                 throw ModaReleaseProtocolError.replayFloorMismatch
             }
         }
+
+        let floor = maxOptional(acceptedSequence, sidecarFloor)
         acceptedSequence = floor
-        return ReplayState(cached: cached, floor: floor)
+        let hasPersistedAcceptance = marker == true || sidecarFloor != nil || cached != nil
+        let canBootstrap = !hasPersistedAcceptance
+            && !sidecarReadFailed
+            && marker == nil
+            && cached == nil
+            && acceptedSequence == nil
+        return ReplayState(cached: cached, floor: floor, canBootstrap: canBootstrap)
     }
 
     private func fallbackToCache(replayState: ReplayState, after networkError: Error) throws -> ProductIndexRefreshResult {
@@ -480,6 +545,15 @@ public actor ProductIndexStore {
         }
         try validateSequence(document.sequence)
         return document
+    }
+
+    private func maxOptional(_ lhs: UInt64?, _ rhs: UInt64?) -> UInt64? {
+        switch (lhs, rhs) {
+        case let (lhs?, rhs?): return max(lhs, rhs)
+        case let (lhs?, nil): return lhs
+        case let (nil, rhs?): return rhs
+        case (nil, nil): return nil
+        }
     }
 
     private func validateSequence(_ sequence: UInt64) throws {

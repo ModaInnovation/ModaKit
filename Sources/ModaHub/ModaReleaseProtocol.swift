@@ -72,6 +72,7 @@ public enum ModaReleaseProtocolError: Error, Equatable, Sendable {
     case cachePersistenceFailed
     case replayFloorUnavailable
     case replayFloorMismatch
+    case initializationMarkerUnavailable
 }
 
 public struct ModaSchemaVersion: Codable, Equatable, Hashable, Sendable, RawRepresentable {

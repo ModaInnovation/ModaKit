@@ -20,6 +20,7 @@ public struct ModaDiagnosticsSection: View {
 
     @ViewState private var showingFeedbackSheet = false
     @ViewState private var banner: FeedbackBannerState?
+    @ViewState private var isPresentingExportPanel = false
     @ViewState private var isExporting = false
 
     public init(
@@ -61,7 +62,7 @@ public struct ModaDiagnosticsSection: View {
                         Button(ModaDiagnosticsLocalization.localized("导出诊断包…", in: locale)) {
                             exportBundle()
                         }
-                        .disabled(isExporting)
+                        .disabled(isPresentingExportPanel || isExporting)
 
                         Button(ModaDiagnosticsLocalization.localized("复制环境信息", in: locale)) {
                             copySummary()
@@ -152,7 +153,8 @@ public struct ModaDiagnosticsSection: View {
 
     @MainActor
     private func exportBundle() {
-        guard !isExporting else { return }
+        guard !isPresentingExportPanel && !isExporting else { return }
+        isPresentingExportPanel = true
         let env = DiagnosticEnvironment.current(appName: config.appName, locale: locale, homeDirectory: center.homeDirectory)
         Task { @MainActor in
             let result = await DiagnosticBundleExporter.presentSavePanelAsync(
@@ -168,6 +170,7 @@ public struct ModaDiagnosticsSection: View {
                 }
             )
             isExporting = false
+            isPresentingExportPanel = false
             switch result {
             case .success(let url):
                 if url != nil {
@@ -196,6 +199,7 @@ public struct ModaFeedbackView: View {
 
     @ViewState private var draft: IssueReportDraft
     @ViewState private var banner: FeedbackBannerState?
+    @ViewState private var isPresentingExportPanel = false
     @ViewState private var isExporting = false
     @ViewState private var showDetails: Bool
     @ViewState private var showDiagnosticBreakdown = false
@@ -473,7 +477,7 @@ public struct ModaFeedbackView: View {
 
                 Menu {
                     Button(ModaDiagnosticsLocalization.localized("导出诊断包…", in: locale), action: exportBundle)
-                        .disabled(isExporting)
+                        .disabled(isPresentingExportPanel || isExporting)
 
                     Button(ModaDiagnosticsLocalization.localized("复制报告", in: locale), action: copyReport)
 
@@ -583,7 +587,8 @@ public struct ModaFeedbackView: View {
 
     @MainActor
     private func exportBundle() {
-        guard !isExporting else { return }
+        guard !isPresentingExportPanel && !isExporting else { return }
+        isPresentingExportPanel = true
         let report = buildCurrentReport()
         Task { @MainActor in
             let result = await DiagnosticBundleExporter.presentSavePanelAsync(
@@ -600,6 +605,7 @@ public struct ModaFeedbackView: View {
                 }
             )
             isExporting = false
+            isPresentingExportPanel = false
             switch result {
             case .success(let url):
                 if url != nil {

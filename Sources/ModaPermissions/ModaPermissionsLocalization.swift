@@ -19,6 +19,7 @@ public enum ModaPermissionsLocalization {
             "已完整授权": "All apps",
             "需重新打开应用": "Relaunch required",
             "打开系统设置": "Open System Settings",
+            "重新检测": "Refresh",
             "立即重新打开应用": "Relaunch Now",
             "查看操作步骤": "Show Steps",
             "已授权部分 App": "Granted for Selected Apps",

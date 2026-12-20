@@ -312,9 +312,11 @@ public struct ModaUpdatePill: View {
                 }
                 .padding(.horizontal, 10)
                 .frame(height: 28)
-                .background(
-                    hovered ? ModaTheme.selectedFill.opacity(1.25) : ModaTheme.selectedFill,
-                    in: shape
+                .background(ModaTheme.selectedFill, in: shape)
+                .overlay(
+                    shape
+                        .fill(hovered ? ModaTheme.accentFill.opacity(0.08) : .clear)
+                        .allowsHitTesting(false)
                 )
                 .overlay(shape.strokeBorder(ModaTheme.selectedBorder, lineWidth: 0.75))
                 .contentShape(shape)

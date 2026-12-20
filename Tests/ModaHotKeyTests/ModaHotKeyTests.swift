@@ -582,4 +582,151 @@ struct ModaHotKeyTests {
 
         center.unregisterAll()
     }
+
+    @Test("Clicking cancel (x) inside recorder anchor cancels recording without clearing existing shortcut")
+    @MainActor
+    func clickingCancelInsideAnchorPreservesExistingShortcut() throws {
+        let suiteName = "ModaHotKeyTests.cancelX.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let backend = MockHotKeyBackend()
+        let center = HotKeyCenter<SampleAction>(
+            defaults: defaults,
+            storageKey: "shortcuts",
+            locale: makeLocale(.english),
+            backend: backend
+        )
+        center.start()
+        defer { center.unregisterAll() }
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 320, height: 120),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        let contentView = try #require(window.contentView)
+        // Anchor spans the full outer HStack covering both the recorder button and the trailing x button.
+        let anchorView = NSView(frame: NSRect(x: 40, y: 40, width: 160, height: 26))
+        contentView.addSubview(anchorView)
+
+        let originalCapture = try #require(center.bindings[.capture])
+        center.beginRecording(.capture, anchorView: anchorView)
+        #expect(center.editing == .capture)
+
+        // Mouse down on the trailing x button (inside anchorView bounds) must NOT cancel prematurely.
+        let clickOnX = try #require(
+            NSEvent.mouseEvent(
+                with: .leftMouseDown,
+                location: NSPoint(x: 188, y: 53),
+                modifierFlags: [],
+                timestamp: 0,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: 1,
+                clickCount: 1,
+                pressure: 1
+            )
+        )
+        _ = center.handleMonitoredEvent(clickOnX)
+        #expect(center.editing == .capture)
+
+        // Button's onClear action sees center.editing == .capture and cancels without deleting the existing combo.
+        if center.editing == .capture {
+            center.cancelRecording()
+        } else {
+            center.assign(nil, to: .capture)
+        }
+        #expect(center.editing == nil)
+        #expect(center.bindings[.capture] == originalCapture)
+
+        // Clicking outside anchorView bounds immediately cancels recording.
+        center.beginRecording(.capture, anchorView: anchorView)
+        #expect(center.editing == .capture)
+        let clickOutside = try #require(
+            NSEvent.mouseEvent(
+                with: .leftMouseDown,
+                location: NSPoint(x: 10, y: 10),
+                modifierFlags: [],
+                timestamp: 0,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: 2,
+                clickCount: 1,
+                pressure: 1
+            )
+        )
+        _ = center.handleMonitoredEvent(clickOutside)
+        #expect(center.editing == nil)
+        #expect(center.bindings[.capture] == originalCapture)
+
+        // Same invariant holds for StandaloneRecorderController.
+        var standaloneCombo: KeyCombo? = originalCapture
+        let controller = StandaloneRecorderController()
+        controller.anchorBox.view = anchorView
+        controller.startRecording(
+            allowClear: true,
+            policy: .standard,
+            locale: makeLocale(.english),
+            onComboChanged: { standaloneCombo = $0 },
+            validate: nil,
+            onError: nil
+        )
+        #expect(controller.isRecording)
+        _ = controller.handleMonitoredEvent(clickOnX)
+        #expect(controller.isRecording)
+        if controller.isRecording {
+            controller.stopRecording(clearError: true)
+        } else {
+            standaloneCombo = nil
+        }
+        #expect(!controller.isRecording)
+        #expect(standaloneCombo == originalCapture)
+    }
+
+    @Test("StandaloneRecorderController deallocates without retain cycle and restores HotKeyCenter registrations")
+    @MainActor
+    func standaloneControllerDeallocatesCleanlyAndResumesHotKeys() {
+        let suiteName = "ModaHotKeyTests.standaloneDeinit.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let backend = MockHotKeyBackend()
+        let center = HotKeyCenter<SampleAction>(
+            defaults: defaults,
+            storageKey: "shortcuts",
+            locale: makeLocale(.english),
+            backend: backend
+        )
+        center.start()
+        defer { center.unregisterAll() }
+        #expect(backend.activeRegistrations.count == 3)
+
+        weak var weakController: StandaloneRecorderController?
+        do {
+            let controller = StandaloneRecorderController()
+            weakController = controller
+            controller.startRecording(
+                allowClear: true,
+                policy: .standard,
+                locale: makeLocale(.english),
+                onComboChanged: { _ in },
+                validate: nil,
+                onError: nil
+            )
+            #expect(controller.isRecording)
+            #expect(controller.isMonitoringLocalEvents)
+            #expect(center.isSuspended)
+            #expect(backend.activeRegistrations.isEmpty)
+            #expect(ModaSettingsWindow.isCapturingShortcut)
+            // Intentionally drop controller without calling stopRecording() (simulating abrupt window close).
+        }
+
+        #expect(weakController == nil)
+        #expect(!center.isSuspended)
+        #expect(backend.activeRegistrations.count == 3)
+        #expect(!ModaSettingsWindow.isCapturingShortcut)
+    }
 }

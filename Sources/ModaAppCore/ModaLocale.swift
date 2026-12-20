@@ -89,6 +89,17 @@ public final class ModaLocale {
         }
     }
 
+    /// Registers multiple feature-module localization tables upfront (e.g. during app startup)
+    /// so direct `tr(_:)` / `ModaLocale.localized(_:)` lookups translate immediately even before
+    /// a module's views or controllers are instantiated.
+    public static func registerModuleLocalizations(_ modules: [ModaModuleLocalization]) {
+        moduleTranslations.withLock { storage in
+            for module in modules where storage[module.domain] == nil {
+                storage[module.domain] = module.english
+            }
+        }
+    }
+
     internal static func clearRegisteredTranslations(for domain: String) {
         moduleTranslations.withLock { storage in
             _ = storage.removeValue(forKey: domain)
@@ -120,8 +131,8 @@ public final class ModaLocale {
             return value
         }
         if let value = Self.moduleTranslations.withLock({ storage -> String? in
-            for translations in storage.values {
-                if let match = translations[key] {
+            for domain in storage.keys.sorted() {
+                if let match = storage[domain]?[key] {
                     return match
                 }
             }
@@ -148,13 +159,16 @@ public final class ModaLocale {
 
     /// Core/shared English translations owned by `ModaAppCore`.
     /// Feature-specific translations live in their respective modules (`ModaDesign`,
-    /// `ModaUpdate`, `ModaDiagnostics`, `ModaPermissions`, `ModaHotKey`).
+    /// `ModaUpdate`, `ModaDiagnostics`, `ModaPermissions`, `ModaHotKey`) and register
+    /// automatically when those modules are entered, or eagerly via
+    /// `ModaLocale.registerModuleLocalizations(_:)`.
     public static let builtInEnglish: [String: String] = [
         "通用": "General",
         "更新": "Updates",
         "关于": "About",
         "语言": "Language",
         "外观": "Appearance",
+        "界面": "Appearance",
         "浅色": "Light",
         "深色": "Dark",
         "系统": "System",

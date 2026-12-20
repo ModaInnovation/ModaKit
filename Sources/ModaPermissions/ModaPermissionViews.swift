@@ -134,6 +134,14 @@ public struct ModaPermissionRow: View {
                         .buttonStyle(ActionStyle(prominent: prominentAction && currentStatus != .waitingForGrant, size: .small))
                         .disabled(actionDisabled)
                 }
+
+                if monitor == nil, let onRefresh {
+                    IconAction(
+                        title: ModaPermissionsLocalization.localized("重新检测", in: locale),
+                        symbol: "arrow.clockwise",
+                        action: onRefresh
+                    )
+                }
             }
             .animation(ModaMotion.animation(ModaMotion.quick, reducedMotion: reducedMotion), value: currentStatus)
         }

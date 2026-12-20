@@ -92,6 +92,7 @@ public final class ModaSettingsWindow: NSWindow {
         onWillClose: (() -> Void)? = nil,
         @ViewBuilder content: () -> Content
     ) {
+        ModaDesignLocalization.register()
         self.managesActivationPolicy = managesActivationPolicy
         self.activationCoordinator = activationCoordinator ?? .shared
         self.tabCount = tabCount

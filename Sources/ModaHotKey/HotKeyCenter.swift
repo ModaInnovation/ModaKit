@@ -250,6 +250,17 @@ internal final class HotKeyRecordingCoordinator {
     }
 }
 
+@MainActor
+internal func isMouseEventInsideAnchor(_ event: NSEvent, anchorView: NSView?) -> Bool {
+    guard let anchor = anchorView,
+          let eventWindow = event.window,
+          eventWindow === anchor.window else {
+        return false
+    }
+    let localPoint = anchor.convert(event.locationInWindow, from: nil)
+    return anchor.bounds.contains(localPoint)
+}
+
 internal final class LocalKeyEventMonitor {
     private var token: Any?
     private var observers: [NSObjectProtocol] = []
@@ -573,29 +584,29 @@ public final class HotKeyCenter<Action: HotKeyAction>: ObservableObject {
                 self?.cancelRecording()
             },
             handler: { [weak self] event in
-                guard let self, self.editing != nil else { return event }
-                switch event.type {
-                case .flagsChanged:
-                    self.recordingModifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
-                    return event
-                case .leftMouseDown, .rightMouseDown:
-                    if let anchor = self.recordingAnchorView,
-                       let eventWindow = event.window,
-                       eventWindow === anchor.window {
-                        let localPoint = anchor.convert(event.locationInWindow, from: nil)
-                        if anchor.bounds.contains(localPoint) {
-                            return event
-                        }
-                    }
-                    self.cancelRecording()
-                    return event
-                case .keyDown:
-                    return self.handleRecordedEvent(event) ? nil : event
-                default:
-                    return event
-                }
+                self?.handleMonitoredEvent(event) ?? event
             }
         )
+    }
+
+    @discardableResult
+    internal func handleMonitoredEvent(_ event: NSEvent) -> NSEvent? {
+        guard editing != nil else { return event }
+        switch event.type {
+        case .flagsChanged:
+            recordingModifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
+            return event
+        case .leftMouseDown, .rightMouseDown:
+            if isMouseEventInsideAnchor(event, anchorView: recordingAnchorView) {
+                return event
+            }
+            cancelRecording()
+            return event
+        case .keyDown:
+            return handleRecordedEvent(event) ? nil : event
+        default:
+            return event
+        }
     }
 
     public func clearMessage() {

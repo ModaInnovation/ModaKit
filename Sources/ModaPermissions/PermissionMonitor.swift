@@ -417,11 +417,23 @@ public final class PermissionMonitor {
         return relaunchHandler()
     }
 
-    public static func defaultRelaunchApplication(bundleURL: URL = Bundle.main.bundleURL) -> Bool {
+    public static func defaultRelaunchApplication(
+        bundleURL: URL = Bundle.main.bundleURL,
+        currentPID: pid_t = ProcessInfo.processInfo.processIdentifier
+    ) -> Bool {
         guard bundleURL.pathExtension == "app" else { return false }
+        let script = """
+        i=0
+        while kill -0 "$2" 2>/dev/null; do
+            i=$((i + 1))
+            if [ "$i" -ge 50 ]; then exit 0; fi
+            sleep 0.1
+        done
+        /usr/bin/open -n "$1"
+        """
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
-        process.arguments = ["-c", "sleep 0.35; /usr/bin/open -n \"$1\"", "_", bundleURL.path]
+        process.arguments = ["-c", script, "_", bundleURL.path, String(currentPID)]
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
         do {

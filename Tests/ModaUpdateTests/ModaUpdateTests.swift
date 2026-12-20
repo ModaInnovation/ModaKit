@@ -96,9 +96,9 @@ struct ModaUpdateTests {
         #expect(!center.autoInstallAfterManualClick)
     }
 
-    @Test("First-time permission request enables automatic update checks by default")
+    @Test("First-time permission request enables automatic update checks by default and respects setAutomatic(false)")
     @MainActor
-    func firstTimePermissionEnablesAutomaticChecks() {
+    func firstTimePermissionRespectsAutomaticPreference() {
         let center = UpdateCenter(bundle: .main)
         #expect(center.automatic)
 
@@ -107,9 +107,17 @@ struct ModaUpdateTests {
         center.show(request) { response = $0 }
         #expect(response?.automaticUpdateChecks == true)
         #expect(response?.sendSystemProfile == false)
+
+        // If user explicitly disabled automatic checks before permission prompt, reply must respect false.
+        center.setAutomatic(false)
+        #expect(!center.automatic)
+        var disabledResponse: SUUpdatePermissionResponse?
+        center.show(request) { disabledResponse = $0 }
+        #expect(disabledResponse?.automaticUpdateChecks == false)
+        #expect(!center.automatic)
     }
 
-    @Test("Extracts and sanitizes HTML and plain-text release notes summaries")
+    @Test("Extracts and sanitizes HTML and plain-text release notes summaries without double-decoding entities")
     @MainActor
     func releaseNotesSanitizationAndSummary() {
         let html = """
@@ -120,6 +128,7 @@ struct ModaUpdateTests {
             <li>Improved dark mode &amp; high-contrast surfaces</li>
             <li>Fixed shortcut recorder focus handling &#8212; no ghost state</li>
             <li>Added lightweight update pill &quot;ready&quot; badge</li>
+            <li>Escaped example: &amp;lt;tag&amp;gt; and &amp;#8212; stay escaped</li>
         </ul>
         """
         let summary = UpdateCenter.summarizeReleaseNotes(html: html)
@@ -130,6 +139,9 @@ struct ModaUpdateTests {
         #expect(summary?.contains("• Improved dark mode & high-contrast surfaces") == true)
         #expect(summary?.contains("— no ghost state") == true)
         #expect(summary?.contains("\"ready\"") == true)
+        // Double-escaped entities must NOT decode twice into literal <tag> or em-dash.
+        #expect(summary?.contains("Escaped example: &lt;tag&gt; and &#8212; stay escaped") == true)
+        #expect(summary?.contains("<tag>") == false)
 
         // Long notes truncate cleanly with ellipsis.
         let manyLines = (1...12).map { "<li>Change item \($0)</li>" }.joined()
@@ -205,6 +217,8 @@ struct ModaUpdateTests {
             #expect(ModaUpdateLocalization.localized(key, in: en) == expected)
             #expect(en.localized(key) == expected)
         }
+        #expect(en.localized("检查更新") == "Check for Updates")
+        #expect(en.localized("自动检查更新") == "Check for Updates Automatically")
 
         // ModaUpdatePill & ModaUpdateBanner hide when idle, show when ready.
         let pillIdle = ModaUpdatePill(center: center, locale: en) {}

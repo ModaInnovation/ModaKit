@@ -688,6 +688,24 @@ struct ModaDiagnosticsTests {
             #expect(en.localized(key) == expected, "Missing English translation for: \(key)")
         }
 
+        // Verify all 11 legacy diagnostics keys remain translated for backward compatibility.
+        let legacyDiagnosticsKeys = [
+            "反馈问题",
+            "诊断包",
+            "导出诊断报告…",
+            "复制环境摘要",
+            "复制 Markdown",
+            "复现细节",
+            "附加信息",
+            "暂无近期错误",
+            "已复制环境摘要",
+            "填写说明并附上脱敏环境与错误日志。",
+            "诊断信息仅保存在本机，已自动脱敏路径与凭据，发送前可自行检查。",
+        ]
+        for key in legacyDiagnosticsKeys {
+            #expect(en.localized(key) != key, "Missing legacy diagnostics translation for: \(key)")
+        }
+
         #expect(IssueCategory.bug.title(in: zh) == "问题报告")
         #expect(IssueCategory.bug.title(in: en) == "Issue Report")
         #expect(IssueCategory.feature.title(in: en) == "Feature Request")

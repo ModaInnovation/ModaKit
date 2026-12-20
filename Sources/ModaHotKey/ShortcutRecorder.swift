@@ -6,7 +6,7 @@ import SwiftUI
 
 private typealias ViewState<Value> = SwiftUI.State<Value>
 
-private final class RecorderAnchorBox {
+internal final class RecorderAnchorBox {
     weak var view: NSView?
 }
 
@@ -118,7 +118,6 @@ private struct RecorderControlContent: View {
                     recorderLabel
                 }
                 .buttonStyle(.plain)
-                .background(RecorderAnchorView(box: anchorBox).allowsHitTesting(false))
                 .onHover { hovered = $0 }
                 .accessibilityLabel(accessibilityText)
                 .help(helpText)
@@ -158,6 +157,7 @@ private struct RecorderControlContent: View {
                     .opacity(canClear ? 1 : 0)
                 }
             }
+            .background(RecorderAnchorView(box: anchorBox).allowsHitTesting(false))
 
             if showsInlineError && !activeError.isEmpty {
                 ModaInlineBanner(
@@ -314,6 +314,131 @@ private struct ManagedShortcutRecorderView<Action: HotKeyAction>: View {
     }
 }
 
+@MainActor
+internal final class StandaloneRecorderController: ObservableObject {
+    @Published var isRecording = false
+    @Published var activeModifiers: NSEvent.ModifierFlags = []
+    @Published var errorMessage = ""
+
+    let anchorBox = RecorderAnchorBox()
+    private let monitor: LocalKeyEventMonitor
+    private let sessionGuard = RecordingSessionGuard()
+
+    private var allowClear = true
+    private var policy: HotKeyValidationPolicy = .standard
+    private var locale: ModaLocale = .shared
+    private var onComboChanged: ((KeyCombo?) -> Void)?
+    private var validate: ((KeyCombo) -> String?)?
+    private var onError: ((String) -> Void)?
+
+    internal var isMonitoringLocalEvents: Bool {
+        monitor.isActive
+    }
+
+    init(notificationCenter: NotificationCenter = .default) {
+        self.monitor = LocalKeyEventMonitor(notificationCenter: notificationCenter)
+    }
+
+    deinit {
+        // monitor and sessionGuard clean up their own resources deterministically in deinit.
+    }
+
+    func startRecording(
+        allowClear: Bool,
+        policy: HotKeyValidationPolicy,
+        locale: ModaLocale,
+        onComboChanged: @escaping (KeyCombo?) -> Void,
+        validate: ((KeyCombo) -> String?)?,
+        onError: ((String) -> Void)?
+    ) {
+        stopRecording(clearError: true)
+        self.allowClear = allowClear
+        self.policy = policy
+        self.locale = locale
+        self.onComboChanged = onComboChanged
+        self.validate = validate
+        self.onError = onError
+        isRecording = true
+        activeModifiers = []
+        errorMessage = ""
+        sessionGuard.begin()
+
+        monitor.start(
+            onFocusLost: { [weak self] in
+                self?.stopRecording(clearError: true)
+            },
+            handler: { [weak self] event in
+                self?.handleMonitoredEvent(event) ?? event
+            }
+        )
+    }
+
+    @discardableResult
+    internal func handleMonitoredEvent(_ event: NSEvent) -> NSEvent? {
+        guard isRecording else { return event }
+        switch event.type {
+        case .flagsChanged:
+            activeModifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
+            return event
+        case .leftMouseDown, .rightMouseDown:
+            if isMouseEventInsideAnchor(event, anchorView: anchorBox.view) {
+                return event
+            }
+            stopRecording(clearError: true)
+            return event
+        case .keyDown:
+            guard !event.isARepeat else { return nil }
+            let keyCode = Int(event.keyCode)
+            let mods = event.modifierFlags.intersection([.command, .control, .option, .shift])
+
+            if keyCode == kVK_Escape {
+                stopRecording(clearError: true)
+                return nil
+            }
+            if allowClear && (keyCode == kVK_Delete || keyCode == kVK_ForwardDelete) && mods.isEmpty {
+                onComboChanged?(nil)
+                stopRecording(clearError: true)
+                return nil
+            }
+
+            do {
+                let candidate = try KeyCombo.from(event: event, policy: policy)
+                if let conflictMessage = validate?(candidate), !conflictMessage.isEmpty {
+                    errorMessage = conflictMessage
+                    onError?(conflictMessage)
+                    return nil
+                }
+                onComboChanged?(candidate)
+                stopRecording(clearError: true)
+            } catch let error as HotKeyValidationError {
+                let message = error.localizedMessage(in: locale)
+                errorMessage = message
+                onError?(message)
+            } catch {
+                let message = error.localizedDescription
+                errorMessage = message
+                onError?(message)
+            }
+            return nil
+        default:
+            return event
+        }
+    }
+
+    func stopRecording(clearError: Bool) {
+        monitor.stop()
+        isRecording = false
+        activeModifiers = []
+        if clearError {
+            errorMessage = ""
+        }
+        onComboChanged = nil
+        validate = nil
+        onError = nil
+        sessionGuard.end()
+    }
+}
+
 private struct StandaloneShortcutRecorderView: View {
     @Binding var combo: KeyCombo?
     let title: String
@@ -327,12 +452,7 @@ private struct StandaloneShortcutRecorderView: View {
     let validate: ((KeyCombo) -> String?)?
     let onError: ((String) -> Void)?
 
-    @ViewState private var localRecording = false
-    @ViewState private var localModifiers: NSEvent.ModifierFlags = []
-    @ViewState private var localError = ""
-    @ViewState private var monitor = LocalKeyEventMonitor()
-    @ViewState private var sessionGuard = RecordingSessionGuard()
-    @ViewState private var anchorBox = RecorderAnchorBox()
+    @StateObject private var controller = StandaloneRecorderController()
 
     var body: some View {
         RecorderControlContent(
@@ -340,124 +460,55 @@ private struct StandaloneShortcutRecorderView: View {
             currentCombo: combo,
             defaultCombo: defaultCombo,
             isFailed: isFailed,
-            isRecording: localRecording,
-            activeModifiers: localModifiers,
-            activeError: localError,
+            isRecording: controller.isRecording,
+            activeModifiers: controller.activeModifiers,
+            activeError: controller.errorMessage,
             allowClear: allowClear,
             allowReset: allowReset && defaultCombo != nil,
             showsInlineError: showsInlineError,
             locale: locale,
-            anchorBox: anchorBox,
+            anchorBox: controller.anchorBox,
             onToggleRecording: {
-                if localRecording {
-                    stopRecording(clearError: true)
+                if controller.isRecording {
+                    controller.stopRecording(clearError: true)
                 } else {
-                    startRecording()
+                    let comboBinding = $combo
+                    controller.startRecording(
+                        allowClear: allowClear,
+                        policy: policy,
+                        locale: locale,
+                        onComboChanged: { comboBinding.wrappedValue = $0 },
+                        validate: validate,
+                        onError: onError
+                    )
                 }
             },
             onClear: {
-                if localRecording {
-                    stopRecording(clearError: true)
+                if controller.isRecording {
+                    controller.stopRecording(clearError: true)
                 } else {
                     combo = nil
-                    localError = ""
+                    controller.errorMessage = ""
                 }
             },
             onReset: defaultCombo.map { fallback in
                 {
-                    if localRecording {
-                        stopRecording(clearError: true)
+                    if controller.isRecording {
+                        controller.stopRecording(clearError: true)
                     }
                     if let conflictMessage = validate?(fallback), !conflictMessage.isEmpty {
-                        localError = conflictMessage
+                        controller.errorMessage = conflictMessage
                         onError?(conflictMessage)
                         return
                     }
                     combo = fallback
-                    localError = ""
+                    controller.errorMessage = ""
                 }
             }
         )
         .onDisappear {
-            stopRecording(clearError: false)
+            controller.stopRecording(clearError: false)
         }
-    }
-
-    private func startRecording() {
-        stopRecording(clearError: true)
-        localRecording = true
-        localModifiers = []
-        localError = ""
-        sessionGuard.begin()
-        monitor.start(
-            onFocusLost: {
-                stopRecording(clearError: true)
-            },
-            handler: { event in
-                switch event.type {
-                case .flagsChanged:
-                    localModifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
-                    return event
-                case .leftMouseDown, .rightMouseDown:
-                    if let anchor = anchorBox.view,
-                       let eventWindow = event.window,
-                       eventWindow === anchor.window {
-                        let localPoint = anchor.convert(event.locationInWindow, from: nil)
-                        if anchor.bounds.contains(localPoint) {
-                            return event
-                        }
-                    }
-                    stopRecording(clearError: true)
-                    return event
-                case .keyDown:
-                    guard !event.isARepeat else { return nil }
-                    let keyCode = Int(event.keyCode)
-                    let mods = event.modifierFlags.intersection([.command, .control, .option, .shift])
-
-                    if keyCode == kVK_Escape {
-                        stopRecording(clearError: true)
-                        return nil
-                    }
-                    if allowClear && (keyCode == kVK_Delete || keyCode == kVK_ForwardDelete) && mods.isEmpty {
-                        combo = nil
-                        stopRecording(clearError: true)
-                        return nil
-                    }
-
-                    do {
-                        let candidate = try KeyCombo.from(event: event, policy: policy)
-                        if let conflictMessage = validate?(candidate), !conflictMessage.isEmpty {
-                            localError = conflictMessage
-                            onError?(conflictMessage)
-                            return nil
-                        }
-                        combo = candidate
-                        stopRecording(clearError: true)
-                    } catch let error as HotKeyValidationError {
-                        let message = error.localizedMessage(in: locale)
-                        localError = message
-                        onError?(message)
-                    } catch {
-                        let message = error.localizedDescription
-                        localError = message
-                        onError?(message)
-                    }
-                    return nil
-                default:
-                    return event
-                }
-            }
-        )
-    }
-
-    private func stopRecording(clearError: Bool) {
-        monitor.stop()
-        localRecording = false
-        localModifiers = []
-        if clearError {
-            localError = ""
-        }
-        sessionGuard.end()
     }
 }
 

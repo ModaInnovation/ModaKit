@@ -169,8 +169,7 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
     // MARK: - SPUUserDriver
 
     public func show(_ request: SPUUpdatePermissionRequest, reply: @escaping (SUUpdatePermissionResponse) -> Void) {
-        let enableAutomatic = defaultAutomaticChecks
-        automatic = enableAutomatic
+        let enableAutomatic = automatic
         reply(SUUpdatePermissionResponse(automaticUpdateChecks: enableAutomatic, sendSystemProfile: false))
     }
 
@@ -249,6 +248,8 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
     public func showUpdateReleaseNotesFailedToDownloadWithError(_ error: Error) {}
 
     public func showUpdateNotFoundWithError(_ error: Error, acknowledgement: @escaping () -> Void) {
+        cancellation = nil
+        choice = nil
         autoInstallAfterManualClick = false
         pendingVersion = nil
         releaseNotesHTML = nil
@@ -268,6 +269,8 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
     }
 
     public func showUpdaterError(_ error: Error, acknowledgement: @escaping () -> Void) {
+        cancellation = nil
+        choice = nil
         autoInstallAfterManualClick = false
         let message = error.localizedDescription
         phase = .failed(message)
@@ -460,7 +463,6 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
     private static func decodeHTMLEntities(_ text: String) -> String {
         var result = text
             .replacingOccurrences(of: "&nbsp;", with: " ")
-            .replacingOccurrences(of: "&amp;", with: "&")
             .replacingOccurrences(of: "&lt;", with: "<")
             .replacingOccurrences(of: "&gt;", with: ">")
             .replacingOccurrences(of: "&quot;", with: "\"")
@@ -485,7 +487,9 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
                 result.replaceSubrange(fullRange, with: String(scalar))
             }
         }
-        return result
+
+        // Decode &amp; last so double-escaped entities like &amp;lt;tag&amp;gt; are never decoded twice.
+        return result.replacingOccurrences(of: "&amp;", with: "&")
     }
 
     private static func stringEncoding(fromIANAName name: String?) -> String.Encoding? {

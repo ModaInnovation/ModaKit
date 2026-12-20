@@ -12,6 +12,22 @@ private func makeLocale(_ language: ModaLanguage) -> ModaLocale {
     return ModaLocale(defaults: defaults, preferredLanguages: { ["en-US"] })
 }
 
+@MainActor
+private func waitUntil(
+    timeout: TimeInterval = 2.0,
+    pollIntervalNanoseconds: UInt64 = 10_000_000,
+    condition: @MainActor () -> Bool
+) async throws -> Bool {
+    let deadline = Date().addingTimeInterval(timeout)
+    while !condition() {
+        if Date() >= deadline {
+            return false
+        }
+        try await Task.sleep(nanoseconds: pollIntervalNanoseconds)
+    }
+    return true
+}
+
 @Suite("ModaPermissions")
 struct ModaPermissionsTests {
     @Test("Resolves AccessPane across macOS 15, 26, 27.0, and 27.3+ with localized titles and URLs")
@@ -271,7 +287,10 @@ struct ModaPermissionsTests {
 
         // Granting permission is picked up automatically by polling -> stops polling, fires callback & activates app.
         liveStatuses[.accessibility] = .granted
-        try await Task.sleep(nanoseconds: 100_000_000)
+        let grantedObserved = try await waitUntil(timeout: 2.0) {
+            monitor.status(for: .accessibility) == .granted && !monitor.isPolling
+        }
+        #expect(grantedObserved)
 
         #expect(monitor.status(for: .accessibility) == .granted)
         #expect(!monitor.isPolling)
@@ -300,7 +319,10 @@ struct ModaPermissionsTests {
         #expect(monitor.status(for: .postEvent) == .waitingForGrant)
         #expect(monitor.isPolling)
 
-        try await Task.sleep(nanoseconds: 130_000_000)
+        let timeoutObserved = try await waitUntil(timeout: 2.0) {
+            !monitor.isPolling && monitor.status(for: .postEvent) == .denied
+        }
+        #expect(timeoutObserved)
         #expect(!monitor.isPolling)
         #expect(monitor.status(for: .postEvent) == .denied)
     }

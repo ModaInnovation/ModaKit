@@ -345,21 +345,22 @@ private struct ModaSettingsNavRow<ID: Hashable>: View {
             HStack(spacing: 8) {
                 Image(systemName: item.symbol)
                     .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(selected ? ModaTheme.accentText : ModaTheme.textPrimary)
                     .frame(width: 18)
                     .accessibilityHidden(true)
                 Text(item.title)
                     .font(.system(size: 13, weight: selected ? .semibold : .medium))
+                    .foregroundStyle(selected ? ModaTheme.selectedText : ModaTheme.textPrimary)
                     .lineLimit(1)
                     .truncationMode(.tail)
                 Spacer(minLength: 4)
                 if item.hasBadge {
                     Circle()
-                        .fill(ModaTheme.accentFill)
+                        .fill(selected ? ModaTheme.accentText : ModaTheme.accent)
                         .frame(width: 6, height: 6)
                         .accessibilityHidden(true)
                 }
             }
-            .foregroundStyle(selected ? ModaTheme.accentText : ModaTheme.textPrimary)
             .padding(.horizontal, 10)
             .frame(height: 32)
             .background(selected ? ModaTheme.selectedFill : hovered ? ModaTheme.surfaceWell : .clear, in: shape)

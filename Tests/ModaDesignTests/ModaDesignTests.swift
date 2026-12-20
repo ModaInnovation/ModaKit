@@ -84,7 +84,136 @@ struct ModaDesignTests {
         let selectedLight = try resolvedSRGB(ModaTheme.nsSelectedFill, in: .aqua)
         let selectedDark = try resolvedSRGB(ModaTheme.nsSelectedFill, in: .darkAqua)
         #expect(abs(selectedLight.a - 0.12) < 0.005)
-        #expect(abs(selectedDark.a - 0.22) < 0.005)
+        #expect(abs(selectedDark.a - 0.28) < 0.005)
+    }
+
+    private func srgbToLinear(_ component: CGFloat) -> CGFloat {
+        component <= 0.03928 ? component / 12.92 : pow((component + 0.055) / 1.055, 2.4)
+    }
+
+    private func relativeLuminance(_ rgb: (r: CGFloat, g: CGFloat, b: CGFloat)) -> CGFloat {
+        0.2126 * srgbToLinear(rgb.r) + 0.7152 * srgbToLinear(rgb.g) + 0.0722 * srgbToLinear(rgb.b)
+    }
+
+    private func composite(
+        _ overlay: (r: CGFloat, g: CGFloat, b: CGFloat, a: CGFloat),
+        over background: (r: CGFloat, g: CGFloat, b: CGFloat)
+    ) -> (r: CGFloat, g: CGFloat, b: CGFloat) {
+        (
+            r: overlay.r * overlay.a + background.r * (1 - overlay.a),
+            g: overlay.g * overlay.a + background.g * (1 - overlay.a),
+            b: overlay.b * overlay.a + background.b * (1 - overlay.a)
+        )
+    }
+
+    private func contrastRatio(
+        _ first: (r: CGFloat, g: CGFloat, b: CGFloat),
+        _ second: (r: CGFloat, g: CGFloat, b: CGFloat)
+    ) -> CGFloat {
+        let l1 = relativeLuminance(first)
+        let l2 = relativeLuminance(second)
+        return (max(l1, l2) + 0.05) / (min(l1, l2) + 0.05)
+    }
+
+    @Test("Sidebar selected text, accent text, and prominent buttons meet WCAG AA contrast in Light, Dark, and High Contrast")
+    func wcagContrastForSidebarAndAccents() throws {
+        let darkSidebarTypical: (r: CGFloat, g: CGFloat, b: CGFloat) = (0x30 / 255.0, 0x32 / 255.0, 0x3A / 255.0)
+        let darkSidebarBright: (r: CGFloat, g: CGFloat, b: CGFloat) = (0x40 / 255.0, 0x43 / 255.0, 0x4E / 255.0)
+        let lightSidebar: (r: CGFloat, g: CGFloat, b: CGFloat) = (0xEA / 255.0, 0xEC / 255.0, 0xEF / 255.0)
+        let white: (r: CGFloat, g: CGFloat, b: CGFloat) = (1, 1, 1)
+
+        // Dark mode: selected sidebar row text over translucent sidebar + selectedFill
+        let selFillDark = try resolvedSRGB(ModaTheme.nsSelectedFill, in: .darkAqua, highContrast: false)
+        let selTextDark = try resolvedSRGB(ModaTheme.nsSelectedText, in: .darkAqua, highContrast: false)
+        let accentTextDark = try resolvedSRGB(ModaTheme.nsAccentText, in: .darkAqua, highContrast: false)
+        let accentDark = try resolvedSRGB(ModaTheme.nsAccent, in: .darkAqua, highContrast: false)
+        let cardDark = try resolvedSRGB(ModaTheme.nsCard, in: .darkAqua, highContrast: false)
+        let canvasDark = try resolvedSRGB(ModaTheme.nsCanvas, in: .darkAqua, highContrast: false)
+        let tertiaryDark = try resolvedSRGB(ModaTheme.nsTextTertiary, in: .darkAqua, highContrast: false)
+
+        let selBgDarkTypical = composite(selFillDark, over: darkSidebarTypical)
+        let selBgDarkBright = composite(selFillDark, over: darkSidebarBright)
+        #expect(contrastRatio((selTextDark.r, selTextDark.g, selTextDark.b), selBgDarkTypical) >= 4.5)
+        #expect(contrastRatio((selTextDark.r, selTextDark.g, selTextDark.b), selBgDarkBright) >= 4.5)
+        #expect(contrastRatio((accentTextDark.r, accentTextDark.g, accentTextDark.b), selBgDarkTypical) >= 4.5)
+        #expect(contrastRatio((accentTextDark.r, accentTextDark.g, accentTextDark.b), (cardDark.r, cardDark.g, cardDark.b)) >= 4.5)
+        #expect(contrastRatio((accentDark.r, accentDark.g, accentDark.b), (cardDark.r, cardDark.g, cardDark.b)) >= 4.5)
+        #expect(contrastRatio((accentDark.r, accentDark.g, accentDark.b), (canvasDark.r, canvasDark.g, canvasDark.b)) >= 4.5)
+        #expect(contrastRatio((tertiaryDark.r, tertiaryDark.g, tertiaryDark.b), (cardDark.r, cardDark.g, cardDark.b)) >= 4.5)
+
+        // Dark High Contrast: selected sidebar text reaches WCAG AAA (>= 7.0) over typical dark sidebar
+        let selFillDarkHC = try resolvedSRGB(ModaTheme.nsSelectedFill, in: .accessibilityHighContrastDarkAqua, highContrast: true)
+        let selTextDarkHC = try resolvedSRGB(ModaTheme.nsSelectedText, in: .accessibilityHighContrastDarkAqua, highContrast: true)
+        let selBgDarkHC = composite(selFillDarkHC, over: darkSidebarTypical)
+        #expect(contrastRatio((selTextDarkHC.r, selTextDarkHC.g, selTextDarkHC.b), selBgDarkHC) >= 7.0)
+
+        // Light mode: selected sidebar text over light sidebar + selectedFill, plus ModaUpdatePill hover overlay
+        let selFillLight = try resolvedSRGB(ModaTheme.nsSelectedFill, in: .aqua, highContrast: false)
+        let selTextLight = try resolvedSRGB(ModaTheme.nsSelectedText, in: .aqua, highContrast: false)
+        let accentFillLight = try resolvedSRGB(ModaTheme.nsAccentFill, in: .aqua, highContrast: false)
+        let selBgLight = composite(selFillLight, over: lightSidebar)
+        #expect(contrastRatio((selTextLight.r, selTextLight.g, selTextLight.b), selBgLight) >= 4.5)
+        let pillHoverBgLight = composite((accentFillLight.r, accentFillLight.g, accentFillLight.b, 0.04), over: selBgLight)
+        #expect(contrastRatio((selTextLight.r, selTextLight.g, selTextLight.b), pillHoverBgLight) >= 4.5)
+
+        // Prominent buttons: white text on accentFill must meet WCAG AA across all 4 appearance states
+        for (appearance, hc) in [
+            (NSAppearance.Name.aqua, false),
+            (NSAppearance.Name.darkAqua, false),
+            (NSAppearance.Name.accessibilityHighContrastAqua, true),
+            (NSAppearance.Name.accessibilityHighContrastDarkAqua, true),
+        ] {
+            let fill = try resolvedSRGB(ModaTheme.nsAccentFill, in: appearance, highContrast: hc)
+            #expect(contrastRatio(white, (fill.r, fill.g, fill.b)) >= 4.5)
+        }
+    }
+
+    @Test("ModaTheme.appearanceTraits resolves Light, Dark, VibrantDark, and High Contrast without override")
+    func appearanceTraitsWithoutOverride() throws {
+        ModaTheme.highContrastOverride.withLock { $0 = nil }
+        let systemHC = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+
+        let aqua = try #require(NSAppearance(named: .aqua))
+        let darkAqua = try #require(NSAppearance(named: .darkAqua))
+        let vibrantDark = try #require(NSAppearance(named: .vibrantDark))
+
+        let aquaTraits = ModaTheme.appearanceTraits(aqua)
+        #expect(!aquaTraits.isDark)
+        #expect(aquaTraits.isHighContrast == systemHC)
+
+        let darkTraits = ModaTheme.appearanceTraits(darkAqua)
+        #expect(darkTraits.isDark)
+        #expect(darkTraits.isHighContrast == systemHC)
+
+        let vibrantDarkTraits = ModaTheme.appearanceTraits(vibrantDark)
+        #expect(vibrantDarkTraits.isDark)
+        #expect(vibrantDarkTraits.isHighContrast == systemHC)
+
+        // When Increase Contrast is enabled at the workspace level, both Aqua and DarkAqua resolve high contrast.
+        let systemHCAqua = ModaTheme.appearanceTraits(aqua, systemIncreaseContrast: true)
+        #expect(!systemHCAqua.isDark)
+        #expect(systemHCAqua.isHighContrast)
+
+        let systemHCDark = ModaTheme.appearanceTraits(darkAqua, systemIncreaseContrast: true)
+        #expect(systemHCDark.isDark)
+        #expect(systemHCDark.isHighContrast)
+
+        // Explicit Accessibility / HighContrast appearance names resolve high contrast even when systemIncreaseContrast is false.
+        let namedHCAqua = ModaTheme.appearanceTraits(
+            name: .accessibilityHighContrastAqua,
+            bestDarkMatch: .aqua,
+            systemIncreaseContrast: false
+        )
+        #expect(!namedHCAqua.isDark)
+        #expect(namedHCAqua.isHighContrast)
+
+        let namedHCDark = ModaTheme.appearanceTraits(
+            name: .accessibilityHighContrastDarkAqua,
+            bestDarkMatch: .darkAqua,
+            systemIncreaseContrast: false
+        )
+        #expect(namedHCDark.isDark)
+        #expect(namedHCDark.isHighContrast)
     }
 
     @Test("Design tokens and motion helpers meet specifications")

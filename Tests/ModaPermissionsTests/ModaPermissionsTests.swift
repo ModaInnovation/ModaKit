@@ -358,4 +358,47 @@ struct ModaPermissionsTests {
         _ = legacyRow.body
         _ = guideCard.body
     }
+
+    @Test("PermissionMonitor.defaultRelaunchApplication defers marker and relaunch script until willTerminateNotification")
+    @MainActor
+    func defaultRelaunchDefersUntilWillTerminate() {
+        let suiteName = "ModaPermRelaunch.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defer { PermissionMonitor.clearPendingRelaunchObserver() }
+
+        let center = NotificationCenter()
+        let appURL = URL(fileURLWithPath: "/Applications/Sample.app")
+        var terminatedRequested = 0
+        var spawnedCount = 0
+
+        let started = PermissionMonitor.defaultRelaunchApplication(
+            bundleURL: appURL,
+            currentPID: 12345,
+            notificationCenter: center,
+            defaults: defaults,
+            spawnRelaunchScript: { _, _ in
+                spawnedCount += 1
+                return true
+            },
+            requestTerminate: {
+                terminatedRequested += 1
+            }
+        )
+        #expect(started)
+        #expect(terminatedRequested == 1)
+
+        // Before willTerminateNotification (e.g. if user cancels termination): no marker and no script spawned.
+        #expect(spawnedCount == 0)
+        #expect(!AppLaunch.hasPendingRelaunch(defaults: defaults))
+
+        // Once willTerminateNotification fires: marker is recorded and relaunch script runs exactly once.
+        center.post(name: NSApplication.willTerminateNotification, object: nil)
+        #expect(spawnedCount == 1)
+        #expect(AppLaunch.hasPendingRelaunch(defaults: defaults))
+
+        // Subsequent notifications must not spawn duplicates.
+        center.post(name: NSApplication.willTerminateNotification, object: nil)
+        #expect(spawnedCount == 1)
+    }
 }

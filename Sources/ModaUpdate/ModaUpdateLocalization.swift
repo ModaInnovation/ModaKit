@@ -27,6 +27,7 @@ public enum ModaUpdateLocalization {
             "更新已安装": "Update installed",
             "立即更新": "Update Now",
             "安装并重启": "Install and Relaunch",
+            "重试重启": "Retry Relaunch",
             "稍后": "Later",
             "更新内容": "What's New",
             "版本记录": "Release Notes",

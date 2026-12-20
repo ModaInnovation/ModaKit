@@ -5,7 +5,7 @@ import SwiftUI
 import Testing
 @testable import ModaAppCore
 
-@Suite("ModaAppCore")
+@Suite("ModaAppCore", .serialized)
 struct ModaAppCoreTests {
     @Test("Resolves system language from preferred languages")
     func resolvesSystemLanguage() {
@@ -71,6 +71,179 @@ struct ModaAppCoreTests {
         }
         #expect(duplicateBackground == nil)
         #expect(!backgroundReopened)
+    }
+
+    @Test("AppLaunch retries lock acquisition during relaunch handoff and releaseAllLocks frees held descriptors")
+    func relaunchLockRetryAndReleaseAll() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ModaKitRelaunchLock-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let lockURL = dir.appendingPathComponent("instance.lock")
+        let holderFD = try #require(AppLaunch.interactive.acquireLock(at: lockURL) {})
+
+        // Simulate an exiting predecessor releasing its lock shortly after the new process starts.
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.08) {
+            AppLaunch.releaseLock(holderFD)
+        }
+
+        var reopened = false
+        let successorFD = AppLaunch.interactive.acquireLock(
+            at: lockURL,
+            retryTimeout: 1.0,
+            retryInterval: 0.02
+        ) {
+            reopened = true
+        }
+        #expect(successorFD != nil)
+        #expect(!reopened)
+        if let successorFD {
+            AppLaunch.releaseLock(successorFD)
+        }
+
+        // claimInstance(at:) + releaseAllLocks() hands off cleanly to the next instance.
+        let claimed = AppLaunch.interactive.claimInstance(at: lockURL) {
+            Issue.record("Initial claim should not reopen")
+        }
+        #expect(claimed)
+        #expect(AppLaunch.heldLockCount >= 1)
+
+        AppLaunch.releaseAllLocks()
+        #expect(AppLaunch.heldLockCount == 0)
+
+        let nextFD = AppLaunch.interactive.acquireLock(at: lockURL) {
+            Issue.record("Lock should be free after releaseAllLocks()")
+        }
+        #expect(nextFD != nil)
+        if let nextFD {
+            AppLaunch.releaseLock(nextFD)
+        }
+    }
+
+    @Test("AppLaunch pending relaunch marker honors TTL and single consumption")
+    func pendingRelaunchMarkerLifecycle() {
+        let suiteName = "ModaKitRelaunchMarker.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        #expect(!AppLaunch.hasPendingRelaunch(defaults: defaults, now: t0))
+
+        AppLaunch.markPendingRelaunch(defaults: defaults, now: t0)
+        #expect(AppLaunch.hasPendingRelaunch(defaults: defaults, now: t0.addingTimeInterval(5)))
+        #expect(!AppLaunch.hasPendingRelaunch(defaults: defaults, now: t0.addingTimeInterval(60), ttl: 30))
+
+        #expect(AppLaunch.consumePendingRelaunch(defaults: defaults, now: t0.addingTimeInterval(10), ttl: 30))
+        // Second consumption returns false.
+        #expect(!AppLaunch.consumePendingRelaunch(defaults: defaults, now: t0.addingTimeInterval(10), ttl: 30))
+    }
+
+    @Test("AppLaunch releases held locks on NSApplication.willTerminateNotification and not before")
+    @MainActor
+    func willTerminateNotificationReleasesHeldLocks() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ModaKitWillTerminate-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        defer { AppLaunch.releaseAllLocks() }
+
+        let lockURL = dir.appendingPathComponent("instance.lock")
+        #expect(AppLaunch.interactive.claimInstance(at: lockURL) {})
+        #expect(AppLaunch.heldLockCount >= 1)
+
+        // Lock remains exclusively held while app is alive.
+        #expect(AppLaunch.background.acquireLock(at: lockURL) {} == nil)
+
+        // Posting willTerminateNotification releases all held locks cleanly.
+        NotificationCenter.default.post(name: NSApplication.willTerminateNotification, object: nil)
+        #expect(AppLaunch.heldLockCount == 0)
+
+        let reacquired = AppLaunch.interactive.acquireLock(at: lockURL) {
+            Issue.record("Lock should be free after willTerminateNotification")
+        }
+        #expect(reacquired != nil)
+        if let reacquired { AppLaunch.releaseLock(reacquired) }
+    }
+
+    @Test("AppLaunch.claimInstance does not block 3s on healthy peer reopen failure and suppresses onReopenFailure when retry succeeds")
+    @MainActor
+    func claimInstanceRetryAndDeferredReopenFailure() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ModaKitClaimRetry-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        defer { AppLaunch.releaseAllLocks() }
+
+        let suiteName = "ModaKitClaimRetry.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let lockURL = dir.appendingPathComponent("instance.lock")
+        let holderFD = try #require(AppLaunch.interactive.acquireLock(at: lockURL) {})
+        var holderOpen = true
+        defer {
+            if holderOpen { AppLaunch.releaseLock(holderFD) }
+        }
+
+        // 1. Healthy live peer whose AppleEvent fails with non-procNotFound error (-1712 timeout):
+        //    must NOT stall for retryTimeout (3.0s) and must deliver onReopenFailure.
+        let timeoutError = NSError(domain: NSOSStatusErrorDomain, code: Int(errAETimeout))
+        var reportedErrors: [NSError] = []
+        let start = Date()
+        let claimedDuringHealthyPeer = AppLaunch.interactive.claimInstance(
+            at: lockURL,
+            bundleIdentifier: "com.modainnovation.test.healthy",
+            defaults: defaults,
+            runningCopiesProvider: { _ in [NSRunningApplication.current] },
+            reopenCopy: { _, onFailure in onFailure?(timeoutError) },
+            retryTimeout: 3.0,
+            retryInterval: 0.05,
+            onReopenFailure: { reportedErrors.append($0 as NSError) }
+        )
+        let elapsed = Date().timeIntervalSince(start)
+        #expect(!claimedDuringHealthyPeer)
+        #expect(elapsed < 0.5)
+        #expect(reportedErrors.count == 1)
+        #expect(reportedErrors.first?.code == Int(errAETimeout))
+
+        // 2. Exiting peer whose AppleEvent fails with procNotFound (-600) and frees lock shortly after:
+        //    must retry, claim the lock, and NOT falsely report onReopenFailure.
+        let procNotFoundError = NSError(domain: NSOSStatusErrorDomain, code: Int(procNotFound))
+        reportedErrors.removeAll()
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.05) {
+            AppLaunch.releaseLock(holderFD)
+        }
+        holderOpen = false
+        let claimedAfterProcNotFound = AppLaunch.interactive.claimInstance(
+            at: lockURL,
+            bundleIdentifier: "com.modainnovation.test.exiting",
+            defaults: defaults,
+            runningCopiesProvider: { _ in [NSRunningApplication.current] },
+            reopenCopy: { _, onFailure in onFailure?(procNotFoundError) },
+            retryTimeout: 1.0,
+            retryInterval: 0.02,
+            onReopenFailure: { reportedErrors.append($0 as NSError) }
+        )
+        #expect(claimedAfterProcNotFound)
+        #expect(reportedErrors.isEmpty)
+        AppLaunch.releaseAllLocks()
+
+        // 3. Injected defaults pending relaunch marker enables retry without touching UserDefaults.standard.
+        let holder2 = try #require(AppLaunch.interactive.acquireLock(at: lockURL) {})
+        AppLaunch.markPendingRelaunch(defaults: defaults)
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.05) {
+            AppLaunch.releaseLock(holder2)
+        }
+        let claimedWithMarker = AppLaunch.interactive.claimInstance(
+            at: lockURL,
+            bundleIdentifier: "com.modainnovation.test.marker",
+            defaults: defaults,
+            runningCopiesProvider: { _ in [NSRunningApplication.current] },
+            reopenCopy: { _, _ in Issue.record("Should not forward reopen when pending relaunch retry succeeds") },
+            retryTimeout: 1.0,
+            retryInterval: 0.02,
+            onReopenFailure: { _ in Issue.record("Should not report reopen failure on successful retry") }
+        )
+        #expect(claimedWithMarker)
+        #expect(!AppLaunch.hasPendingRelaunch(defaults: defaults))
     }
 
     @Test("LoginItemController updates status and records registration errors")

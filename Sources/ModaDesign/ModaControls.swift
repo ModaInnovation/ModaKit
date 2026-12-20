@@ -137,7 +137,7 @@ public struct KeyCap: View {
         let shape = RoundedRectangle(cornerRadius: compact ? 4.5 : 5, style: .continuous)
         Text(verbatim: text)
             .font(.system(size: compact ? 11 : 12, weight: .medium, design: .rounded))
-            .foregroundStyle(highlighted ? ModaTheme.accentText : ModaTheme.textPrimary)
+            .foregroundStyle(highlighted ? ModaTheme.selectedText : ModaTheme.textPrimary)
             .lineLimit(1)
             .padding(.horizontal, compact ? 4.5 : 6)
             .frame(minWidth: compact ? 18 : 22, minHeight: compact ? 18 : 22)

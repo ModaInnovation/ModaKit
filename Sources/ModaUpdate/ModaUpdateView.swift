@@ -225,8 +225,17 @@ public struct ModaUpdateView: View {
                 .buttonStyle(ActionStyle())
             Button(ModaUpdateLocalization.localized("安装并重启", in: locale), action: center.install)
                 .buttonStyle(ActionStyle(prominent: true))
-        case .extracting, .installing:
+        case .extracting:
             if center.progress == nil {
+                ProgressView().controlSize(.small)
+            }
+        case .installing:
+            if center.canRetryTermination {
+                Button(ModaUpdateLocalization.localized("稍后", in: locale), action: center.cancel)
+                    .buttonStyle(ActionStyle())
+                Button(ModaUpdateLocalization.localized("重试重启", in: locale), action: center.retryTermination)
+                    .buttonStyle(ActionStyle(prominent: true))
+            } else if center.progress == nil {
                 ProgressView().controlSize(.small)
             }
         case .failed:
@@ -292,14 +301,14 @@ public struct ModaUpdatePill: View {
                             .controlSize(.mini)
                     } else {
                         Circle()
-                            .fill(center.phase == .ready ? ModaTheme.success : ModaTheme.accentFill)
+                            .fill(center.phase == .ready ? ModaTheme.success : ModaTheme.accentText)
                             .frame(width: 6, height: 6)
                             .accessibilityHidden(true)
                     }
 
                     Text(labelText)
                         .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(ModaTheme.accentText)
+                        .foregroundStyle(ModaTheme.selectedText)
                         .lineLimit(1)
                         .truncationMode(.tail)
 
@@ -307,7 +316,7 @@ public struct ModaUpdatePill: View {
 
                     Image(systemName: "chevron.right")
                         .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(ModaTheme.accentText.opacity(0.8))
+                        .foregroundStyle(ModaTheme.accentText)
                         .accessibilityHidden(true)
                 }
                 .padding(.horizontal, 10)
@@ -315,7 +324,7 @@ public struct ModaUpdatePill: View {
                 .background(ModaTheme.selectedFill, in: shape)
                 .overlay(
                     shape
-                        .fill(hovered ? ModaTheme.accentFill.opacity(0.08) : .clear)
+                        .fill(hovered ? ModaTheme.accentFill.opacity(0.04) : .clear)
                         .allowsHitTesting(false)
                 )
                 .overlay(shape.strokeBorder(ModaTheme.selectedBorder, lineWidth: 0.75))

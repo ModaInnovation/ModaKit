@@ -62,14 +62,30 @@ public enum ModaTheme {
 
     internal static let highContrastOverride = OSAllocatedUnfairLock<Bool?>(initialState: nil)
 
-    internal static func appearanceTraits(_ appearance: NSAppearance) -> (isDark: Bool, isHighContrast: Bool) {
-        let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            || appearance.name.rawValue.localizedCaseInsensitiveContains("Dark")
+    internal static func appearanceTraits(
+        _ appearance: NSAppearance,
+        systemIncreaseContrast: Bool = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+    ) -> (isDark: Bool, isHighContrast: Bool) {
+        appearanceTraits(
+            name: appearance.name,
+            bestDarkMatch: appearance.bestMatch(from: [.darkAqua, .aqua]),
+            systemIncreaseContrast: systemIncreaseContrast
+        )
+    }
+
+    internal static func appearanceTraits(
+        name: NSAppearance.Name,
+        bestDarkMatch: NSAppearance.Name?,
+        systemIncreaseContrast: Bool
+    ) -> (isDark: Bool, isHighContrast: Bool) {
+        let isDark = bestDarkMatch == .darkAqua
+            || name.rawValue.localizedCaseInsensitiveContains("Dark")
         let override = highContrastOverride.withLock { $0 }
         let isHighContrast = override
-            ?? (appearance.bestMatch(from: highContrastAppearances) != nil
-                || appearance.name.rawValue.localizedCaseInsensitiveContains("Accessibility")
-                || NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast)
+            ?? (highContrastAppearances.contains(name)
+                || name.rawValue.localizedCaseInsensitiveContains("Accessibility")
+                || name.rawValue.localizedCaseInsensitiveContains("HighContrast")
+                || systemIncreaseContrast)
         return (isDark, isHighContrast)
     }
 
@@ -114,9 +130,25 @@ public enum ModaTheme {
     public static let nsAccent = dynamicNSColor(
         name: "ModaTheme.accent",
         light: srgb(0x515ADD),
-        dark: srgb(0x6E78FF),
+        dark: srgb(0x949EFF),
         lightHighContrast: srgb(0x3B44C9),
-        darkHighContrast: srgb(0x8E97FF)
+        darkHighContrast: srgb(0xB8C0FF)
+    )
+
+    public static let nsAccentFill = dynamicNSColor(
+        name: "ModaTheme.accentFill",
+        light: srgb(0x515ADD),
+        dark: srgb(0x5B65EC),
+        lightHighContrast: srgb(0x3B44C9),
+        darkHighContrast: srgb(0x4E58E2)
+    )
+
+    public static let nsAccentText = dynamicNSColor(
+        name: "ModaTheme.accentText",
+        light: srgb(0x434CD1),
+        dark: srgb(0xB6BDFF),
+        lightHighContrast: srgb(0x3038B5),
+        darkHighContrast: srgb(0xD8DCFF)
     )
 
     public static let nsCanvas = dynamicNSColor(
@@ -154,9 +186,9 @@ public enum ModaTheme {
     public static let nsTextTertiary = dynamicNSColor(
         name: "ModaTheme.textTertiary",
         light: srgb(0x7B8190),
-        dark: srgb(0x7D8391),
+        dark: srgb(0x8B91A0),
         lightHighContrast: srgb(0x505666),
-        darkHighContrast: srgb(0xA6ACB9)
+        darkHighContrast: srgb(0xB2B8C6)
     )
 
     public static let nsLine = dynamicNSColor(
@@ -186,17 +218,25 @@ public enum ModaTheme {
     public static let nsSelectedFill = dynamicNSColor(
         name: "ModaTheme.selectedFill",
         light: srgb(0x515ADD, alpha: 0.12),
-        dark: srgb(0x6E78FF, alpha: 0.22),
+        dark: srgb(0x6E78FF, alpha: 0.28),
         lightHighContrast: srgb(0x3B44C9, alpha: 0.20),
-        darkHighContrast: srgb(0x8E97FF, alpha: 0.30)
+        darkHighContrast: srgb(0x8E97FF, alpha: 0.34)
+    )
+
+    public static let nsSelectedText = dynamicNSColor(
+        name: "ModaTheme.selectedText",
+        light: srgb(0x434CD1),
+        dark: srgb(0xE8EBFF),
+        lightHighContrast: srgb(0x2B33A8),
+        darkHighContrast: srgb(0xFFFFFF)
     )
 
     public static let nsSelectedBorder = dynamicNSColor(
         name: "ModaTheme.selectedBorder",
         light: srgb(0x515ADD, alpha: 0.32),
-        dark: srgb(0x6E78FF, alpha: 0.46),
+        dark: srgb(0x949EFF, alpha: 0.50),
         lightHighContrast: srgb(0x3B44C9, alpha: 0.58),
-        darkHighContrast: srgb(0x8E97FF, alpha: 0.68)
+        darkHighContrast: srgb(0xB8C0FF, alpha: 0.72)
     )
 
     public static let nsWarning = dynamicNSColor(
@@ -249,8 +289,9 @@ public enum ModaTheme {
     public static let textPrimary = ink
     public static let textSecondary = quiet
     public static let textTertiary = Color(nsColor: nsTextTertiary)
-    public static let accentFill = accent
-    public static let accentText = accent
+    public static let accentFill = Color(nsColor: nsAccentFill)
+    public static let accentText = Color(nsColor: nsAccentText)
+    public static let selectedText = Color(nsColor: nsSelectedText)
     public static let accentSubtle = selectedFill
 
     // MARK: - Brand Font & Resources

@@ -5,21 +5,255 @@ import os
 
 private final class ModaDesignBundleToken {}
 
+public enum ModaTypography {
+    public static let pageTitle = Font.system(size: 20, weight: .semibold)
+    public static let sectionTitle = Font.system(size: 13, weight: .semibold)
+    public static let rowTitle = Font.system(size: 13.5, weight: .medium)
+    public static let body = Font.system(size: 13, weight: .regular)
+    public static let caption = Font.system(size: 12, weight: .regular)
+    public static let mono = Font.system(size: 12, weight: .regular, design: .monospaced)
+}
+
+public enum ModaRadius {
+    public static let control: CGFloat = 7
+    public static let row: CGFloat = 8
+    public static let card: CGFloat = 10
+    public static let panel: CGFloat = 14
+    public static let sheet: CGFloat = 14
+}
+
+public enum ModaSpacing {
+    public static let xxs: CGFloat = 4
+    public static let xs: CGFloat = 6
+    public static let sm: CGFloat = 8
+    public static let md: CGFloat = 12
+    public static let lg: CGFloat = 16
+    public static let xl: CGFloat = 22
+}
+
+public enum ModaMotion {
+    public static let snappy = Animation.snappy
+    public static let quick = Animation.easeOut(duration: 0.15)
+    public static let hover = Animation.easeOut(duration: 0.12)
+
+    public static func animation(_ animation: Animation = quick, reducedMotion: Bool) -> Animation? {
+        reducedMotion ? nil : animation
+    }
+
+    public static func transition(_ transition: AnyTransition = .opacity, reducedMotion: Bool) -> AnyTransition {
+        reducedMotion ? .identity : transition
+    }
+}
+
 public enum ModaTheme {
-    public static let accent = Color(red: 0x51 / 255, green: 0x5A / 255, blue: 0xDD / 255)
+    private static let highContrastAppearances: [NSAppearance.Name] = [
+        .accessibilityHighContrastDarkAqua,
+        .accessibilityHighContrastVibrantDark,
+        .accessibilityHighContrastAqua,
+        .accessibilityHighContrastVibrantLight,
+    ]
+
+    private static func srgb(_ hex: UInt32, alpha: CGFloat = 1) -> NSColor {
+        let r = CGFloat((hex >> 16) & 0xFF) / 255
+        let g = CGFloat((hex >> 8) & 0xFF) / 255
+        let b = CGFloat(hex & 0xFF) / 255
+        return NSColor(srgbRed: r, green: g, blue: b, alpha: alpha)
+    }
+
+    internal static let highContrastOverride = OSAllocatedUnfairLock<Bool?>(initialState: nil)
+
+    internal static func appearanceTraits(_ appearance: NSAppearance) -> (isDark: Bool, isHighContrast: Bool) {
+        let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            || appearance.name.rawValue.localizedCaseInsensitiveContains("Dark")
+        let override = highContrastOverride.withLock { $0 }
+        let isHighContrast = override
+            ?? (appearance.bestMatch(from: highContrastAppearances) != nil
+                || appearance.name.rawValue.localizedCaseInsensitiveContains("Accessibility")
+                || NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast)
+        return (isDark, isHighContrast)
+    }
+
+    public static func dynamicNSColor(
+        name: String? = nil,
+        light: NSColor,
+        dark: NSColor,
+        lightHighContrast: NSColor? = nil,
+        darkHighContrast: NSColor? = nil
+    ) -> NSColor {
+        NSColor(name: name) { appearance in
+            let traits = appearanceTraits(appearance)
+            switch (traits.isDark, traits.isHighContrast) {
+            case (false, false): return light
+            case (true, false): return dark
+            case (false, true): return lightHighContrast ?? light
+            case (true, true): return darkHighContrast ?? dark
+            }
+        }
+    }
+
+    public static func dynamicColor(
+        name: String? = nil,
+        light: NSColor,
+        dark: NSColor,
+        lightHighContrast: NSColor? = nil,
+        darkHighContrast: NSColor? = nil
+    ) -> Color {
+        Color(
+            nsColor: dynamicNSColor(
+                name: name,
+                light: light,
+                dark: dark,
+                lightHighContrast: lightHighContrast,
+                darkHighContrast: darkHighContrast
+            )
+        )
+    }
+
+    // MARK: - Dynamic NSColor Tokens
+
+    public static let nsAccent = dynamicNSColor(
+        name: "ModaTheme.accent",
+        light: srgb(0x515ADD),
+        dark: srgb(0x6E78FF),
+        lightHighContrast: srgb(0x3B44C9),
+        darkHighContrast: srgb(0x8E97FF)
+    )
+
+    public static let nsCanvas = dynamicNSColor(
+        name: "ModaTheme.canvas",
+        light: srgb(0xF6F7FA),
+        dark: srgb(0x1C1D22),
+        lightHighContrast: srgb(0xF0F2F7),
+        darkHighContrast: srgb(0x14151A)
+    )
+
+    public static let nsCard = dynamicNSColor(
+        name: "ModaTheme.card",
+        light: srgb(0xFFFFFF),
+        dark: srgb(0x25272E),
+        lightHighContrast: srgb(0xFFFFFF),
+        darkHighContrast: srgb(0x1E2027)
+    )
+
+    public static let nsInk = dynamicNSColor(
+        name: "ModaTheme.ink",
+        light: srgb(0x252939),
+        dark: srgb(0xF2F4F8),
+        lightHighContrast: srgb(0x10131C),
+        darkHighContrast: srgb(0xFFFFFF)
+    )
+
+    public static let nsQuiet = dynamicNSColor(
+        name: "ModaTheme.quiet",
+        light: srgb(0x5C616E),
+        dark: srgb(0x9BA1AE),
+        lightHighContrast: srgb(0x373C47),
+        darkHighContrast: srgb(0xC6CCD8)
+    )
+
+    public static let nsTextTertiary = dynamicNSColor(
+        name: "ModaTheme.textTertiary",
+        light: srgb(0x7B8190),
+        dark: srgb(0x7D8391),
+        lightHighContrast: srgb(0x505666),
+        darkHighContrast: srgb(0xA6ACB9)
+    )
+
+    public static let nsLine = dynamicNSColor(
+        name: "ModaTheme.line",
+        light: NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.08),
+        dark: NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.11),
+        lightHighContrast: NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.24),
+        darkHighContrast: NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.24)
+    )
+
+    public static let nsWell = dynamicNSColor(
+        name: "ModaTheme.well",
+        light: NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.045),
+        dark: NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.06),
+        lightHighContrast: NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.09),
+        darkHighContrast: NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.12)
+    )
+
+    public static let nsSidebar = dynamicNSColor(
+        name: "ModaTheme.sidebar",
+        light: NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.03),
+        dark: NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.035),
+        lightHighContrast: NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.06),
+        darkHighContrast: NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.07)
+    )
+
+    public static let nsSelectedFill = dynamicNSColor(
+        name: "ModaTheme.selectedFill",
+        light: srgb(0x515ADD, alpha: 0.12),
+        dark: srgb(0x6E78FF, alpha: 0.22),
+        lightHighContrast: srgb(0x3B44C9, alpha: 0.20),
+        darkHighContrast: srgb(0x8E97FF, alpha: 0.30)
+    )
+
+    public static let nsSelectedBorder = dynamicNSColor(
+        name: "ModaTheme.selectedBorder",
+        light: srgb(0x515ADD, alpha: 0.32),
+        dark: srgb(0x6E78FF, alpha: 0.46),
+        lightHighContrast: srgb(0x3B44C9, alpha: 0.58),
+        darkHighContrast: srgb(0x8E97FF, alpha: 0.68)
+    )
+
+    public static let nsWarning = dynamicNSColor(
+        name: "ModaTheme.warning",
+        light: srgb(0xB25C0A),
+        dark: srgb(0xF5A623),
+        lightHighContrast: srgb(0x8A4300),
+        darkHighContrast: srgb(0xFFC14D)
+    )
+
+    public static let nsDanger = dynamicNSColor(
+        name: "ModaTheme.danger",
+        light: srgb(0xC73333),
+        dark: srgb(0xFF6B6B),
+        lightHighContrast: srgb(0xA11A1A),
+        darkHighContrast: srgb(0xFF8C8C)
+    )
+
+    public static let nsSuccess = dynamicNSColor(
+        name: "ModaTheme.success",
+        light: srgb(0x0D7A54),
+        dark: srgb(0x3CD08F),
+        lightHighContrast: srgb(0x075C3E),
+        darkHighContrast: srgb(0x66E6AE)
+    )
+
+    // MARK: - SwiftUI Color Tokens (Legacy-Compatible)
+
+    public static let accent = Color(nsColor: nsAccent)
     public static let tint = accent
-    public static let ink = Color(red: 0x25 / 255, green: 0x29 / 255, blue: 0x39 / 255)
-    public static let quiet = Color(red: 0.36, green: 0.38, blue: 0.43)
-    public static let canvas = Color(red: 0.977, green: 0.979, blue: 0.985)
-    public static let sidebar = Color.black.opacity(0.03)
-    public static let card = Color.white
-    public static let well = Color.black.opacity(0.045)
-    public static let line = Color.black.opacity(0.09)
-    public static let selectedFill = accent.opacity(0.10)
-    public static let selectedBorder = accent.opacity(0.32)
-    public static let warning = Color(red: 0.70, green: 0.36, blue: 0.04)
-    public static let danger = Color(red: 0.78, green: 0.20, blue: 0.20)
-    public static let success = Color(red: 0.05, green: 0.48, blue: 0.33)
+    public static let ink = Color(nsColor: nsInk)
+    public static let quiet = Color(nsColor: nsQuiet)
+    public static let canvas = Color(nsColor: nsCanvas)
+    public static let sidebar = Color(nsColor: nsSidebar)
+    public static let card = Color(nsColor: nsCard)
+    public static let well = Color(nsColor: nsWell)
+    public static let line = Color(nsColor: nsLine)
+    public static let selectedFill = Color(nsColor: nsSelectedFill)
+    public static let selectedBorder = Color(nsColor: nsSelectedBorder)
+    public static let warning = Color(nsColor: nsWarning)
+    public static let danger = Color(nsColor: nsDanger)
+    public static let success = Color(nsColor: nsSuccess)
+
+    // MARK: - Semantic Color Aliases
+
+    public static let surfaceWindow = canvas
+    public static let surfaceElevated = card
+    public static let surfaceWell = well
+    public static let separator = line
+    public static let textPrimary = ink
+    public static let textSecondary = quiet
+    public static let textTertiary = Color(nsColor: nsTextTertiary)
+    public static let accentFill = accent
+    public static let accentText = accent
+    public static let accentSubtle = selectedFill
+
+    // MARK: - Brand Font & Resources
 
     public static let brandFontName = "Outfit-Thin_SemiBold"
 
@@ -57,26 +291,43 @@ public enum ModaTheme {
             ?? Bundle.main.url(forResource: "Outfit-OFL", withExtension: "txt")
     }
 
-    private static let fontRegistration = OSAllocatedUnfairLock(initialState: false)
+    private static let processBrandFontRegistration: Bool = {
+        guard let url = brandFontURL else { return false }
+        var error: Unmanaged<CFError>?
+        if CTFontManagerRegisterFontsForURL(url as CFURL, .process, &error) {
+            return true
+        }
+        if let cfError = error?.takeRetainedValue(),
+           CFErrorGetDomain(cfError) == kCTFontManagerErrorDomain,
+           CFErrorGetCode(cfError) == CTFontManagerError.alreadyRegistered.rawValue {
+            return true
+        }
+        return false
+    }()
 
     @discardableResult
     public static func registerBrandFont() -> Bool {
-        fontRegistration.withLock { registered in
-            if registered { return true }
-            guard let url = brandFontURL else { return false }
-            var error: Unmanaged<CFError>?
-            if CTFontManagerRegisterFontsForURL(url as CFURL, .process, &error) {
-                registered = true
-                return true
-            }
-            if let cfError = error?.takeRetainedValue(),
-               CFErrorGetDomain(cfError) == kCTFontManagerErrorDomain,
-               CFErrorGetCode(cfError) == CTFontManagerError.alreadyRegistered.rawValue {
-                registered = true
-                return true
-            }
-            return false
+        processBrandFontRegistration
+    }
+
+    private static let brandFontLoaded: Bool = {
+        guard registerBrandFont() else { return false }
+        return NSFont(name: brandFontName, size: 14) != nil
+    }()
+
+    public static var isBrandFontAvailable: Bool {
+        brandFontLoaded
+    }
+
+    public static func brandFont(size: CGFloat) -> Font {
+        brandFont(size: size, isCustomAvailable: isBrandFontAvailable)
+    }
+
+    internal static func brandFont(size: CGFloat, isCustomAvailable: Bool) -> Font {
+        if isCustomAvailable {
+            return .custom(brandFontName, size: size)
         }
+        return .system(size: size, weight: .semibold, design: .rounded)
     }
 }
 
@@ -89,15 +340,14 @@ public struct BrandName: View {
         self.prefix = prefix
         self.suffix = suffix
         self.size = size
-        ModaTheme.registerBrandFont()
     }
 
     public var body: some View {
         HStack(spacing: 0) {
-            Text(verbatim: prefix).foregroundStyle(ModaTheme.ink)
-            Text(verbatim: suffix).foregroundStyle(ModaTheme.accent)
+            Text(verbatim: prefix).foregroundStyle(ModaTheme.textPrimary)
+            Text(verbatim: suffix).foregroundStyle(ModaTheme.accentText)
         }
-        .font(.custom(ModaTheme.brandFontName, size: size))
+        .font(ModaTheme.brandFont(size: size))
         .fixedSize()
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(prefix)\(suffix)")

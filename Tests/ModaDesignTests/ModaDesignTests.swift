@@ -1,9 +1,28 @@
+import AppKit
 import Foundation
+import ServiceManagement
+import SwiftUI
 import Testing
+@testable import ModaAppCore
 @testable import ModaDesign
 
-@Suite("ModaDesign")
+@Suite("ModaDesign", .serialized)
 struct ModaDesignTests {
+    private func resolvedSRGB(
+        _ color: NSColor,
+        in appearanceName: NSAppearance.Name,
+        highContrast: Bool = false
+    ) throws -> (r: CGFloat, g: CGFloat, b: CGFloat, a: CGFloat) {
+        let appearance = try #require(NSAppearance(named: appearanceName))
+        ModaTheme.highContrastOverride.withLock { $0 = highContrast }
+        defer { ModaTheme.highContrastOverride.withLock { $0 = nil } }
+        var result: NSColor = color
+        appearance.performAsCurrentDrawingAppearance {
+            result = color.usingColorSpace(.sRGB) ?? color
+        }
+        return (result.redComponent, result.greenComponent, result.blueComponent, result.alphaComponent)
+    }
+
     @Test("Bundles Outfit font and license resources")
     func bundlesBrandFontResources() {
         #expect(ModaTheme.brandFontURL != nil)
@@ -16,19 +35,353 @@ struct ModaDesignTests {
         }
     }
 
-    @Test("registerBrandFont succeeds idempotently")
+    @Test("registerBrandFont succeeds idempotently and falls back gracefully when unavailable")
     func registersBrandFontIdempotently() {
         #expect(ModaTheme.registerBrandFont())
         #expect(ModaTheme.registerBrandFont())
+        _ = ModaTheme.brandFont(size: 18, isCustomAvailable: true)
+        _ = ModaTheme.brandFont(size: 18, isCustomAvailable: false)
     }
 
-    @Test("Settings layout constants meet product guidelines")
+    @Test("Dynamic theme tokens resolve distinctly across Light, Dark, and High Contrast")
+    func dynamicThemeResolvesThreeStates() throws {
+        let accentLight = try resolvedSRGB(ModaTheme.nsAccent, in: .aqua, highContrast: false)
+        let accentDark = try resolvedSRGB(ModaTheme.nsAccent, in: .darkAqua, highContrast: false)
+        let accentLightHC = try resolvedSRGB(ModaTheme.nsAccent, in: .accessibilityHighContrastAqua, highContrast: true)
+        let accentDarkHC = try resolvedSRGB(ModaTheme.nsAccent, in: .accessibilityHighContrastDarkAqua, highContrast: true)
+
+        #expect(abs(accentLight.r - CGFloat(0x51) / 255) < 0.01)
+        #expect(abs(accentLight.g - CGFloat(0x5A) / 255) < 0.01)
+        #expect(abs(accentLight.b - CGFloat(0xDD) / 255) < 0.01)
+        #expect(accentDark.b > accentLight.b)
+        #expect(accentDarkHC.r > accentDark.r)
+        #expect(accentLightHC.r < accentLight.r)
+
+        let canvasLight = try resolvedSRGB(ModaTheme.nsCanvas, in: .aqua)
+        let canvasDark = try resolvedSRGB(ModaTheme.nsCanvas, in: .darkAqua)
+        #expect(canvasLight.r > 0.9)
+        #expect(canvasDark.r < 0.15)
+
+        let cardLight = try resolvedSRGB(ModaTheme.nsCard, in: .aqua)
+        let cardDark = try resolvedSRGB(ModaTheme.nsCard, in: .darkAqua)
+        #expect(cardLight.r > 0.98)
+        #expect(cardDark.r > canvasDark.r && cardDark.r < 0.25)
+
+        let inkLight = try resolvedSRGB(ModaTheme.nsInk, in: .aqua)
+        let inkDark = try resolvedSRGB(ModaTheme.nsInk, in: .darkAqua)
+        #expect(inkLight.r < 0.2)
+        #expect(inkDark.r > 0.9)
+
+        let lineLight = try resolvedSRGB(ModaTheme.nsLine, in: .aqua, highContrast: false)
+        let lineDark = try resolvedSRGB(ModaTheme.nsLine, in: .darkAqua, highContrast: false)
+        let lineLightHC = try resolvedSRGB(ModaTheme.nsLine, in: .accessibilityHighContrastAqua, highContrast: true)
+        let lineDarkHC = try resolvedSRGB(ModaTheme.nsLine, in: .accessibilityHighContrastDarkAqua, highContrast: true)
+        #expect(abs(lineLight.a - 0.08) < 0.005)
+        #expect(abs(lineDark.a - 0.11) < 0.005)
+        #expect(abs(lineLightHC.a - 0.24) < 0.005)
+        #expect(abs(lineDarkHC.a - 0.24) < 0.005)
+
+        let selectedLight = try resolvedSRGB(ModaTheme.nsSelectedFill, in: .aqua)
+        let selectedDark = try resolvedSRGB(ModaTheme.nsSelectedFill, in: .darkAqua)
+        #expect(abs(selectedLight.a - 0.12) < 0.005)
+        #expect(abs(selectedDark.a - 0.22) < 0.005)
+    }
+
+    @Test("Design tokens and motion helpers meet specifications")
+    func designTokensAndMotion() {
+        #expect(ModaRadius.control == 7)
+        #expect(ModaRadius.row == 8)
+        #expect(ModaRadius.card == 10)
+        #expect(ModaRadius.panel == 14)
+        #expect(ModaRadius.sheet == 14)
+
+        #expect(ModaSpacing.xxs < ModaSpacing.xs)
+        #expect(ModaSpacing.xs < ModaSpacing.sm)
+        #expect(ModaSpacing.sm < ModaSpacing.md)
+        #expect(ModaSpacing.md < ModaSpacing.lg)
+        #expect(ModaSpacing.lg < ModaSpacing.xl)
+
+        #expect(ModaMotion.animation(ModaMotion.quick, reducedMotion: true) == nil)
+        #expect(ModaMotion.animation(ModaMotion.quick, reducedMotion: false) != nil)
+    }
+
+    @Test("Settings layout constants meet v2 product guidelines")
     func settingsLayoutConstants() {
-        #expect(ModaSettingsLayout.defaultSize.width >= 680)
+        #expect(ModaSettingsLayout.defaultSize.width >= 720)
         #expect(ModaSettingsLayout.defaultSize.width <= 860)
-        #expect(ModaSettingsLayout.sidebarWidth >= 136)
-        #expect(ModaSettingsLayout.sidebarWidth <= 150)
-        #expect(ModaSettingsLayout.rowMinHeight >= 50)
+        #expect(ModaSettingsLayout.minSize.width <= ModaSettingsLayout.defaultSize.width)
+        #expect(ModaSettingsLayout.maxSize.height >= ModaSettingsLayout.defaultSize.height)
+        #expect(ModaSettingsLayout.sidebarWidth >= 188)
+        #expect(ModaSettingsLayout.sidebarWidth <= 200)
+        #expect(ModaSettingsLayout.rowMinHeight >= 40)
+        #expect(ModaSettingsLayout.rowMinHeight <= 44)
+    }
+
+    @Test("Settings navigation steps cleanly across primary and system groups")
+    func settingsArrowNavigation() {
+        let items = [
+            ModaSettingsNavItem(id: "general", title: "General", symbol: "gear", group: .primary),
+            ModaSettingsNavItem(id: "shortcuts", title: "Shortcuts", symbol: "keyboard", group: .primary),
+            ModaSettingsNavItem(id: "updates", title: "Updates", symbol: "arrow.triangle.2.circlepath", group: .system),
+        ]
+
+        #expect(ModaSettingsNavigation.adjacentID(in: items, current: "general", delta: 1) == "shortcuts")
+        #expect(ModaSettingsNavigation.adjacentID(in: items, current: "shortcuts", delta: 1) == "updates")
+        #expect(ModaSettingsNavigation.adjacentID(in: items, current: "updates", delta: 1) == "updates")
+        #expect(ModaSettingsNavigation.adjacentID(in: items, current: "updates", delta: -1) == "shortcuts")
+        #expect(ModaSettingsNavigation.adjacentID(in: items, current: "general", delta: -1) == "general")
+        #expect(ModaSettingsNavigation.adjacentID(in: items, current: "unknown", delta: 1) == "general")
+    }
+
+    @Test("ModaSettingsWindow keeps Cmd-W/Cmd-Q during text editing, bypasses Cmd-1..9, and bypasses all during shortcut capture")
+    @MainActor
+    func settingsWindowKeyEquivalentRouting() {
+        let textView = NSTextView()
+        let plainView = NSView()
+
+        // Text editing: keep Cmd+W / Cmd+Q, bypass Cmd+1..9
+        #expect(
+            ModaSettingsWindow.resolveKeyEquivalentAction(
+                key: "w",
+                modifiers: .command,
+                tabCount: 4,
+                firstResponder: textView,
+                isCapturingShortcut: false
+            ) == .closeWindow
+        )
+        #expect(
+            ModaSettingsWindow.resolveKeyEquivalentAction(
+                key: "q",
+                modifiers: .command,
+                tabCount: 4,
+                firstResponder: textView,
+                isCapturingShortcut: false
+            ) == .terminateApp
+        )
+        #expect(
+            ModaSettingsWindow.resolveKeyEquivalentAction(
+                key: "1",
+                modifiers: .command,
+                tabCount: 4,
+                firstResponder: textView,
+                isCapturingShortcut: false
+            ) == .passthrough
+        )
+
+        // Shortcut recording: bypass all including Cmd+W / Cmd+Q / Cmd+1..9
+        #expect(
+            ModaSettingsWindow.resolveKeyEquivalentAction(
+                key: "w",
+                modifiers: .command,
+                tabCount: 4,
+                firstResponder: plainView,
+                isCapturingShortcut: true
+            ) == .passthrough
+        )
+        #expect(
+            ModaSettingsWindow.resolveKeyEquivalentAction(
+                key: "q",
+                modifiers: .command,
+                tabCount: 4,
+                firstResponder: plainView,
+                isCapturingShortcut: true
+            ) == .passthrough
+        )
+        #expect(
+            ModaSettingsWindow.resolveKeyEquivalentAction(
+                key: "2",
+                modifiers: .command,
+                tabCount: 4,
+                firstResponder: plainView,
+                isCapturingShortcut: true
+            ) == .passthrough
+        )
+
+        // Normal responder: Cmd+W, Cmd+Q, and in-range Cmd+1..tabCount all work
+        #expect(
+            ModaSettingsWindow.resolveKeyEquivalentAction(
+                key: "2",
+                modifiers: .command,
+                tabCount: 4,
+                firstResponder: plainView,
+                isCapturingShortcut: false
+            ) == .selectTab(1)
+        )
+        #expect(
+            ModaSettingsWindow.resolveKeyEquivalentAction(
+                key: "9",
+                modifiers: .command,
+                tabCount: 4,
+                firstResponder: plainView,
+                isCapturingShortcut: false
+            ) == .passthrough
+        )
+
+        // Custom smaller window size clamps minSize without crashing or clipping
+        let customWindow = ModaSettingsWindow(
+            title: "Compact",
+            size: CGSize(width: 600, height: 420),
+            managesActivationPolicy: false
+        ) {
+            Text("Compact")
+        }
+        #expect(customWindow.minSize.width == 600)
+        #expect(customWindow.minSize.height == 420)
+    }
+
+    @Test("ModaFloatingPanel cleans up monitor on orderOut and keeps open when child window becomes key")
+    @MainActor
+    func floatingPanelOrderOutAndChildWindow() {
+        let panel = ModaFloatingPanel(
+            contentSize: CGSize(width: 240, height: 140),
+            allowsKeyFocus: true,
+            dismissOnResignKey: true,
+            dismissOnOutsideClick: true
+        ) {
+            Text("Panel")
+        }
+
+        panel.show(makeKey: false)
+        #expect(panel.hasOutsideClickMonitor)
+
+        let child = NSWindow(
+            contentRect: CGRect(x: 0, y: 0, width: 120, height: 80),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        panel.addChildWindow(child, ordered: .above)
+        #expect(!panel.shouldDismissOnResignKey(currentKeyWindow: child))
+
+        panel.removeChildWindow(child)
+        panel.orderOut(nil)
+        #expect(!panel.hasOutsideClickMonitor)
+    }
+
+    @Test("ModaHUD cancels prior dismiss task on rapid show, handles infinite/non-positive durations, and wraps long messages")
+    @MainActor
+    func hudRapidShowAndEdgeDurations() async throws {
+        let hud = ModaHUD()
+        defer { hud.dismiss() }
+
+        // First rapid show with short duration
+        hud.show(message: "First toast", duration: 0.05)
+        let firstPanel = hud.activePanel
+        #expect(firstPanel != nil)
+        #expect(hud.hasActiveDismissTask)
+
+        // Immediately replace with second show using longer duration
+        hud.show(
+            message: "A much longer status message that should wrap gracefully onto a second line instead of clipping horizontally inside the HUD panel.",
+            actionTitle: "Undo",
+            action: {},
+            duration: 10
+        )
+        let secondPanel = try #require(hud.activePanel)
+        #expect(secondPanel !== firstPanel)
+        #expect(secondPanel.frame.width <= ModaHUD.maxWidth)
+        #expect(hud.hasActiveDismissTask)
+
+        // Wait past first toast's 0.05s duration: second panel must still be active
+        try await Task.sleep(nanoseconds: 90_000_000)
+        #expect(hud.activePanel === secondPanel)
+
+        // Infinite and non-positive durations must not crash and must not schedule dismiss tasks
+        hud.show(message: "Sticky infinite", duration: .infinity)
+        #expect(hud.activePanel != nil)
+        #expect(!hud.hasActiveDismissTask)
+
+        hud.show(message: "Sticky zero", duration: 0)
+        #expect(hud.activePanel != nil)
+        #expect(!hud.hasActiveDismissTask)
+
+        hud.show(message: "Sticky negative", duration: -2)
+        #expect(hud.activePanel != nil)
+        #expect(!hud.hasActiveDismissTask)
+    }
+
+    @Test("ModaPanelPlacement clamps centered, anchored, and cursor frames safely inside visibleFrame")
+    func panelPlacementSafeBounds() {
+        // Simulates a notched display with menu bar + Dock subtracted from visibleFrame
+        let visible = CGRect(x: 0, y: 72, width: 1440, height: 820)
+        let size = CGSize(width: 320, height: 200)
+
+        let centered = ModaPanelPlacement.centeredFrame(size: size, in: visible)
+        #expect(centered.minX >= visible.minX + 8)
+        #expect(centered.maxX <= visible.maxX - 8)
+        #expect(centered.minY >= visible.minY + 8)
+        #expect(centered.maxY <= visible.maxY - 8)
+        #expect(abs(centered.midX - visible.midX) < 0.5)
+
+        // Large vertical offset must stay inside visibleFrame
+        let clampedTop = ModaPanelPlacement.centeredFrame(size: size, in: visible, verticalOffset: 900)
+        #expect(clampedTop.maxY <= visible.maxY - 8)
+
+        // Anchor near bottom edge flips from .minY (below) to .maxY (above)
+        let bottomAnchor = CGRect(x: 600, y: 90, width: 40, height: 24)
+        let flippedUp = ModaPanelPlacement.anchoredFrame(size: size, anchor: bottomAnchor, preferredEdge: .minY, spacing: 8, in: visible)
+        #expect(flippedUp.minY >= bottomAnchor.maxY)
+        #expect(flippedUp.maxY <= visible.maxY - 8)
+
+        // Anchor near right edge clamps horizontally
+        let rightAnchor = CGRect(x: 1410, y: 600, width: 24, height: 24)
+        let clampedRight = ModaPanelPlacement.anchoredFrame(size: size, anchor: rightAnchor, preferredEdge: .minY, spacing: 8, in: visible)
+        #expect(clampedRight.maxX <= visible.maxX - 8)
+        #expect(clampedRight.minX >= visible.minX + 8)
+
+        // Cursor near bottom-right corner on a secondary display with negative x origin
+        let secondaryVisible = CGRect(x: -1920, y: 40, width: 1920, height: 1000)
+        let cornerCursor = CGPoint(x: -20, y: 60)
+        let nearCursor = ModaPanelPlacement.cursorFrame(size: size, cursor: cornerCursor, in: secondaryVisible)
+        #expect(nearCursor.minX >= secondaryVisible.minX + 8)
+        #expect(nearCursor.maxX <= secondaryVisible.maxX - 8)
+        #expect(nearCursor.minY >= secondaryVisible.minY + 8)
+        #expect(nearCursor.maxY <= secondaryVisible.maxY - 8)
+        #expect(nearCursor.maxX <= cornerCursor.x)
+        #expect(nearCursor.minY >= cornerCursor.y)
+    }
+
+    @Test("Constructs v2 rows, banners, empty states, toasts, and onboarding flow cleanly")
+    @MainActor
+    func constructsDesignPrimitives() {
+        let suiteName = "ModaDesignPrimitiveTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let locale = ModaLocale(defaults: defaults, preferredLanguages: { ["en-US"] })
+        let appearance = ModaAppearancePreference(defaults: defaults, appliesToApplication: false)
+        let loginService = LoginItemController.Service(
+            status: { .notRegistered },
+            register: {},
+            unregister: {},
+            openSettings: {}
+        )
+        let loginController = LoginItemController(service: loginService, isAvailable: true)
+
+        _ = ModaAppearanceRow(preference: appearance, locale: locale)
+        _ = ModaLanguageRow(locale: locale)
+        _ = ModaLoginItemRow(controller: loginController, locale: locale)
+        _ = ModaSettingRow("No Icon Row") { Toggle("No Icon", isOn: .constant(true)) }
+        _ = ModaSettingRow("Icon Row", "gear", detail: "Detail") { Text("Value") }
+        _ = ModaSettingsDivider()
+        _ = ModaSettingsDivider(hasIcon: true)
+        _ = ModaVisualEffectView(material: .sidebar, blendingMode: .behindWindow)
+        _ = ModaInlineBanner(tone: .warning, message: "Permission needed", title: "Action Required", actionTitle: "Open", onAction: {}, onDismiss: {})
+        _ = ModaEmptyState(symbol: "tray", title: "No Items", message: "Copied items will appear here.", actionTitle: "Learn More", onAction: {})
+        _ = ModaToastView(message: "Copied to clipboard", tone: .success, actionTitle: "Undo", onAction: {})
+        _ = ModaOnboardingFlow(
+            productSuffix: "Shot",
+            steps: [
+                ModaOnboardingStep(id: "welcome", title: "Welcome", subtitle: "Fast capture", symbol: "camera"),
+                ModaOnboardingStep(id: "done", title: "Ready"),
+            ],
+            currentStep: .constant(0),
+            locale: locale,
+            onSkip: {},
+            onComplete: {}
+        ) { _ in
+            Text("Step body")
+        }
     }
 
     @Test("Resolves ModaKit_ModaDesign.bundle inside .app/Contents/Resources without invoking Bundle.module")

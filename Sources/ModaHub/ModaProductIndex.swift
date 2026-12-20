@@ -202,7 +202,7 @@ public struct CachedProductIndex: Codable, Equatable, Hashable, Sendable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.envelope = try container.decode(SignedProductIndexEnvelope.self, forKey: .envelope)
         self.cachedAt = try container.decode(Date.self, forKey: .cachedAt)
-        if let acceptedSequence = try container.decodeIfPresent(UInt64.self, forKey: .acceptedSequence) {
+        if let acceptedSequence = try? container.decode(UInt64.self, forKey: .acceptedSequence) {
             self.acceptedSequence = acceptedSequence
         } else {
             let document = try envelope.decodeDocument()
@@ -218,15 +218,20 @@ public struct CachedProductIndex: Codable, Equatable, Hashable, Sendable {
 public protocol ProductIndexCache: Sendable {
     func read() async throws -> CachedProductIndex
     func write(_ value: CachedProductIndex) async throws
+    /// Persists the replay floor separately from the replaceable payload cache.
+    func readAcceptedSequence() async throws -> UInt64?
+    func writeAcceptedSequence(_ sequence: UInt64) async throws
 }
 
 public actor FileProductIndexCache: ProductIndexCache {
     public let fileURL: URL
     private let fileManager: FileManager
+    public let sequenceURL: URL
 
-    public init(fileURL: URL, fileManager: FileManager = .default) {
+    public init(fileURL: URL, fileManager: FileManager = .default, sequenceURL: URL? = nil) {
         self.fileURL = fileURL
         self.fileManager = fileManager
+        self.sequenceURL = sequenceURL ?? fileURL.appendingPathExtension("sequence")
     }
 
     public func read() async throws -> CachedProductIndex {
@@ -243,13 +248,28 @@ public actor FileProductIndexCache: ProductIndexCache {
         let data = try ModaReleaseProtocol.makeEncoder().encode(value)
         try data.write(to: fileURL, options: [.atomic])
     }
+
+    public func readAcceptedSequence() async throws -> UInt64? {
+        guard fileManager.fileExists(atPath: sequenceURL.path) else { return nil }
+        let data = try Data(contentsOf: sequenceURL)
+        return try JSONDecoder().decode(UInt64.self, from: data)
+    }
+
+    public func writeAcceptedSequence(_ sequence: UInt64) async throws {
+        let directory = sequenceURL.deletingLastPathComponent()
+        try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+        let data = try JSONEncoder().encode(sequence)
+        try data.write(to: sequenceURL, options: [.atomic])
+    }
 }
 
 public actor MemoryProductIndexCache: ProductIndexCache {
     private var value: CachedProductIndex?
+    private var acceptedSequence: UInt64?
 
     public init(value: CachedProductIndex? = nil) {
         self.value = value
+        self.acceptedSequence = value?.acceptedSequence
     }
 
     public func read() async throws -> CachedProductIndex {
@@ -259,6 +279,15 @@ public actor MemoryProductIndexCache: ProductIndexCache {
 
     public func write(_ value: CachedProductIndex) async throws {
         self.value = value
+        acceptedSequence = max(acceptedSequence ?? 0, value.acceptedSequence)
+    }
+
+    public func readAcceptedSequence() async throws -> UInt64? {
+        acceptedSequence
+    }
+
+    public func writeAcceptedSequence(_ sequence: UInt64) async throws {
+        acceptedSequence = sequence
     }
 }
 
@@ -337,58 +366,39 @@ public actor ProductIndexStore {
 
     public func refresh() async throws -> ProductIndexRefreshResult {
         await restoreAcceptedSequenceFromCache()
+        let data: Data
         do {
-            let data = try await source.fetchIndexData()
-            let envelope = try ModaReleaseProtocol.makeDecoder().decode(SignedProductIndexEnvelope.self, from: data)
-            let document = try verifier.verify(envelope)
+            data = try await source.fetchIndexData()
+        } catch {
+            return try await fallbackToCache(after: error)
+        }
+
+        let envelope: SignedProductIndexEnvelope
+        let document: ProductIndexDocument
+        do {
+            envelope = try ModaReleaseProtocol.makeDecoder().decode(SignedProductIndexEnvelope.self, from: data)
+            document = try verifier.verify(envelope)
             try validateGeneratedAt(document.generatedAt)
             try validateSequence(document.sequence)
-            currentDocument = document
-            acceptedSequence = max(acceptedSequence ?? 0, document.sequence)
-
-            var warning: String?
-            do {
-                try await cache.write(CachedProductIndex(
-                    envelope: envelope,
-                    cachedAt: now(),
-                    acceptedSequence: document.sequence
-                ))
-            } catch {
-                warning = "Index refreshed but could not update cache: \(error.localizedDescription)"
-            }
-            return ProductIndexRefreshResult(
-                document: document,
-                source: .network,
-                loadedAt: now(),
-                warning: warning
-            )
         } catch {
-            guard freshnessPolicy.offlinePolicy != .disabled else {
-                throw ModaReleaseProtocolError.offlineFallbackDisabled
-            }
-            do {
-                let cached = try await cache.read()
-                let document = try verifier.verify(cached.envelope)
-                guard cached.acceptedSequence == document.sequence else {
-                    throw ModaReleaseProtocolError.sequenceRollback(
-                        previous: cached.acceptedSequence,
-                        received: document.sequence
-                    )
-                }
-                try validateSequence(document.sequence)
-                try validateCachedAt(cached.cachedAt, document: document)
-                currentDocument = document
-                acceptedSequence = max(acceptedSequence ?? 0, document.sequence)
-                return ProductIndexRefreshResult(
-                    document: document,
-                    source: .cache,
-                    loadedAt: now(),
-                    warning: "Using the last verified product index. Network refresh failed: \(error.localizedDescription)"
-                )
-            } catch {
-                throw error
-            }
+            return try await fallbackToCache(after: error)
         }
+
+        do {
+            // This sidecar is atomic and independent from the replaceable envelope. It must be
+            // durable before a network result is reported as accepted.
+            try await cache.writeAcceptedSequence(document.sequence)
+            try await cache.write(CachedProductIndex(
+                envelope: envelope,
+                cachedAt: now(),
+                acceptedSequence: document.sequence
+            ))
+        } catch {
+            throw ModaReleaseProtocolError.cachePersistenceFailed
+        }
+        currentDocument = document
+        acceptedSequence = max(acceptedSequence ?? 0, document.sequence)
+        return ProductIndexRefreshResult(document: document, source: .network, loadedAt: now())
     }
 
     public func loadVerifiedCache() async throws -> ProductIndexRefreshResult {
@@ -411,13 +421,39 @@ public actor ProductIndexStore {
     }
 
     private func restoreAcceptedSequenceFromCache() async {
-        guard acceptedSequence == nil else { return }
-        guard let cached = try? await cache.read(),
-              let document = try? verifier.verify(cached.envelope),
-              cached.acceptedSequence == document.sequence else {
-            return
+        if let persistedSequence = try? await cache.readAcceptedSequence() {
+            acceptedSequence = max(acceptedSequence ?? 0, persistedSequence)
         }
-        acceptedSequence = document.sequence
+        if let cached = try? await cache.read(),
+           let document = try? verifier.verify(cached.envelope) {
+            // The signed document is authoritative for a valid replay floor. If the mutable
+            // metadata is inconsistent, preserve the document sequence instead of dropping it.
+            acceptedSequence = max(acceptedSequence ?? 0, document.sequence)
+        }
+    }
+
+    private func fallbackToCache(after networkError: Error) async throws -> ProductIndexRefreshResult {
+        guard freshnessPolicy.offlinePolicy != .disabled else {
+            throw ModaReleaseProtocolError.offlineFallbackDisabled
+        }
+        let cached = try await cache.read()
+        let document = try verifier.verify(cached.envelope)
+        guard cached.acceptedSequence == document.sequence else {
+            throw ModaReleaseProtocolError.sequenceRollback(
+                previous: cached.acceptedSequence,
+                received: document.sequence
+            )
+        }
+        try validateSequence(document.sequence)
+        try validateCachedAt(cached.cachedAt, document: document)
+        currentDocument = document
+        acceptedSequence = max(acceptedSequence ?? 0, document.sequence)
+        return ProductIndexRefreshResult(
+            document: document,
+            source: .cache,
+            loadedAt: now(),
+            warning: "Using the last verified product index. Network refresh failed: \(networkError.localizedDescription)"
+        )
     }
 
     private func validateSequence(_ sequence: UInt64) throws {

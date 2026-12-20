@@ -199,10 +199,24 @@ public struct SystemProductSignatureInspector: ProductSignatureInspecting {
         guard let source = fields["source"]?.lowercased() else {
             return .unknown
         }
-        if source.contains("notarized") {
+        let normalized = source
+            .replacingOccurrences(of: "-", with: " ")
+            .replacingOccurrences(of: "_", with: " ")
+        let negativeNotarization = normalized.contains("unnotarized")
+            || normalized.contains("not notarized")
+            || normalized.contains("notarized: no")
+            || normalized.contains("notarized=no")
+            || normalized.contains("notarized=false")
+            || normalized.contains("notarization: no")
+            || normalized.contains("notarization=no")
+            || normalized.contains("notarization=false")
+        if negativeNotarization {
+            return .unnotarized
+        }
+        if normalized.contains("notarized") {
             return .notarized
         }
-        if source.contains("developer id") || source.contains("app store") {
+        if normalized.contains("developer id") || normalized.contains("app store") {
             return .unnotarized
         }
         return .unknown

@@ -45,6 +45,36 @@ private actor MutableIndexSource: ProductIndexSource {
     }
 }
 
+private enum TestCacheError: Error {
+    case writeFailed
+}
+
+private actor FailingWriteIndexCache: ProductIndexCache {
+    private let value: CachedProductIndex
+    private var persistedSequence: UInt64?
+
+    init(value: CachedProductIndex) {
+        self.value = value
+        self.persistedSequence = value.acceptedSequence
+    }
+
+    func read() async throws -> CachedProductIndex {
+        value
+    }
+
+    func write(_ value: CachedProductIndex) async throws {
+        throw TestCacheError.writeFailed
+    }
+
+    func readAcceptedSequence() async throws -> UInt64? {
+        persistedSequence
+    }
+
+    func writeAcceptedSequence(_ sequence: UInt64) async throws {
+        persistedSequence = sequence
+    }
+}
+
 private func makeProduct(
     id: String = "moda.bar",
     bundleID: String = "com.modainnovation.modabar",
@@ -315,6 +345,71 @@ struct ModaHubTests {
         #expect(try await staleAllowedStore.refresh().document.sequence == 5)
     }
 
+    @Test("Preserves the signed document sequence floor when cache metadata disagrees")
+    func signedDocumentRestoresReplayFloorWithInconsistentMetadata() async throws {
+        let privateKey = Curve25519.Signing.PrivateKey()
+        let verifier = try ProductIndexVerifier(rawTrustedKeys: ["test-key": privateKey.publicKey.rawRepresentation])
+        let now = Date(timeIntervalSince1970: 1_800_000_100)
+        let accepted = ProductIndexDocument(sequence: 5, generatedAt: now.addingTimeInterval(-10), products: [makeProduct()])
+        let replay = ProductIndexDocument(sequence: 4, generatedAt: now.addingTimeInterval(-10), products: [makeProduct(id: "old", bundleID: "com.example.old", name: "Old")])
+        let envelope = try ProductIndexSigner(keyID: "test-key", privateKey: privateKey).sign(accepted)
+        let cache = MemoryProductIndexCache(value: CachedProductIndex(
+            envelope: envelope,
+            cachedAt: now,
+            acceptedSequence: 0
+        ))
+        let store = ProductIndexStore(
+            source: DataProductIndexSource(data: try signedData(document: replay, key: privateKey)),
+            cache: cache,
+            verifier: verifier,
+            freshnessPolicy: ProductIndexFreshnessPolicy(cacheTTL: 100, offlinePolicy: .allowWithinTTL),
+            now: { now }
+        )
+        do {
+            _ = try await store.refresh()
+            Issue.record("A replayed sequence was accepted despite inconsistent cache metadata")
+        } catch ModaReleaseProtocolError.sequenceRollback {
+        }
+        #expect(try await cache.read().envelope.decodeDocument().sequence == 5)
+    }
+
+    @Test("Refuses a network result when cache write fails and preserves its sequence floor after restart")
+    func cacheWriteFailurePersistsSequenceFloor() async throws {
+        let privateKey = Curve25519.Signing.PrivateKey()
+        let verifier = try ProductIndexVerifier(rawTrustedKeys: ["test-key": privateKey.publicKey.rawRepresentation])
+        let now = Date(timeIntervalSince1970: 1_800_000_100)
+        let old = ProductIndexDocument(sequence: 1, generatedAt: now.addingTimeInterval(-10), products: [makeProduct()])
+        let fresh = ProductIndexDocument(sequence: 2, generatedAt: now.addingTimeInterval(-10), products: [makeProduct(id: "new", bundleID: "com.example.new", name: "New")])
+        let oldEnvelope = try ProductIndexSigner(keyID: "test-key", privateKey: privateKey).sign(old)
+        let cache = FailingWriteIndexCache(value: CachedProductIndex(
+            envelope: oldEnvelope,
+            cachedAt: now,
+            acceptedSequence: 1
+        ))
+        let policy = ProductIndexFreshnessPolicy(cacheTTL: 100, offlinePolicy: .allowWithinTTL)
+        let source = DataProductIndexSource(data: try signedData(document: fresh, key: privateKey))
+        let firstStore = ProductIndexStore(source: source, cache: cache, verifier: verifier, freshnessPolicy: policy, now: { now })
+        do {
+            _ = try await firstStore.refresh()
+            Issue.record("A network result was reported successful after cache write failure")
+        } catch ModaReleaseProtocolError.cachePersistenceFailed {
+        }
+        #expect(try await cache.readAcceptedSequence() == 2)
+
+        let restartedStore = ProductIndexStore(
+            source: DataProductIndexSource(data: try signedData(document: old, key: privateKey)),
+            cache: cache,
+            verifier: verifier,
+            freshnessPolicy: policy,
+            now: { now }
+        )
+        do {
+            _ = try await restartedStore.refresh()
+            Issue.record("The old sequence re-entered after a failed cache write and restart")
+        } catch ModaReleaseProtocolError.sequenceRollback {
+        }
+    }
+
     @Test("Validates entitlement schema versions and envelope-document schema agreement")
     func entitlementSchemaValidation() throws {
         let privateKey = Curve25519.Signing.PrivateKey()
@@ -381,6 +476,8 @@ struct ModaHubTests {
         let cases: [(ProductSignatureToolResult, NotarizationStatus)] = [
             (ProductSignatureToolResult(output: "path: accepted\nsource=Notarized Developer ID\n", exitStatus: 0), .notarized),
             (ProductSignatureToolResult(output: "path: accepted\nsource=Developer ID Application\n", exitStatus: 0), .unnotarized),
+            (ProductSignatureToolResult(output: "path: accepted\nsource=UnNotarized Developer ID\n", exitStatus: 0), .unnotarized),
+            (ProductSignatureToolResult(output: "path: accepted\nsource=NOT NOTARIZED\n", exitStatus: 0), .unnotarized),
             (ProductSignatureToolResult(output: "path: rejected\nsource=Notarized Developer ID\n", exitStatus: 1), .rejected),
             (ProductSignatureToolResult(output: "", exitStatus: nil, isAvailable: false), .toolUnavailable),
             (ProductSignatureToolResult(output: "path: accepted\nassessment=accepted\n", exitStatus: 0), .unknown),

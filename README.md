@@ -53,7 +53,8 @@ is rejected before it reaches the catalog.
 
 `ProductIndexStore` accepts an injected `ProductIndexSource`, verifies the Ed25519 signature against an
 explicit trusted-key set, enforces the signed monotonic `sequence`, persists the accepted sequence with
-the cache, and verifies the cache again during offline fallback. `generatedAt`, cache TTL, and an
+an independent atomic cache sidecar, and verifies the cache again during offline fallback. A verified
+document sequence remains the replay floor even when mutable cache metadata is inconsistent. `generatedAt`, cache TTL, and an
 explicit offline policy govern stale fallback. A refreshed signed index can add products to the catalog
 without a Hub binary update. `InstalledProductDiscoverer` resolves identity from `CFBundleIdentifier`
 and retains the application path, version, build, architecture, code-signature status, and notarization

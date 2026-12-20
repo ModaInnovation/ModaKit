@@ -424,7 +424,6 @@ public struct ModaFeedbackView: View {
         .background(ModaTheme.canvas)
         .foregroundStyle(ModaTheme.ink)
         .tint(ModaTheme.accent)
-        .preferredColorScheme(.light)
     }
 
     @ViewBuilder

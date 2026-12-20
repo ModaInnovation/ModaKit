@@ -29,6 +29,7 @@ let package = Package(
         sparkle,
         .target(
             name: "ModaDesign",
+            dependencies: ["ModaAppCore"],
             resources: [
                 .process("Resources"),
             ]
@@ -54,7 +55,7 @@ let package = Package(
         ),
         .testTarget(
             name: "ModaDesignTests",
-            dependencies: ["ModaDesign"]
+            dependencies: ["ModaDesign", "ModaAppCore"]
         ),
         .testTarget(
             name: "ModaAppCoreTests",

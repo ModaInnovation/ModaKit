@@ -1,4 +1,5 @@
 import AppKit
+import ModaAppCore
 import SwiftUI
 
 private typealias ViewState<Value> = SwiftUI.State<Value>
@@ -32,53 +33,89 @@ public struct ModaSettingsNavItem<ID: Hashable>: Identifiable {
 
 public enum ModaSettingsLayout {
     public static let defaultSize = CGSize(width: 760, height: 580)
+    public static let minSize = CGSize(width: 720, height: 480)
+    public static let maxSize = CGSize(width: 960, height: 920)
     public static let titleBarHeight: CGFloat = 32
     public static let headingHeight: CGFloat = 40
-    public static let sidebarWidth: CGFloat = 144
+    public static let sidebarWidth: CGFloat = 188
     public static let contentInset: CGFloat = 22
-    public static let rowMinHeight: CGFloat = 50
+    public static let rowMinHeight: CGFloat = 42
+    public static let iconLeadingInset: CGFloat = 35
+}
+
+public enum ModaSettingsNavigation {
+    public static func orderedItems<ID: Hashable>(_ items: [ModaSettingsNavItem<ID>]) -> [ModaSettingsNavItem<ID>] {
+        items.filter { $0.group == .primary } + items.filter { $0.group == .system }
+    }
+
+    public static func adjacentID<ID: Hashable>(
+        in items: [ModaSettingsNavItem<ID>],
+        current: ID,
+        delta: Int
+    ) -> ID? {
+        let ordered = orderedItems(items)
+        guard !ordered.isEmpty else { return nil }
+        guard let index = ordered.firstIndex(where: { $0.id == current }) else {
+            return delta >= 0 ? ordered.first?.id : ordered.last?.id
+        }
+        let nextIndex = min(max(index + delta, 0), ordered.count - 1)
+        return ordered[nextIndex].id
+    }
 }
 
 @MainActor
 public final class ModaSettingsWindow: NSWindow {
+    /// Global shortcut recording flag that callers or `ShortcutRecorder` integrations can set
+    /// while capturing key equivalents so `ModaSettingsWindow` does not intercept `⌘1..9` / `⌘W`.
+    public static var isCapturingShortcut: Bool = false
+
     private let managesActivationPolicy: Bool
+    private let activationCoordinator: WindowActivationCoordinator
     private var tabCount: Int
     private var onSelectTabIndex: ((Int) -> Void)?
     private var onDidBecomeKey: (() -> Void)?
     private var onWillClose: (() -> Void)?
+    private var isShortcutRecording: (() -> Bool)?
     private var observers: [NSObjectProtocol] = []
 
     public init<Content: View>(
         title: String,
         size: CGSize = ModaSettingsLayout.defaultSize,
+        minSize: CGSize = ModaSettingsLayout.minSize,
+        maxSize: CGSize = ModaSettingsLayout.maxSize,
         tabCount: Int = 0,
         managesActivationPolicy: Bool = true,
+        activationCoordinator: WindowActivationCoordinator? = nil,
+        isShortcutRecording: (() -> Bool)? = nil,
         onSelectTabIndex: ((Int) -> Void)? = nil,
         onDidBecomeKey: (() -> Void)? = nil,
         onWillClose: (() -> Void)? = nil,
         @ViewBuilder content: () -> Content
     ) {
         self.managesActivationPolicy = managesActivationPolicy
+        self.activationCoordinator = activationCoordinator ?? .shared
         self.tabCount = tabCount
+        self.isShortcutRecording = isShortcutRecording
         self.onSelectTabIndex = onSelectTabIndex
         self.onDidBecomeKey = onDidBecomeKey
         self.onWillClose = onWillClose
 
         super.init(
             contentRect: CGRect(origin: .zero, size: size),
-            styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView],
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
 
         self.title = title
+        self.minSize = minSize
+        self.maxSize = maxSize
         titleVisibility = .hidden
         titlebarAppearsTransparent = true
         titlebarSeparatorStyle = .none
         isMovableByWindowBackground = true
         isReleasedWhenClosed = false
-        appearance = NSAppearance(named: .aqua)
-        backgroundColor = NSColor(ModaTheme.canvas)
+        backgroundColor = ModaTheme.nsCanvas
 
         let host = NSHostingView(rootView: content())
         host.safeAreaRegions = []
@@ -92,7 +129,7 @@ public final class ModaSettingsWindow: NSWindow {
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     if self.managesActivationPolicy {
-                        NSApp.setActivationPolicy(.accessory)
+                        self.activationCoordinator.unregister(self)
                     }
                     self.onWillClose?()
                 }
@@ -115,20 +152,39 @@ public final class ModaSettingsWindow: NSWindow {
 
     public func present() {
         if managesActivationPolicy {
-            NSApp.setActivationPolicy(.regular)
+            activationCoordinator.register(self, activate: true)
+        } else {
+            NSApp?.activate(ignoringOtherApps: true)
         }
-        NSApp.activate(ignoringOtherApps: true)
         makeKeyAndOrderFront(nil)
     }
 
+    internal static func shouldBypassKeyEquivalent(
+        firstResponder: NSResponder?,
+        isCapturingShortcut: Bool
+    ) -> Bool {
+        if isCapturingShortcut {
+            return true
+        }
+        if firstResponder is NSTextView || firstResponder is NSText {
+            return true
+        }
+        return false
+    }
+
     public override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let capturing = Self.isCapturingShortcut || (isShortcutRecording?() ?? false)
+        if Self.shouldBypassKeyEquivalent(firstResponder: firstResponder, isCapturingShortcut: capturing) {
+            return super.performKeyEquivalent(with: event)
+        }
+
         if event.modifierFlags.intersection([.command, .control, .option, .shift]) == .command {
             switch event.charactersIgnoringModifiers?.lowercased() {
             case "w":
                 performClose(nil)
                 return true
             case "q":
-                NSApp.terminate(nil)
+                NSApp?.terminate(nil)
                 return true
             case let key?:
                 if let index = Int(key), index >= 1, index <= tabCount, let onSelectTabIndex {
@@ -175,45 +231,76 @@ public struct ModaSettingsSidebar<ID: Hashable>: View {
         let systemItems = items.filter { $0.group == .system }
 
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 4) {
+            HStack(spacing: 6) {
                 Image(nsImage: appIcon)
                     .resizable()
                     .scaledToFit()
-                    .frame(width: 32, height: 32)
+                    .frame(width: 30, height: 30)
                     .accessibilityHidden(true)
                 BrandName(productSuffix, prefix: brandPrefix, size: 18)
             }
             .frame(height: ModaSettingsLayout.headingHeight)
-            .padding(.horizontal, 4)
+            .padding(.horizontal, 6)
             .padding(.top, ModaSettingsLayout.titleBarHeight)
             .padding(.bottom, 8)
 
-            ForEach(primaryItems) { item in
-                ModaSettingsNavRow(item: item, selected: item.id == selection) {
-                    selection = item.id
-                    onSelect?(item.id)
+            VStack(alignment: .leading, spacing: 2) {
+                ForEach(primaryItems) { item in
+                    ModaSettingsNavRow(item: item, selected: item.id == selection) {
+                        select(item.id)
+                    }
+                }
+
+                if !primaryItems.isEmpty && !systemItems.isEmpty {
+                    Rectangle()
+                        .fill(ModaTheme.separator)
+                        .frame(height: 0.75)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                }
+
+                ForEach(systemItems) { item in
+                    ModaSettingsNavRow(item: item, selected: item.id == selection) {
+                        select(item.id)
+                    }
                 }
             }
-
-            if !primaryItems.isEmpty && !systemItems.isEmpty {
-                Divider()
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 10)
+            .focusable()
+            .focusEffectDisabled()
+            .onKeyPress(.upArrow) {
+                moveSelection(by: -1)
             }
-
-            ForEach(systemItems) { item in
-                ModaSettingsNavRow(item: item, selected: item.id == selection) {
-                    selection = item.id
-                    onSelect?(item.id)
-                }
+            .onKeyPress(.downArrow) {
+                moveSelection(by: 1)
             }
 
             Spacer(minLength: 0)
         }
-        .padding(.horizontal, 8)
+        .padding(.horizontal, 10)
         .frame(width: width)
         .frame(maxHeight: .infinity, alignment: .topLeading)
-        .background(ModaTheme.sidebar)
+        .background {
+            ModaVisualEffectView(
+                material: .sidebar,
+                blendingMode: .behindWindow,
+                state: .followsWindowActiveState
+            )
+        }
+    }
+
+    private func select(_ id: ID) {
+        selection = id
+        onSelect?(id)
+    }
+
+    private func moveSelection(by delta: Int) -> KeyPress.Result {
+        guard let next = ModaSettingsNavigation.adjacentID(in: items, current: selection, delta: delta) else {
+            return .ignored
+        }
+        if next != selection {
+            select(next)
+        }
+        return .handled
     }
 }
 
@@ -224,7 +311,7 @@ private struct ModaSettingsNavRow<ID: Hashable>: View {
     @ViewState private var hovered = false
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: ModaRadius.control, style: .continuous)
         Button(action: action) {
             HStack(spacing: 8) {
                 Image(systemName: item.symbol)
@@ -234,23 +321,22 @@ private struct ModaSettingsNavRow<ID: Hashable>: View {
                 Text(item.title)
                     .font(.system(size: 13, weight: selected ? .semibold : .medium))
                     .lineLimit(1)
-                Spacer(minLength: 0)
+                    .truncationMode(.tail)
+                Spacer(minLength: 4)
                 if item.hasBadge {
                     Circle()
-                        .fill(ModaTheme.accent)
+                        .fill(ModaTheme.accentFill)
                         .frame(width: 6, height: 6)
                         .accessibilityHidden(true)
                 }
             }
-            .foregroundStyle(selected ? ModaTheme.accent : ModaTheme.ink)
+            .foregroundStyle(selected ? ModaTheme.accentText : ModaTheme.textPrimary)
             .padding(.horizontal, 10)
-            .frame(height: 34)
-            .background(selected ? ModaTheme.selectedFill : hovered ? ModaTheme.well : .clear, in: shape)
-            .overlay(shape.strokeBorder(selected ? ModaTheme.selectedBorder : .clear, lineWidth: 1))
+            .frame(height: 32)
+            .background(selected ? ModaTheme.selectedFill : hovered ? ModaTheme.surfaceWell : .clear, in: shape)
             .contentShape(shape)
         }
         .buttonStyle(.plain)
-        .padding(.vertical, 1.5)
         .onHover { hovered = $0 }
         .accessibilityAddTraits(selected ? .isSelected : [])
         .help(item.title)
@@ -258,6 +344,8 @@ private struct ModaSettingsNavRow<ID: Hashable>: View {
 }
 
 public struct ModaSettingsContainer<ID: Hashable, Content: View>: View {
+    private static var scrollTopAnchorID: String { "moda-settings-scroll-top" }
+
     public let productSuffix: String
     public let brandPrefix: String
     public let appIcon: NSImage
@@ -305,19 +393,20 @@ public struct ModaSettingsContainer<ID: Hashable, Content: View>: View {
                 width: sidebarWidth,
                 onSelect: onSelect
             )
+
             Rectangle()
-                .fill(ModaTheme.line)
-                .frame(width: 0.5)
+                .fill(ModaTheme.separator)
+                .frame(width: 0.75)
 
             VStack(alignment: .leading, spacing: 0) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(pageTitle)
-                        .font(.system(size: 20, weight: .semibold))
+                        .font(ModaTypography.pageTitle)
                         .accessibilityAddTraits(.isHeader)
                     if let pageSubtitle, !pageSubtitle.isEmpty {
                         Text(pageSubtitle)
-                            .font(.system(size: 12))
-                            .foregroundStyle(ModaTheme.quiet)
+                            .font(ModaTypography.caption)
+                            .foregroundStyle(ModaTheme.textSecondary)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -325,27 +414,39 @@ public struct ModaSettingsContainer<ID: Hashable, Content: View>: View {
                 .padding(.top, ModaSettingsLayout.titleBarHeight)
                 .padding(.bottom, 10)
 
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 16) {
-                        content()
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: ModaSpacing.lg) {
+                            Color.clear
+                                .frame(height: 0)
+                                .id(Self.scrollTopAnchorID)
+                                .accessibilityHidden(true)
+                            content()
+                        }
+                        .frame(maxWidth: .infinity, alignment: .topLeading)
+                        .padding(.bottom, 20)
                     }
-                    .frame(maxWidth: .infinity, alignment: .topLeading)
-                    .padding(.bottom, 20)
+                    .scrollBounceBehavior(.basedOnSize)
+                    .scrollIndicators(.automatic)
+                    .onChange(of: selection) { _, _ in
+                        if reducedMotion {
+                            proxy.scrollTo(Self.scrollTopAnchorID, anchor: .top)
+                        } else {
+                            withAnimation(ModaMotion.quick) {
+                                proxy.scrollTo(Self.scrollTopAnchorID, anchor: .top)
+                            }
+                        }
+                    }
                 }
-                .scrollBounceBehavior(.basedOnSize)
-                .scrollIndicators(.automatic)
-                .id(selection)
-                .transition(reducedMotion ? .identity : .opacity)
             }
             .padding(.horizontal, ModaSettingsLayout.contentInset)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .background(ModaTheme.surfaceWindow)
         }
-        .background(ModaTheme.canvas)
-        .foregroundStyle(ModaTheme.ink)
-        .tint(ModaTheme.accent)
-        .preferredColorScheme(.light)
+        .foregroundStyle(ModaTheme.textPrimary)
+        .tint(ModaTheme.accentFill)
         .ignoresSafeArea()
-        .animation(reducedMotion ? nil : .easeOut(duration: 0.15), value: selection)
+        .animation(ModaMotion.animation(ModaMotion.quick, reducedMotion: reducedMotion), value: selection)
     }
 }
 
@@ -365,15 +466,15 @@ public struct ModaSettingsCard<Content: View>: View {
     }
 
     public var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: ModaRadius.card, style: .continuous)
         VStack(alignment: .leading, spacing: 0) {
             content
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, paddingHorizontal)
         .padding(.vertical, paddingVertical)
-        .background(ModaTheme.card, in: shape)
-        .overlay(shape.strokeBorder(ModaTheme.line, lineWidth: 0.75))
+        .background(ModaTheme.surfaceElevated, in: shape)
+        .overlay(shape.strokeBorder(ModaTheme.separator, lineWidth: 0.75))
     }
 }
 
@@ -389,15 +490,15 @@ public struct ModaSettingsSection<Content: View>: View {
     }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: ModaSpacing.xs) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(ModaTypography.sectionTitle)
                     .accessibilityAddTraits(.isHeader)
                 if let subtitle, !subtitle.isEmpty {
                     Text(subtitle)
-                        .font(.system(size: 12))
-                        .foregroundStyle(ModaTheme.quiet)
+                        .font(ModaTypography.caption)
+                        .foregroundStyle(ModaTheme.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
@@ -411,20 +512,36 @@ public struct ModaSettingsSection<Content: View>: View {
 }
 
 public struct ModaSettingsDivider: View {
-    public init() {}
+    public let leadingInset: CGFloat
+
+    public init(leadingInset: CGFloat = 0) {
+        self.leadingInset = leadingInset
+    }
+
+    public init(hasIcon: Bool) {
+        self.leadingInset = hasIcon ? ModaSettingsLayout.iconLeadingInset : 0
+    }
 
     public var body: some View {
-        Divider().padding(.leading, 35)
+        Rectangle()
+            .fill(ModaTheme.separator)
+            .frame(height: 0.75)
+            .padding(.leading, leadingInset)
     }
 }
 
 public struct ModaSettingRow<Control: View>: View {
     public let title: String
-    public let symbol: String
+    public let symbol: String?
     public let detail: String?
     @ViewBuilder public let control: Control
 
-    public init(_ title: String, _ symbol: String, detail: String? = nil, @ViewBuilder control: () -> Control) {
+    public init(
+        _ title: String,
+        _ symbol: String? = nil,
+        detail: String? = nil,
+        @ViewBuilder control: () -> Control
+    ) {
         self.title = title
         self.symbol = symbol
         self.detail = detail
@@ -432,28 +549,30 @@ public struct ModaSettingRow<Control: View>: View {
     }
 
     public var body: some View {
-        HStack(spacing: 12) {
-            Image(systemName: symbol)
-                .font(.system(size: 15, weight: .medium))
-                .foregroundStyle(ModaTheme.quiet)
-                .frame(width: 23)
-                .accessibilityHidden(true)
+        HStack(spacing: ModaSpacing.md) {
+            if let symbol, !symbol.isEmpty {
+                Image(systemName: symbol)
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(ModaTheme.textSecondary)
+                    .frame(width: 23)
+                    .accessibilityHidden(true)
+            }
 
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: 2) {
                 Text(title)
-                    .font(.system(size: 13.5, weight: .medium))
+                    .font(ModaTypography.rowTitle)
                 if let detail, !detail.isEmpty {
                     Text(detail)
-                        .font(.system(size: 12))
-                        .foregroundStyle(ModaTheme.quiet)
+                        .font(ModaTypography.caption)
+                        .foregroundStyle(ModaTheme.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
 
-            Spacer(minLength: 8)
+            Spacer(minLength: ModaSpacing.sm)
             control
         }
-        .padding(.vertical, 8)
+        .padding(.vertical, 6)
         .frame(minHeight: ModaSettingsLayout.rowMinHeight)
         .toggleStyle(.switch)
         .controlSize(.regular)

@@ -1,5 +1,7 @@
+import AppKit
 import Foundation
 import ServiceManagement
+import SwiftUI
 import Testing
 @testable import ModaAppCore
 
@@ -32,6 +34,9 @@ struct ModaAppCoreTests {
         #expect(locale.string("通用", "General") == "General")
         #expect(locale.localized("通用") == "General")
         #expect(locale.localized("重试") == "Retry")
+        #expect(locale.localized("外观") == "Appearance")
+        #expect(locale.localized("浅色") == "Light")
+        #expect(locale.localized("深色") == "Dark")
 
         let restored = ModaLocale(defaults: defaults, preferredLanguages: { ["zh-Hans"] })
         #expect(restored.preference == .english)
@@ -105,5 +110,102 @@ struct ModaAppCoreTests {
 
         controller.openSystemSettings()
         #expect(openedSettings)
+    }
+
+    @Test("ModaAppearancePreference persists mode and maps NSAppearance and ColorScheme")
+    @MainActor
+    func appearancePreferenceLifecycle() {
+        let suiteName = "ModaKitAppearanceTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        var appliedNames: [NSAppearance.Name?] = []
+        let preference = ModaAppearancePreference(
+            defaults: defaults,
+            appliesToApplication: true,
+            applyHandler: { appearance in
+                appliedNames.append(appearance?.name)
+            }
+        )
+
+        #expect(preference.mode == .system)
+        #expect(preference.nsAppearance == nil)
+        #expect(preference.colorScheme == nil)
+
+        preference.mode = .dark
+        #expect(defaults.string(forKey: ModaAppearancePreference.defaultsKey) == "dark")
+        #expect(preference.nsAppearance?.name == .darkAqua)
+        #expect(preference.colorScheme == .dark)
+        #expect(appliedNames == [.darkAqua])
+
+        // Setting the same mode again should be a no-op
+        preference.mode = .dark
+        #expect(appliedNames.count == 1)
+
+        preference.mode = .light
+        #expect(preference.nsAppearance?.name == .aqua)
+        #expect(preference.colorScheme == .light)
+        #expect(appliedNames == [.darkAqua, .aqua])
+
+        let restored = ModaAppearancePreference(
+            defaults: defaults,
+            appliesToApplication: false
+        )
+        #expect(restored.mode == .light)
+        #expect(restored.colorScheme == .light)
+
+        preference.mode = .system
+        #expect(preference.nsAppearance == nil)
+        #expect(preference.colorScheme == nil)
+        #expect(appliedNames == [.darkAqua, .aqua, nil])
+    }
+
+    @Test("WindowActivationCoordinator keeps regular policy until last managed window closes")
+    @MainActor
+    func windowActivationCoordinatorRefCounting() {
+        var policyChanges: [NSApplication.ActivationPolicy] = []
+        var activateCount = 0
+
+        let coordinator = WindowActivationCoordinator(
+            setActivationPolicy: { policyChanges.append($0) },
+            activateApplication: { activateCount += 1 }
+        )
+
+        #expect(coordinator.activeWindowCount == 0)
+        #expect(coordinator.currentPolicy == .accessory)
+
+        coordinator.register(token: "settings", activate: true)
+        #expect(coordinator.activeWindowCount == 1)
+        #expect(coordinator.currentPolicy == .regular)
+        #expect(policyChanges == [.regular])
+        #expect(activateCount == 1)
+
+        // Duplicate registration is idempotent
+        coordinator.register(token: "settings", activate: false)
+        #expect(coordinator.activeWindowCount == 1)
+        #expect(policyChanges == [.regular])
+        #expect(activateCount == 1)
+
+        // Register second visible window (e.g., editor / feedback / onboarding)
+        coordinator.register(token: "feedback", activate: true)
+        #expect(coordinator.activeWindowCount == 2)
+        #expect(policyChanges == [.regular])
+        #expect(activateCount == 2)
+
+        // Closing settings must NOT drop activation policy to accessory while feedback is still open
+        coordinator.unregister(token: "settings")
+        #expect(coordinator.activeWindowCount == 1)
+        #expect(coordinator.currentPolicy == .regular)
+        #expect(policyChanges == [.regular])
+
+        // Closing last window returns to accessory
+        coordinator.unregister(token: "feedback")
+        #expect(coordinator.activeWindowCount == 0)
+        #expect(coordinator.currentPolicy == .accessory)
+        #expect(policyChanges == [.regular, .accessory])
+
+        // Extra unregister is a no-op
+        coordinator.unregister(token: "feedback")
+        #expect(policyChanges == [.regular, .accessory])
     }
 }

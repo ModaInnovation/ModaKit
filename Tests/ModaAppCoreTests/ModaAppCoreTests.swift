@@ -208,4 +208,43 @@ struct ModaAppCoreTests {
         coordinator.unregister(token: "feedback")
         #expect(policyChanges == [.regular, .accessory])
     }
+
+    @Test("WindowActivationCoordinator unregisters real NSWindow synchronously on willClose without reopen race")
+    @MainActor
+    func windowActivationCoordinatorSyncCloseAndReopen() async {
+        var policyChanges: [NSApplication.ActivationPolicy] = []
+        let coordinator = WindowActivationCoordinator(
+            setActivationPolicy: { policyChanges.append($0) },
+            activateApplication: {}
+        )
+
+        let window = NSWindow(
+            contentRect: CGRect(x: 0, y: 0, width: 320, height: 240),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+
+        coordinator.register(window, activate: false)
+        #expect(coordinator.activeWindowCount == 1)
+        #expect(coordinator.currentPolicy == .regular)
+
+        // Closing posts NSWindow.willCloseNotification synchronously on main thread.
+        window.close()
+        #expect(coordinator.activeWindowCount == 0)
+        #expect(coordinator.currentPolicy == .accessory)
+        #expect(policyChanges == [.regular, .accessory])
+
+        // Immediate reopen right after close must stay .regular with no delayed Task demoting it.
+        coordinator.register(window, activate: false)
+        await Task.yield()
+        #expect(coordinator.activeWindowCount == 1)
+        #expect(coordinator.currentPolicy == .regular)
+        #expect(policyChanges == [.regular, .accessory, .regular])
+
+        coordinator.unregister(window)
+        #expect(coordinator.activeWindowCount == 0)
+        #expect(coordinator.currentPolicy == .accessory)
+    }
 }

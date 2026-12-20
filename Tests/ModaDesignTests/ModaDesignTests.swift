@@ -6,7 +6,7 @@ import Testing
 @testable import ModaAppCore
 @testable import ModaDesign
 
-@Suite("ModaDesign")
+@Suite("ModaDesign", .serialized)
 struct ModaDesignTests {
     private func resolvedSRGB(
         _ color: NSColor,
@@ -133,16 +133,171 @@ struct ModaDesignTests {
         #expect(ModaSettingsNavigation.adjacentID(in: items, current: "unknown", delta: 1) == "general")
     }
 
-    @Test("ModaSettingsWindow bypasses key equivalents during text editing or shortcut recording")
+    @Test("ModaSettingsWindow keeps Cmd-W/Cmd-Q during text editing, bypasses Cmd-1..9, and bypasses all during shortcut capture")
     @MainActor
-    func settingsWindowKeyEquivalentBypass() {
+    func settingsWindowKeyEquivalentRouting() {
         let textView = NSTextView()
         let plainView = NSView()
 
-        #expect(ModaSettingsWindow.shouldBypassKeyEquivalent(firstResponder: textView, isCapturingShortcut: false))
-        #expect(ModaSettingsWindow.shouldBypassKeyEquivalent(firstResponder: plainView, isCapturingShortcut: true))
-        #expect(!ModaSettingsWindow.shouldBypassKeyEquivalent(firstResponder: plainView, isCapturingShortcut: false))
-        #expect(!ModaSettingsWindow.shouldBypassKeyEquivalent(firstResponder: nil, isCapturingShortcut: false))
+        // Text editing: keep Cmd+W / Cmd+Q, bypass Cmd+1..9
+        #expect(
+            ModaSettingsWindow.resolveKeyEquivalentAction(
+                key: "w",
+                modifiers: .command,
+                tabCount: 4,
+                firstResponder: textView,
+                isCapturingShortcut: false
+            ) == .closeWindow
+        )
+        #expect(
+            ModaSettingsWindow.resolveKeyEquivalentAction(
+                key: "q",
+                modifiers: .command,
+                tabCount: 4,
+                firstResponder: textView,
+                isCapturingShortcut: false
+            ) == .terminateApp
+        )
+        #expect(
+            ModaSettingsWindow.resolveKeyEquivalentAction(
+                key: "1",
+                modifiers: .command,
+                tabCount: 4,
+                firstResponder: textView,
+                isCapturingShortcut: false
+            ) == .passthrough
+        )
+
+        // Shortcut recording: bypass all including Cmd+W / Cmd+Q / Cmd+1..9
+        #expect(
+            ModaSettingsWindow.resolveKeyEquivalentAction(
+                key: "w",
+                modifiers: .command,
+                tabCount: 4,
+                firstResponder: plainView,
+                isCapturingShortcut: true
+            ) == .passthrough
+        )
+        #expect(
+            ModaSettingsWindow.resolveKeyEquivalentAction(
+                key: "q",
+                modifiers: .command,
+                tabCount: 4,
+                firstResponder: plainView,
+                isCapturingShortcut: true
+            ) == .passthrough
+        )
+        #expect(
+            ModaSettingsWindow.resolveKeyEquivalentAction(
+                key: "2",
+                modifiers: .command,
+                tabCount: 4,
+                firstResponder: plainView,
+                isCapturingShortcut: true
+            ) == .passthrough
+        )
+
+        // Normal responder: Cmd+W, Cmd+Q, and in-range Cmd+1..tabCount all work
+        #expect(
+            ModaSettingsWindow.resolveKeyEquivalentAction(
+                key: "2",
+                modifiers: .command,
+                tabCount: 4,
+                firstResponder: plainView,
+                isCapturingShortcut: false
+            ) == .selectTab(1)
+        )
+        #expect(
+            ModaSettingsWindow.resolveKeyEquivalentAction(
+                key: "9",
+                modifiers: .command,
+                tabCount: 4,
+                firstResponder: plainView,
+                isCapturingShortcut: false
+            ) == .passthrough
+        )
+
+        // Custom smaller window size clamps minSize without crashing or clipping
+        let customWindow = ModaSettingsWindow(
+            title: "Compact",
+            size: CGSize(width: 600, height: 420),
+            managesActivationPolicy: false
+        ) {
+            Text("Compact")
+        }
+        #expect(customWindow.minSize.width == 600)
+        #expect(customWindow.minSize.height == 420)
+    }
+
+    @Test("ModaFloatingPanel cleans up monitor on orderOut and keeps open when child window becomes key")
+    @MainActor
+    func floatingPanelOrderOutAndChildWindow() {
+        let panel = ModaFloatingPanel(
+            contentSize: CGSize(width: 240, height: 140),
+            allowsKeyFocus: true,
+            dismissOnResignKey: true,
+            dismissOnOutsideClick: true
+        ) {
+            Text("Panel")
+        }
+
+        panel.show(makeKey: false)
+        #expect(panel.hasOutsideClickMonitor)
+
+        let child = NSWindow(
+            contentRect: CGRect(x: 0, y: 0, width: 120, height: 80),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        panel.addChildWindow(child, ordered: .above)
+        #expect(!panel.shouldDismissOnResignKey(currentKeyWindow: child))
+
+        panel.removeChildWindow(child)
+        panel.orderOut(nil)
+        #expect(!panel.hasOutsideClickMonitor)
+    }
+
+    @Test("ModaHUD cancels prior dismiss task on rapid show, handles infinite/non-positive durations, and wraps long messages")
+    @MainActor
+    func hudRapidShowAndEdgeDurations() async throws {
+        let hud = ModaHUD()
+        defer { hud.dismiss() }
+
+        // First rapid show with short duration
+        hud.show(message: "First toast", duration: 0.05)
+        let firstPanel = hud.activePanel
+        #expect(firstPanel != nil)
+        #expect(hud.hasActiveDismissTask)
+
+        // Immediately replace with second show using longer duration
+        hud.show(
+            message: "A much longer status message that should wrap gracefully onto a second line instead of clipping horizontally inside the HUD panel.",
+            actionTitle: "Undo",
+            action: {},
+            duration: 10
+        )
+        let secondPanel = try #require(hud.activePanel)
+        #expect(secondPanel !== firstPanel)
+        #expect(secondPanel.frame.width <= ModaHUD.maxWidth)
+        #expect(hud.hasActiveDismissTask)
+
+        // Wait past first toast's 0.05s duration: second panel must still be active
+        try await Task.sleep(nanoseconds: 90_000_000)
+        #expect(hud.activePanel === secondPanel)
+
+        // Infinite and non-positive durations must not crash and must not schedule dismiss tasks
+        hud.show(message: "Sticky infinite", duration: .infinity)
+        #expect(hud.activePanel != nil)
+        #expect(!hud.hasActiveDismissTask)
+
+        hud.show(message: "Sticky zero", duration: 0)
+        #expect(hud.activePanel != nil)
+        #expect(!hud.hasActiveDismissTask)
+
+        hud.show(message: "Sticky negative", duration: -2)
+        #expect(hud.activePanel != nil)
+        #expect(!hud.hasActiveDismissTask)
     }
 
     @Test("ModaPanelPlacement clamps centered, anchored, and cursor frames safely inside visibleFrame")

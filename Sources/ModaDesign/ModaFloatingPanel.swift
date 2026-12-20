@@ -205,11 +205,33 @@ open class ModaFloatingPanel: NSPanel {
         false
     }
 
+    internal var hasOutsideClickMonitor: Bool {
+        globalMouseMonitor != nil
+    }
+
+    internal func shouldDismissOnResignKey(currentKeyWindow: NSWindow?) -> Bool {
+        guard dismissOnResignKey, isVisible else { return false }
+        if let currentKeyWindow {
+            if currentKeyWindow === attachedSheet {
+                return false
+            }
+            if let childWindows, childWindows.contains(where: { $0 === currentKeyWindow }) {
+                return false
+            }
+        }
+        return true
+    }
+
     override open func resignKey() {
         super.resignKey()
-        if dismissOnResignKey, isVisible {
+        if shouldDismissOnResignKey(currentKeyWindow: NSApp?.keyWindow) {
             dismiss()
         }
+    }
+
+    override open func orderOut(_ sender: Any?) {
+        stopOutsideClickMonitor()
+        super.orderOut(sender)
     }
 
     override open func close() {
@@ -298,9 +320,9 @@ open class ModaFloatingPanel: NSPanel {
         globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(
             matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
         ) { [weak self] _ in
+            let clickLocation = NSEvent.mouseLocation
             Task { @MainActor [weak self] in
                 guard let self, self.isVisible else { return }
-                let clickLocation = NSEvent.mouseLocation
                 if !self.frame.contains(clickLocation) {
                     self.dismiss()
                 }

@@ -92,6 +92,8 @@ public struct ModaInlineBanner: View {
             if let actionTitle, !actionTitle.isEmpty, let onAction {
                 Button(actionTitle, action: onAction)
                     .buttonStyle(ActionStyle(size: .small))
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(1)
             }
 
             if let onDismiss {

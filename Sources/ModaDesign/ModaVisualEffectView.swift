@@ -42,9 +42,9 @@ public struct ModaVisualEffectView: NSViewRepresentable {
             view.layer?.cornerRadius = cornerRadius
             view.layer?.cornerCurve = .continuous
             view.layer?.masksToBounds = true
-        } else if view.layer?.cornerRadius != 0 {
-            view.layer?.cornerRadius = 0
-            view.layer?.masksToBounds = false
+        } else if let layer = view.layer, layer.cornerRadius != 0 {
+            layer.cornerRadius = 0
+            layer.masksToBounds = false
         }
     }
 }

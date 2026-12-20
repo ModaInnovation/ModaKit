@@ -48,7 +48,7 @@ public final class WindowActivationCoordinator {
                 object: window,
                 queue: .main
             ) { [weak self, weak window] _ in
-                Task { @MainActor [weak self, weak window] in
+                MainActor.assumeIsolated {
                     guard let self else { return }
                     if let window {
                         self.unregister(window)

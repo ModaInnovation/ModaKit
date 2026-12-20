@@ -38,15 +38,18 @@ public struct ModaToastView: View {
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(ModaTheme.textPrimary)
                 .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
 
             if let actionTitle, !actionTitle.isEmpty, let onAction {
                 Button(actionTitle, action: onAction)
                     .buttonStyle(ActionStyle(size: .small))
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(1)
             }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
-        .fixedSize(horizontal: true, vertical: true)
+        .frame(maxWidth: ModaHUD.maxWidth)
         .accessibilityElement(children: .combine)
     }
 }
@@ -54,9 +57,14 @@ public struct ModaToastView: View {
 @MainActor
 public final class ModaHUD {
     public static let shared = ModaHUD()
+    public static let maxWidth: CGFloat = 460
+    private static let maxAutoDismissDuration: TimeInterval = 3600
 
     private var panel: ModaFloatingPanel?
     private var dismissTask: Task<Void, Never>?
+
+    internal var hasActiveDismissTask: Bool { dismissTask != nil }
+    internal var activePanel: ModaFloatingPanel? { panel }
 
     public init() {}
 
@@ -71,7 +79,9 @@ public final class ModaHUD {
         on screen: NSScreen? = nil
     ) {
         dismissTask?.cancel()
+        dismissTask = nil
         panel?.dismiss()
+        panel = nil
 
         let hasAction = actionTitle != nil && action != nil
         let view = ModaToastView(
@@ -88,8 +98,8 @@ public final class ModaHUD {
         let probe = NSHostingView(rootView: view)
         let fitting = probe.fittingSize
         let panelSize = CGSize(
-            width: min(max(fitting.width, 140), 460),
-            height: max(fitting.height, 40)
+            width: min(max(ceil(fitting.width), 140), Self.maxWidth),
+            height: max(ceil(fitting.height), 40)
         )
 
         let hudPanel = ModaFloatingPanel(
@@ -117,21 +127,28 @@ public final class ModaHUD {
             hudPanel.setFrame(frame, display: true)
         }
 
-        hudPanel.alphaValue = 0
-        hudPanel.show(makeKey: false)
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = 0.14
-            hudPanel.animator().alphaValue = 1
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        if reduceMotion {
+            hudPanel.alphaValue = 1
+            hudPanel.show(makeKey: false)
+        } else {
+            hudPanel.alphaValue = 0
+            hudPanel.show(makeKey: false)
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.14
+                hudPanel.animator().alphaValue = 1
+            }
         }
 
         panel = hudPanel
 
-        if duration > 0 {
-            let nanoseconds = UInt64(duration * 1_000_000_000)
-            dismissTask = Task { @MainActor [weak self] in
+        if duration.isFinite && duration > 0 {
+            let clamped = min(duration, Self.maxAutoDismissDuration)
+            let nanoseconds = UInt64(clamped * 1_000_000_000)
+            dismissTask = Task { @MainActor [weak self, weak hudPanel] in
                 try? await Task.sleep(nanoseconds: nanoseconds)
-                guard !Task.isCancelled else { return }
-                self?.fadeOutAndDismiss()
+                guard !Task.isCancelled, let self, self.panel === hudPanel else { return }
+                self.fadeOutAndDismiss()
             }
         }
     }
@@ -145,6 +162,14 @@ public final class ModaHUD {
 
     private func fadeOutAndDismiss() {
         guard let currentPanel = panel else { return }
+        dismissTask = nil
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            currentPanel.dismiss()
+            if panel === currentPanel {
+                panel = nil
+            }
+            return
+        }
         NSAnimationContext.runAnimationGroup({ context in
             context.duration = 0.18
             currentPanel.animator().alphaValue = 0

@@ -108,8 +108,14 @@ public final class ModaSettingsWindow: NSWindow {
         )
 
         self.title = title
-        self.minSize = minSize
-        self.maxSize = maxSize
+        self.minSize = CGSize(
+            width: min(minSize.width, size.width),
+            height: min(minSize.height, size.height)
+        )
+        self.maxSize = CGSize(
+            width: max(maxSize.width, size.width),
+            height: max(maxSize.height, size.height)
+        )
         titleVisibility = .hidden
         titlebarAppearsTransparent = true
         titlebarSeparatorStyle = .none
@@ -126,7 +132,7 @@ public final class ModaSettingsWindow: NSWindow {
         let center = NotificationCenter.default
         observers.append(
             center.addObserver(forName: NSWindow.willCloseNotification, object: self, queue: .main) { [weak self] _ in
-                Task { @MainActor [weak self] in
+                MainActor.assumeIsolated {
                     guard let self else { return }
                     if self.managesActivationPolicy {
                         self.activationCoordinator.unregister(self)
@@ -137,7 +143,7 @@ public final class ModaSettingsWindow: NSWindow {
         )
         observers.append(
             center.addObserver(forName: NSWindow.didBecomeKeyNotification, object: self, queue: .main) { [weak self] _ in
-                Task { @MainActor [weak self] in
+                MainActor.assumeIsolated {
                     self?.onDidBecomeKey?()
                 }
             }
@@ -159,43 +165,65 @@ public final class ModaSettingsWindow: NSWindow {
         makeKeyAndOrderFront(nil)
     }
 
-    internal static func shouldBypassKeyEquivalent(
+    internal enum KeyEquivalentAction: Equatable {
+        case closeWindow
+        case terminateApp
+        case selectTab(Int)
+        case passthrough
+    }
+
+    internal static func resolveKeyEquivalentAction(
+        key: String?,
+        modifiers: NSEvent.ModifierFlags,
+        tabCount: Int,
         firstResponder: NSResponder?,
         isCapturingShortcut: Bool
-    ) -> Bool {
+    ) -> KeyEquivalentAction {
         if isCapturingShortcut {
-            return true
+            return .passthrough
         }
-        if firstResponder is NSTextView || firstResponder is NSText {
-            return true
+        guard modifiers.intersection([.command, .control, .option, .shift]) == .command,
+              let lowered = key?.lowercased() else {
+            return .passthrough
         }
-        return false
+        switch lowered {
+        case "w":
+            return .closeWindow
+        case "q":
+            return .terminateApp
+        default:
+            let isTextInput = firstResponder is NSTextView || firstResponder is NSText
+            if !isTextInput, let index = Int(lowered), index >= 1, index <= tabCount {
+                return .selectTab(index - 1)
+            }
+            return .passthrough
+        }
     }
 
     public override func performKeyEquivalent(with event: NSEvent) -> Bool {
         let capturing = Self.isCapturingShortcut || (isShortcutRecording?() ?? false)
-        if Self.shouldBypassKeyEquivalent(firstResponder: firstResponder, isCapturingShortcut: capturing) {
+        switch Self.resolveKeyEquivalentAction(
+            key: event.charactersIgnoringModifiers,
+            modifiers: event.modifierFlags,
+            tabCount: tabCount,
+            firstResponder: firstResponder,
+            isCapturingShortcut: capturing
+        ) {
+        case .closeWindow:
+            performClose(nil)
+            return true
+        case .terminateApp:
+            NSApp?.terminate(nil)
+            return true
+        case .selectTab(let index):
+            if let onSelectTabIndex {
+                onSelectTabIndex(index)
+                return true
+            }
+            return super.performKeyEquivalent(with: event)
+        case .passthrough:
             return super.performKeyEquivalent(with: event)
         }
-
-        if event.modifierFlags.intersection([.command, .control, .option, .shift]) == .command {
-            switch event.charactersIgnoringModifiers?.lowercased() {
-            case "w":
-                performClose(nil)
-                return true
-            case "q":
-                NSApp?.terminate(nil)
-                return true
-            case let key?:
-                if let index = Int(key), index >= 1, index <= tabCount, let onSelectTabIndex {
-                    onSelectTabIndex(index - 1)
-                    return true
-                }
-            default:
-                break
-            }
-        }
-        return super.performKeyEquivalent(with: event)
     }
 }
 
@@ -571,6 +599,8 @@ public struct ModaSettingRow<Control: View>: View {
 
             Spacer(minLength: ModaSpacing.sm)
             control
+                .fixedSize(horizontal: true, vertical: false)
+                .layoutPriority(1)
         }
         .padding(.vertical, 6)
         .frame(minHeight: ModaSettingsLayout.rowMinHeight)

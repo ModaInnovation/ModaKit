@@ -33,11 +33,11 @@ public enum AccessPane: String, CaseIterable, Equatable, Hashable, Sendable {
     public func title(in locale: ModaLocale = .shared) -> String {
         switch self {
         case .accessibility:
-            return locale.string("辅助功能", "Accessibility")
+            return ModaPermissionsLocalization.localized("辅助功能", in: locale)
         case .deviceControl:
-            return locale.string("设备控制和数据访问", "Device Control & Data Access")
+            return ModaPermissionsLocalization.localized("设备控制和数据访问", in: locale)
         case .protection:
-            return locale.string("系统与 App 保护覆盖", "System & App Protection Overrides")
+            return ModaPermissionsLocalization.localized("系统与 App 保护覆盖", in: locale)
         }
     }
 

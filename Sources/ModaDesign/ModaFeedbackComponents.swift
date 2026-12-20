@@ -304,20 +304,20 @@ public struct ModaOnboardingFlow<StepContent: View>: View {
 
             HStack(spacing: ModaSpacing.sm) {
                 if let onSkip, !isLastStep {
-                    Button(locale.localized("跳过"), action: onSkip)
+                    Button(ModaDesignLocalization.localized("跳过", in: locale), action: onSkip)
                         .buttonStyle(ActionStyle())
                 }
 
                 Spacer(minLength: 0)
 
                 if clampedIndex > 0 {
-                    Button(locale.localized("上一步")) {
+                    Button(ModaDesignLocalization.localized("上一步", in: locale)) {
                         move(to: clampedIndex - 1)
                     }
                     .buttonStyle(ActionStyle())
                 }
 
-                Button(locale.localized(isLastStep ? "开始使用" : "下一步")) {
+                Button(ModaDesignLocalization.localized(isLastStep ? "开始使用" : "下一步", in: locale)) {
                     if isLastStep {
                         onComplete()
                     } else {

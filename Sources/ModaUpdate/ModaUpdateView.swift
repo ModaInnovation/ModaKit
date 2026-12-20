@@ -3,6 +3,8 @@ import ModaAppCore
 import ModaDesign
 import SwiftUI
 
+private typealias ViewState<Value> = SwiftUI.State<Value>
+
 public struct ModaUpdateView: View {
     public let productSuffix: String
     public let brandPrefix: String
@@ -11,7 +13,8 @@ public struct ModaUpdateView: View {
     public let releasesURL: URL
     @ObservedObject public var center: UpdateCenter
     public let autoStart: Bool
-    @Environment(\.locale) private var locale
+    public let locale: ModaLocale
+    @Environment(\.locale) private var environmentLocale
 
     @MainActor
     public init(
@@ -21,8 +24,10 @@ public struct ModaUpdateView: View {
         repositoryURL: URL,
         releasesURL: URL,
         center: UpdateCenter? = nil,
-        autoStart: Bool = true
+        autoStart: Bool = true,
+        locale: ModaLocale = .shared
     ) {
+        ModaUpdateLocalization.register()
         self.productSuffix = productSuffix
         self.brandPrefix = brandPrefix
         self.appIcon = appIcon ?? NSApplication.shared.applicationIconImage
@@ -30,6 +35,7 @@ public struct ModaUpdateView: View {
         self.releasesURL = releasesURL
         self.center = center ?? .shared
         self.autoStart = autoStart
+        self.locale = locale
     }
 
     public var body: some View {
@@ -45,17 +51,17 @@ public struct ModaUpdateView: View {
 
                     BrandName(productSuffix, prefix: brandPrefix, size: 26)
 
-                    Text("\(tr("版本")) \(center.version)")
+                    Text("\(ModaUpdateLocalization.localized("版本", in: locale)) \(center.version)")
                         .font(.system(size: 12))
                         .monospacedDigit()
-                        .foregroundStyle(ModaTheme.quiet)
+                        .foregroundStyle(ModaTheme.textSecondary)
                 }
                 .padding(.top, 16)
                 .padding(.bottom, 12)
 
                 statusView
-                    .font(.system(size: 13))
-                    .foregroundStyle(ModaTheme.quiet)
+                    .font(ModaTypography.body)
+                    .foregroundStyle(ModaTheme.textSecondary)
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
 
@@ -66,13 +72,20 @@ public struct ModaUpdateView: View {
                         .padding(.top, 12)
                 }
 
+                if let summary = center.releaseNotesSummary,
+                   !summary.isEmpty,
+                   center.hasPendingUpdate {
+                    releaseNotesBox(summary: summary)
+                        .padding(.top, 12)
+                }
+
                 if let blocker = center.blocker, center.phase != .failed(blocker) {
-                    Text(blocker)
-                        .font(.system(size: 12))
-                        .foregroundStyle(ModaTheme.warning)
-                        .multilineTextAlignment(.center)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(.top, 8)
+                    ModaInlineBanner(
+                        tone: .warning,
+                        message: blocker,
+                        locale: locale
+                    )
+                    .padding(.top, 10)
                 }
 
                 HStack(spacing: 12) {
@@ -82,34 +95,39 @@ public struct ModaUpdateView: View {
                 .padding(.top, 14)
                 .padding(.bottom, 20)
 
-                Divider()
+                ModaSettingsDivider()
 
-                ModaSettingRow(tr("每天自动检测更新"), "arrow.triangle.2.circlepath") {
+                ModaSettingRow(ModaUpdateLocalization.localized("每天自动检测更新", in: locale), "arrow.triangle.2.circlepath") {
                     Toggle(
-                        tr("每天自动检测更新"),
+                        ModaUpdateLocalization.localized("每天自动检测更新", in: locale),
                         isOn: Binding(get: { center.automatic }, set: center.setAutomatic)
                     )
                     .labelsHidden()
+                    .accessibilityLabel(ModaUpdateLocalization.localized("每天自动检测更新", in: locale))
                 }
 
-                Divider()
+                ModaSettingsDivider()
 
                 HStack(spacing: 28) {
                     Link(destination: releasesURL) {
                         HStack(spacing: 4) {
-                            Text(tr("版本记录"))
-                            Image(systemName: "arrow.up.right").font(.caption)
+                            Text(ModaUpdateLocalization.localized("版本记录", in: locale))
+                            Image(systemName: "arrow.up.right")
+                                .font(.caption)
+                                .accessibilityHidden(true)
                         }
                     }
                     Link(destination: repositoryURL) {
                         HStack(spacing: 4) {
-                            Text(tr("GitHub 仓库"))
-                            Image(systemName: "arrow.up.right").font(.caption)
+                            Text(ModaUpdateLocalization.localized("GitHub 仓库", in: locale))
+                            Image(systemName: "arrow.up.right")
+                                .font(.caption)
+                                .accessibilityHidden(true)
                         }
                     }
                 }
                 .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(ModaTheme.quiet)
+                .foregroundStyle(ModaTheme.textSecondary)
                 .padding(.vertical, 14)
             }
             .frame(maxWidth: .infinity)
@@ -121,32 +139,67 @@ public struct ModaUpdateView: View {
         }
     }
 
+    private func releaseNotesBox(summary: String) -> some View {
+        let shape = RoundedRectangle(cornerRadius: ModaRadius.row, style: .continuous)
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Text(ModaUpdateLocalization.localized("更新内容", in: locale))
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(ModaTheme.textPrimary)
+                Spacer(minLength: 0)
+                Link(destination: releasesURL) {
+                    HStack(spacing: 3) {
+                        Text(ModaUpdateLocalization.localized("版本记录", in: locale))
+                        Image(systemName: "arrow.up.right")
+                            .font(.system(size: 10, weight: .semibold))
+                            .accessibilityHidden(true)
+                    }
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(ModaTheme.accentText)
+                }
+            }
+
+            Text(summary)
+                .font(ModaTypography.caption)
+                .foregroundStyle(ModaTheme.textSecondary)
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .frame(maxWidth: 420, alignment: .leading)
+        .background(ModaTheme.surfaceWell, in: shape)
+        .overlay(shape.strokeBorder(ModaTheme.separator, lineWidth: 0.75))
+    }
+
     @ViewBuilder
     private var statusView: some View {
         switch center.phase {
         case .idle:
             if let last = center.lastCheck {
-                let formatted = last.formatted(.dateTime.year().month().day().hour().minute().locale(locale))
-                Text(ModaLocale.shared.format("上次检测 %@", arguments: [formatted]))
+                let formatted = last.formatted(.dateTime.year().month().day().hour().minute().locale(environmentLocale))
+                Text(ModaUpdateLocalization.format("上次检测 %@", in: locale, formatted))
             }
         case .checking:
-            Text(tr("正在检测更新…"))
+            Text(ModaUpdateLocalization.localized("正在检测更新…", in: locale))
         case .current:
-            Label(tr("已是最新版本"), systemImage: "checkmark.circle.fill")
+            Label(ModaUpdateLocalization.localized("已是最新版本", in: locale), systemImage: "checkmark.circle.fill")
                 .foregroundStyle(ModaTheme.success)
         case .available(let version):
-            Text(ModaLocale.shared.format("发现新版本 %@", arguments: [version]))
-                .foregroundStyle(ModaTheme.accent)
+            Text(ModaUpdateLocalization.format("发现新版本 %@", in: locale, version))
+                .foregroundStyle(ModaTheme.accentText)
         case .downloading:
-            Text(tr("正在下载更新…"))
+            Text(ModaUpdateLocalization.localized("正在下载更新…", in: locale))
         case .extracting:
-            Text(tr("正在准备安装…"))
+            Text(ModaUpdateLocalization.localized("正在准备安装…", in: locale))
         case .ready:
-            Text(tr("更新已就绪"))
+            Text(ModaUpdateLocalization.localized("更新已就绪", in: locale))
+                .foregroundStyle(ModaTheme.accentText)
         case .installing:
-            Text(tr("正在安装更新…"))
+            Text(ModaUpdateLocalization.localized("正在安装更新…", in: locale))
         case .installed:
-            Text(tr("更新已安装"))
+            Text(ModaUpdateLocalization.localized("更新已安装", in: locale))
         case .failed(let message):
             Text(message)
                 .foregroundStyle(ModaTheme.warning)
@@ -160,25 +213,180 @@ public struct ModaUpdateView: View {
             if center.progress == nil {
                 ProgressView().controlSize(.small)
             }
-            Button(tr("取消"), action: center.cancel)
+            Button(locale.localized("取消"), action: center.cancel)
                 .buttonStyle(ActionStyle())
-        case .available, .ready:
-            Button(tr("稍后"), action: center.cancel)
+        case .available:
+            Button(ModaUpdateLocalization.localized("稍后", in: locale), action: center.cancel)
                 .buttonStyle(ActionStyle())
-            Button(tr("安装并重启"), action: center.install)
+            Button(ModaUpdateLocalization.localized("立即更新", in: locale), action: center.install)
+                .buttonStyle(ActionStyle(prominent: true))
+        case .ready:
+            Button(ModaUpdateLocalization.localized("稍后", in: locale), action: center.cancel)
+                .buttonStyle(ActionStyle())
+            Button(ModaUpdateLocalization.localized("安装并重启", in: locale), action: center.install)
                 .buttonStyle(ActionStyle(prominent: true))
         case .extracting, .installing:
             if center.progress == nil {
                 ProgressView().controlSize(.small)
             }
         case .failed:
-            Button(tr("重试"), action: center.check)
+            Button(locale.localized("重试"), action: center.check)
                 .buttonStyle(ActionStyle(prominent: true))
                 .disabled(!center.canCheck)
         case .idle, .current, .installed:
-            Button(tr("检测更新"), action: center.check)
+            Button(ModaUpdateLocalization.localized("检测更新", in: locale), action: center.check)
                 .buttonStyle(ActionStyle(prominent: true))
                 .disabled(!center.canCheck)
+        }
+    }
+}
+
+/// Lightweight, non-intrusive update reminder chip for settings sidebars or overlay corners.
+/// Automatically hides itself when no update is pending.
+public struct ModaUpdatePill: View {
+    @ObservedObject public var center: UpdateCenter
+    public let locale: ModaLocale
+    public let action: () -> Void
+
+    @ViewState private var hovered = false
+
+    @MainActor
+    public init(
+        center: UpdateCenter? = nil,
+        locale: ModaLocale = .shared,
+        action: @escaping () -> Void
+    ) {
+        ModaUpdateLocalization.register()
+        self.center = center ?? .shared
+        self.locale = locale
+        self.action = action
+    }
+
+    public var isVisible: Bool {
+        center.hasPendingUpdate
+    }
+
+    public var labelText: String {
+        switch center.phase {
+        case .available(let version):
+            return ModaUpdateLocalization.format("新版本 %@", in: locale, version)
+        case .downloading, .extracting:
+            return ModaUpdateLocalization.localized("正在更新…", in: locale)
+        case .ready:
+            return ModaUpdateLocalization.localized("更新已就绪", in: locale)
+        default:
+            return ""
+        }
+    }
+
+    public var body: some View {
+        if isVisible {
+            let shape = RoundedRectangle(cornerRadius: ModaRadius.control, style: .continuous)
+            Button(action: action) {
+                HStack(spacing: 6) {
+                    if case .downloading = center.phase {
+                        ProgressView()
+                            .controlSize(.mini)
+                    } else if case .extracting = center.phase {
+                        ProgressView()
+                            .controlSize(.mini)
+                    } else {
+                        Circle()
+                            .fill(center.phase == .ready ? ModaTheme.success : ModaTheme.accentFill)
+                            .frame(width: 6, height: 6)
+                            .accessibilityHidden(true)
+                    }
+
+                    Text(labelText)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(ModaTheme.accentText)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    Spacer(minLength: 2)
+
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(ModaTheme.accentText.opacity(0.8))
+                        .accessibilityHidden(true)
+                }
+                .padding(.horizontal, 10)
+                .frame(height: 28)
+                .background(ModaTheme.selectedFill, in: shape)
+                .overlay(
+                    shape
+                        .fill(hovered ? ModaTheme.accentFill.opacity(0.08) : .clear)
+                        .allowsHitTesting(false)
+                )
+                .overlay(shape.strokeBorder(ModaTheme.selectedBorder, lineWidth: 0.75))
+                .contentShape(shape)
+            }
+            .buttonStyle(.plain)
+            .onHover { hovered = $0 }
+            .accessibilityLabel(labelText)
+        }
+    }
+}
+
+/// Inline non-intrusive update banner built on `ModaInlineBanner`.
+/// Displays only when an update is available or ready to install.
+public struct ModaUpdateBanner: View {
+    @ObservedObject public var center: UpdateCenter
+    public let locale: ModaLocale
+    public let onAction: (() -> Void)?
+    public let onDismiss: (() -> Void)?
+
+    @MainActor
+    public init(
+        center: UpdateCenter? = nil,
+        locale: ModaLocale = .shared,
+        onAction: (() -> Void)? = nil,
+        onDismiss: (() -> Void)? = nil
+    ) {
+        ModaUpdateLocalization.register()
+        self.center = center ?? .shared
+        self.locale = locale
+        self.onAction = onAction
+        self.onDismiss = onDismiss
+    }
+
+    public var isVisible: Bool {
+        switch center.phase {
+        case .available, .ready:
+            return true
+        default:
+            return false
+        }
+    }
+
+    public var body: some View {
+        switch center.phase {
+        case .available(let version):
+            ModaInlineBanner(
+                tone: .info,
+                message: center.releaseNotesSummary ?? ModaUpdateLocalization.format("发现新版本 %@", in: locale, version),
+                title: center.releaseNotesSummary != nil
+                    ? ModaUpdateLocalization.format("发现新版本 %@", in: locale, version)
+                    : nil,
+                symbol: "arrow.down.circle.fill",
+                actionTitle: ModaUpdateLocalization.localized("立即更新", in: locale),
+                locale: locale,
+                onAction: onAction ?? { center.install() },
+                onDismiss: onDismiss
+            )
+        case .ready:
+            ModaInlineBanner(
+                tone: .success,
+                message: ModaUpdateLocalization.localized("新版本已就绪，点击即可安装并重启。", in: locale),
+                title: ModaUpdateLocalization.localized("更新已就绪", in: locale),
+                symbol: "checkmark.circle.fill",
+                actionTitle: ModaUpdateLocalization.localized("安装并重启", in: locale),
+                locale: locale,
+                onAction: onAction ?? { center.install() },
+                onDismiss: onDismiss
+            )
+        default:
+            EmptyView()
         }
     }
 }

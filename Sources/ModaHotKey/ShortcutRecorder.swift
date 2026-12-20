@@ -1,250 +1,242 @@
 import AppKit
 import Carbon.HIToolbox
-import Combine
 import ModaAppCore
 import ModaDesign
 import SwiftUI
 
 private typealias ViewState<Value> = SwiftUI.State<Value>
 
-public struct ShortcutRecorder: View {
-    private enum Mode {
-        case standalone(
-            combo: Binding<KeyCombo?>,
-            isFailed: Bool,
-            policy: HotKeyValidationPolicy,
-            validate: ((KeyCombo) -> String?)?,
-            onError: ((String) -> Void)?
-        )
-        case managed(
-            combo: () -> KeyCombo?,
-            isFailed: () -> Bool,
-            isRecording: () -> Bool,
-            begin: () -> Void,
-            cancel: () -> Void,
-            clear: () -> Void,
-            errorMessage: () -> String,
-            changes: AnyPublisher<Void, Never>
-        )
-    }
+internal final class RecorderAnchorBox {
+    weak var view: NSView?
+}
 
-    private let mode: Mode
-    private let title: String
-    private let allowClear: Bool
-    private let showsInlineError: Bool
-    private let locale: ModaLocale
+private final class RecordingSessionGuard {
+    private var sessionID: UUID?
 
-    @ViewState private var localRecording = false
-    @ViewState private var localError = ""
-    @ViewState private var monitor = LocalKeyEventMonitor()
-    @ViewState private var managedRevision: UInt64 = 0
-
-    public init(
-        combo: Binding<KeyCombo?>,
-        title: String = "",
-        isFailed: Bool = false,
-        allowClear: Bool = true,
-        showsInlineError: Bool = true,
-        policy: HotKeyValidationPolicy = .standard,
-        locale: ModaLocale = .shared,
-        validate: ((KeyCombo) -> String?)? = nil,
-        onError: ((String) -> Void)? = nil
-    ) {
-        self.mode = .standalone(
-            combo: combo,
-            isFailed: isFailed,
-            policy: policy,
-            validate: validate,
-            onError: onError
-        )
-        self.title = title
-        self.allowClear = allowClear
-        self.showsInlineError = showsInlineError
-        self.locale = locale
+    @MainActor
+    func begin() {
+        end()
+        sessionID = HotKeyRecordingCoordinator.shared.beginSession()
     }
 
     @MainActor
-    public init<Action: HotKeyAction>(
-        action: Action,
-        center: HotKeyCenter<Action>,
-        allowClear: Bool = true,
-        showsInlineError: Bool = false
-    ) {
-        self.mode = .managed(
-            combo: { center.bindings[action] },
-            isFailed: { center.failed.contains(action) },
-            isRecording: { center.editing == action },
-            begin: { center.beginRecording(action) },
-            cancel: { center.cancelRecording() },
-            clear: { center.assign(nil, to: action) },
-            errorMessage: { center.editing == action ? center.message : "" },
-            changes: center.objectWillChange.map { _ in () }.eraseToAnyPublisher()
-        )
-        self.title = action.title
-        self.allowClear = allowClear
-        self.showsInlineError = showsInlineError
-        self.locale = center.locale
+    func end() {
+        guard let session = sessionID else { return }
+        sessionID = nil
+        HotKeyRecordingCoordinator.shared.endSession(session)
     }
 
-    private var currentCombo: KeyCombo? {
-        switch mode {
-        case .standalone(let combo, _, _, _, _):
-            return combo.wrappedValue
-        case .managed(let combo, _, _, _, _, _, _, _):
-            return combo()
+    deinit {
+        guard let session = sessionID else { return }
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                HotKeyRecordingCoordinator.shared.endSession(session)
+            }
+        } else {
+            DispatchQueue.main.async {
+                HotKeyRecordingCoordinator.shared.endSession(session)
+            }
         }
     }
+}
 
-    private var isFailed: Bool {
-        switch mode {
-        case .standalone(_, let isFailed, _, _, _):
-            return isFailed
-        case .managed(_, let isFailed, _, _, _, _, _, _):
-            return isFailed()
-        }
+private struct RecorderAnchorView: NSViewRepresentable {
+    let box: RecorderAnchorBox
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        box.view = view
+        return view
     }
 
-    private var isRecording: Bool {
-        switch mode {
-        case .standalone:
-            return localRecording
-        case .managed(_, _, let isRecording, _, _, _, _, _):
-            return isRecording()
+    func updateNSView(_ nsView: NSView, context: Context) {
+        box.view = nsView
+    }
+}
+
+private struct CompactRecorderIconButton: View {
+    let title: String
+    let symbol: String
+    let action: () -> Void
+    @ViewState private var hovered = false
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 5, style: .continuous)
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(hovered ? ModaTheme.textPrimary : ModaTheme.textSecondary)
+                .frame(width: 22, height: 22)
+                .background(hovered ? ModaTheme.surfaceWell : .clear, in: shape)
+                .contentShape(shape)
         }
+        .buttonStyle(.plain)
+        .help(title)
+        .accessibilityLabel(title)
+        .onHover { hovered = $0 }
+    }
+}
+
+private struct RecorderControlContent: View {
+    let title: String
+    let currentCombo: KeyCombo?
+    let defaultCombo: KeyCombo?
+    let isFailed: Bool
+    let isRecording: Bool
+    let activeModifiers: NSEvent.ModifierFlags
+    let activeError: String
+    let allowClear: Bool
+    let allowReset: Bool
+    let showsInlineError: Bool
+    let locale: ModaLocale
+    let anchorBox: RecorderAnchorBox
+    let onToggleRecording: () -> Void
+    let onClear: () -> Void
+    let onReset: (() -> Void)?
+
+    @ViewState private var hovered = false
+
+    private var canReset: Bool {
+        allowReset && onReset != nil && currentCombo != defaultCombo
     }
 
-    private var activeError: String {
-        switch mode {
-        case .standalone:
-            return localError
-        case .managed(_, _, _, _, _, _, let errorMessage, _):
-            return errorMessage()
-        }
+    private var showsInlineResetButton: Bool {
+        allowReset && onReset != nil && !isRecording && currentCombo != nil && currentCombo != defaultCombo
     }
 
-    private var changePublisher: AnyPublisher<Void, Never> {
-        switch mode {
-        case .standalone:
-            return Empty<Void, Never>(completeImmediately: false).eraseToAnyPublisher()
-        case .managed(_, _, _, _, _, _, _, let changes):
-            return changes
-        }
-    }
-
-    public var body: some View {
-        let _ = managedRevision
-        VStack(alignment: .trailing, spacing: 6) {
-            HStack(spacing: 8) {
+    var body: some View {
+        VStack(alignment: .trailing, spacing: 5) {
+            HStack(spacing: 4) {
                 if isFailed && !isRecording {
-                    Text(locale.string("已占用", "In use"))
-                        .font(.system(size: 12, weight: .medium))
+                    Text(ModaHotKeyLocalization.localized("已占用", in: locale))
+                        .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(ModaTheme.warning)
+                        .padding(.trailing, 2)
                 }
 
-                Button(action: toggleRecording) {
+                Button(action: onToggleRecording) {
                     recorderLabel
                 }
                 .buttonStyle(.plain)
+                .onHover { hovered = $0 }
                 .accessibilityLabel(accessibilityText)
                 .help(helpText)
+                .contextMenu {
+                    Button(
+                        isRecording
+                            ? ModaHotKeyLocalization.localized("取消录制", in: locale)
+                            : ModaHotKeyLocalization.localized("录制快捷键", in: locale),
+                        action: onToggleRecording
+                    )
+
+                    if canReset, let onReset {
+                        Button(ModaHotKeyLocalization.localized("恢复默认", in: locale), action: onReset)
+                    }
+
+                    if allowClear && currentCombo != nil && !isRecording {
+                        Button(ModaHotKeyLocalization.localized("清除快捷键", in: locale), action: onClear)
+                    }
+                }
+
+                if showsInlineResetButton, let onReset {
+                    CompactRecorderIconButton(
+                        title: ModaHotKeyLocalization.localized("恢复默认快捷键", in: locale),
+                        symbol: "arrow.counterclockwise",
+                        action: onReset
+                    )
+                }
 
                 if allowClear {
                     let canClear = currentCombo != nil || isRecording
-                    IconAction(
+                    CompactRecorderIconButton(
                         title: clearActionTitle,
                         symbol: "xmark.circle.fill",
-                        action: handleClear
+                        action: onClear
                     )
                     .disabled(!canClear)
                     .opacity(canClear ? 1 : 0)
                 }
             }
+            .background(RecorderAnchorView(box: anchorBox).allowsHitTesting(false))
 
             if showsInlineError && !activeError.isEmpty {
-                Label(activeError, systemImage: "exclamationmark.circle.fill")
-                    .font(.system(size: 12))
-                    .foregroundStyle(ModaTheme.warning)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-        .onReceive(changePublisher) { _ in
-            managedRevision &+= 1
-        }
-        .onDisappear {
-            handleDisappear()
-        }
-    }
-
-    @MainActor
-    internal func handleDisappear() {
-        switch mode {
-        case .standalone:
-            stopStandaloneRecording(clearError: false)
-        case .managed(_, _, let isRecording, _, let cancel, _, _, _):
-            if isRecording() {
-                cancel()
+                ModaInlineBanner(
+                    tone: .warning,
+                    message: activeError,
+                    locale: locale
+                )
+                .frame(maxWidth: 320, alignment: .trailing)
             }
         }
     }
 
     @ViewBuilder
     private var recorderLabel: some View {
-        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: ModaRadius.control, style: .continuous)
         if isRecording {
-            HStack(spacing: 6) {
-                Image(systemName: "keyboard")
-                    .font(.system(size: 12, weight: .medium))
-                    .accessibilityHidden(true)
-                Text(locale.string("录制中", "Recording"))
-                    .font(.system(size: 13, weight: .medium))
-                    .lineLimit(1)
+            let modifierSymbols = KeyCombo.modifierLabels(for: activeModifiers)
+            HStack(spacing: 3) {
+                if !modifierSymbols.isEmpty {
+                    ForEach(Array(modifierSymbols.enumerated()), id: \.offset) { _, symbol in
+                        KeyCap(text: symbol, compact: true, highlighted: true)
+                    }
+                    Text(verbatim: "…")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(ModaTheme.accentText)
+                        .padding(.leading, 1)
+                } else {
+                    Text(ModaHotKeyLocalization.localized("按下快捷键…", in: locale))
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(ModaTheme.accentText)
+                        .lineLimit(1)
+                }
             }
-            .foregroundStyle(ModaTheme.accent)
-            .padding(.horizontal, 12)
-            .frame(height: 31)
+            .padding(.horizontal, 9)
+            .frame(minWidth: 96, minHeight: 26, maxHeight: 26)
             .background(ModaTheme.selectedFill, in: shape)
-            .overlay(shape.strokeBorder(ModaTheme.accent, lineWidth: 1.2))
+            .overlay(shape.strokeBorder(ModaTheme.accentFill, lineWidth: 1))
             .contentShape(shape)
         } else if let combo = currentCombo {
-            HStack(spacing: 4) {
+            HStack(spacing: 3) {
                 ForEach(Array(combo.labels(in: locale).enumerated()), id: \.offset) { _, label in
                     KeyCap(text: label)
                 }
             }
-            .padding(2)
-            .background(ModaTheme.card, in: shape)
+            .padding(.horizontal, 4)
+            .frame(height: 26)
+            .background(hovered ? ModaTheme.surfaceWell.opacity(0.65) : .clear, in: shape)
             .overlay(
                 shape.strokeBorder(
-                    isFailed ? ModaTheme.warning.opacity(0.45) : ModaTheme.line,
+                    isFailed ? ModaTheme.warning.opacity(0.55) : hovered ? ModaTheme.separator : .clear,
                     lineWidth: 0.75
                 )
             )
             .contentShape(shape)
         } else {
-            HStack(spacing: 5) {
+            HStack(spacing: 4) {
                 Image(systemName: "plus")
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(.system(size: 10.5, weight: .semibold))
                     .accessibilityHidden(true)
-                Text(locale.string("录制快捷键", "Record shortcut"))
-                    .font(.system(size: 12.5, weight: .medium))
+                Text(ModaHotKeyLocalization.localized("录制快捷键", in: locale))
+                    .font(.system(size: 12, weight: .medium))
                     .lineLimit(1)
             }
-            .foregroundStyle(ModaTheme.quiet)
-            .padding(.horizontal, 10)
-            .frame(height: 31)
-            .background(ModaTheme.card, in: shape)
-            .overlay(shape.strokeBorder(ModaTheme.line, lineWidth: 0.75))
+            .foregroundStyle(hovered ? ModaTheme.textPrimary : ModaTheme.textSecondary)
+            .padding(.horizontal, 9)
+            .frame(height: 26)
+            .background(ModaTheme.surfaceWell, in: shape)
+            .overlay(shape.strokeBorder(ModaTheme.separator, lineWidth: 0.75))
             .contentShape(shape)
         }
     }
 
     private var accessibilityText: String {
         let stateText: String = if isRecording {
-            locale.string("录制中", "Recording")
+            ModaHotKeyLocalization.localized("录制中", in: locale)
         } else if let combo = currentCombo {
             combo.display(in: locale)
         } else {
-            locale.string("未设置", "Not set")
+            ModaHotKeyLocalization.localized("未设置", in: locale)
         }
         if title.isEmpty {
             return stateText
@@ -255,138 +247,403 @@ public struct ShortcutRecorder: View {
 
     private var helpText: String {
         if isRecording {
-            return locale.string("取消录制（Esc）", "Cancel recording (Esc)")
+            return ModaHotKeyLocalization.localized("取消录制（Esc）", in: locale)
         }
-        return locale.string("录制快捷键", "Record shortcut")
+        return ModaHotKeyLocalization.localized("录制快捷键", in: locale)
     }
 
     private var clearActionTitle: String {
         if isRecording {
-            return locale.string("取消录制", "Cancel recording")
+            return ModaHotKeyLocalization.localized("取消录制", in: locale)
         }
         if title.isEmpty {
-            return locale.string("清除快捷键", "Clear shortcut")
+            return ModaHotKeyLocalization.localized("清除快捷键", in: locale)
         }
         return locale.string("清除\(title)快捷键", "Clear \(title) shortcut")
     }
+}
 
-    private func toggleRecording() {
-        switch mode {
-        case .standalone:
-            if localRecording {
-                stopStandaloneRecording(clearError: true)
-            } else {
-                startStandaloneRecording()
+private struct ManagedShortcutRecorderView<Action: HotKeyAction>: View {
+    let action: Action
+    @ObservedObject var center: HotKeyCenter<Action>
+    let allowClear: Bool
+    let allowReset: Bool
+    let showsInlineError: Bool
+
+    @ViewState private var anchorBox = RecorderAnchorBox()
+
+    var body: some View {
+        let isRecording = center.editing == action
+        let showsActionMessage = (isRecording || center.messageAction == action) && !center.message.isEmpty
+        RecorderControlContent(
+            title: action.title,
+            currentCombo: center.bindings[action],
+            defaultCombo: center.defaultCombo(for: action),
+            isFailed: center.failed.contains(action),
+            isRecording: isRecording,
+            activeModifiers: isRecording ? center.recordingModifiers : [],
+            activeError: showsActionMessage ? center.message : "",
+            allowClear: allowClear,
+            allowReset: allowReset,
+            showsInlineError: showsInlineError,
+            locale: center.locale,
+            anchorBox: anchorBox,
+            onToggleRecording: {
+                if center.editing == action {
+                    center.cancelRecording()
+                } else {
+                    center.beginRecording(action, anchorView: anchorBox.view)
+                }
+            },
+            onClear: {
+                if center.editing == action {
+                    center.cancelRecording()
+                } else {
+                    center.assign(nil, to: action)
+                }
+            },
+            onReset: {
+                _ = center.reset(action)
             }
-        case .managed(_, _, let isRecording, let begin, let cancel, _, _, _):
-            if isRecording() {
-                cancel()
-            } else {
-                begin()
+        )
+        .onDisappear {
+            if center.editing == action {
+                center.cancelRecording()
             }
         }
     }
+}
 
-    private func handleClear() {
-        switch mode {
-        case .standalone(let combo, _, _, _, _):
-            if localRecording {
-                stopStandaloneRecording(clearError: true)
-            } else {
-                combo.wrappedValue = nil
-                localError = ""
-            }
-        case .managed(_, _, let isRecording, _, let cancel, let clear, _, _):
-            if isRecording() {
-                cancel()
-            } else {
-                clear()
-            }
-        }
+@MainActor
+internal final class StandaloneRecorderController: ObservableObject {
+    @Published var isRecording = false
+    @Published var activeModifiers: NSEvent.ModifierFlags = []
+    @Published var errorMessage = ""
+
+    let anchorBox = RecorderAnchorBox()
+    private let monitor: LocalKeyEventMonitor
+    private let sessionGuard = RecordingSessionGuard()
+
+    private var allowClear = true
+    private var policy: HotKeyValidationPolicy = .standard
+    private var locale: ModaLocale = .shared
+    private var onComboChanged: ((KeyCombo?) -> Void)?
+    private var validate: ((KeyCombo) -> String?)?
+    private var onError: ((String) -> Void)?
+
+    internal var isMonitoringLocalEvents: Bool {
+        monitor.isActive
     }
 
-    private func startStandaloneRecording() {
-        guard case .standalone(let comboBinding, _, let policy, let validate, let onError) = mode else { return }
-        localRecording = true
-        localError = ""
-        monitor.start { event in
+    init(notificationCenter: NotificationCenter = .default) {
+        self.monitor = LocalKeyEventMonitor(notificationCenter: notificationCenter)
+    }
+
+    deinit {
+        // monitor and sessionGuard clean up their own resources deterministically in deinit.
+    }
+
+    func startRecording(
+        allowClear: Bool,
+        policy: HotKeyValidationPolicy,
+        locale: ModaLocale,
+        onComboChanged: @escaping (KeyCombo?) -> Void,
+        validate: ((KeyCombo) -> String?)?,
+        onError: ((String) -> Void)?
+    ) {
+        stopRecording(clearError: true)
+        self.allowClear = allowClear
+        self.policy = policy
+        self.locale = locale
+        self.onComboChanged = onComboChanged
+        self.validate = validate
+        self.onError = onError
+        isRecording = true
+        activeModifiers = []
+        errorMessage = ""
+        sessionGuard.begin()
+
+        monitor.start(
+            onFocusLost: { [weak self] in
+                self?.stopRecording(clearError: true)
+            },
+            handler: { [weak self] event in
+                self?.handleMonitoredEvent(event) ?? event
+            }
+        )
+    }
+
+    @discardableResult
+    internal func handleMonitoredEvent(_ event: NSEvent) -> NSEvent? {
+        guard isRecording else { return event }
+        switch event.type {
+        case .flagsChanged:
+            activeModifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
+            return event
+        case .leftMouseDown, .rightMouseDown:
+            if isMouseEventInsideAnchor(event, anchorView: anchorBox.view) {
+                return event
+            }
+            stopRecording(clearError: true)
+            return event
+        case .keyDown:
             guard !event.isARepeat else { return nil }
             let keyCode = Int(event.keyCode)
             let mods = event.modifierFlags.intersection([.command, .control, .option, .shift])
 
             if keyCode == kVK_Escape {
-                stopStandaloneRecording(clearError: true)
+                stopRecording(clearError: true)
                 return nil
             }
             if allowClear && (keyCode == kVK_Delete || keyCode == kVK_ForwardDelete) && mods.isEmpty {
-                comboBinding.wrappedValue = nil
-                stopStandaloneRecording(clearError: true)
+                onComboChanged?(nil)
+                stopRecording(clearError: true)
                 return nil
             }
 
             do {
                 let candidate = try KeyCombo.from(event: event, policy: policy)
                 if let conflictMessage = validate?(candidate), !conflictMessage.isEmpty {
-                    localError = conflictMessage
+                    errorMessage = conflictMessage
                     onError?(conflictMessage)
                     return nil
                 }
-                comboBinding.wrappedValue = candidate
-                stopStandaloneRecording(clearError: true)
+                onComboChanged?(candidate)
+                stopRecording(clearError: true)
             } catch let error as HotKeyValidationError {
                 let message = error.localizedMessage(in: locale)
-                localError = message
+                errorMessage = message
                 onError?(message)
             } catch {
                 let message = error.localizedDescription
-                localError = message
+                errorMessage = message
                 onError?(message)
             }
             return nil
+        default:
+            return event
         }
     }
 
-    private func stopStandaloneRecording(clearError: Bool) {
+    func stopRecording(clearError: Bool) {
         monitor.stop()
-        localRecording = false
+        isRecording = false
+        activeModifiers = []
         if clearError {
-            localError = ""
+            errorMessage = ""
         }
+        onComboChanged = nil
+        validate = nil
+        onError = nil
+        sessionGuard.end()
+    }
+}
+
+private struct StandaloneShortcutRecorderView: View {
+    @Binding var combo: KeyCombo?
+    let title: String
+    let defaultCombo: KeyCombo?
+    let isFailed: Bool
+    let allowClear: Bool
+    let allowReset: Bool
+    let showsInlineError: Bool
+    let policy: HotKeyValidationPolicy
+    let locale: ModaLocale
+    let validate: ((KeyCombo) -> String?)?
+    let onError: ((String) -> Void)?
+
+    @StateObject private var controller = StandaloneRecorderController()
+
+    var body: some View {
+        RecorderControlContent(
+            title: title,
+            currentCombo: combo,
+            defaultCombo: defaultCombo,
+            isFailed: isFailed,
+            isRecording: controller.isRecording,
+            activeModifiers: controller.activeModifiers,
+            activeError: controller.errorMessage,
+            allowClear: allowClear,
+            allowReset: allowReset && defaultCombo != nil,
+            showsInlineError: showsInlineError,
+            locale: locale,
+            anchorBox: controller.anchorBox,
+            onToggleRecording: {
+                if controller.isRecording {
+                    controller.stopRecording(clearError: true)
+                } else {
+                    let comboBinding = $combo
+                    controller.startRecording(
+                        allowClear: allowClear,
+                        policy: policy,
+                        locale: locale,
+                        onComboChanged: { comboBinding.wrappedValue = $0 },
+                        validate: validate,
+                        onError: onError
+                    )
+                }
+            },
+            onClear: {
+                if controller.isRecording {
+                    controller.stopRecording(clearError: true)
+                } else {
+                    combo = nil
+                    controller.errorMessage = ""
+                }
+            },
+            onReset: defaultCombo.map { fallback in
+                {
+                    if controller.isRecording {
+                        controller.stopRecording(clearError: true)
+                    }
+                    if let conflictMessage = validate?(fallback), !conflictMessage.isEmpty {
+                        controller.errorMessage = conflictMessage
+                        onError?(conflictMessage)
+                        return
+                    }
+                    combo = fallback
+                    controller.errorMessage = ""
+                }
+            }
+        )
+        .onDisappear {
+            controller.stopRecording(clearError: false)
+        }
+    }
+}
+
+public struct ShortcutRecorder: View {
+    private let contentBuilder: () -> AnyView
+    private let disappearHandler: @MainActor () -> Void
+
+    public init(
+        combo: Binding<KeyCombo?>,
+        title: String = "",
+        defaultCombo: KeyCombo? = nil,
+        isFailed: Bool = false,
+        allowClear: Bool = true,
+        allowReset: Bool = true,
+        showsInlineError: Bool = true,
+        policy: HotKeyValidationPolicy = .standard,
+        locale: ModaLocale = .shared,
+        validate: ((KeyCombo) -> String?)? = nil,
+        onError: ((String) -> Void)? = nil
+    ) {
+        ModaHotKeyLocalization.register()
+        self.contentBuilder = {
+            AnyView(
+                StandaloneShortcutRecorderView(
+                    combo: combo,
+                    title: title,
+                    defaultCombo: defaultCombo,
+                    isFailed: isFailed,
+                    allowClear: allowClear,
+                    allowReset: allowReset,
+                    showsInlineError: showsInlineError,
+                    policy: policy,
+                    locale: locale,
+                    validate: validate,
+                    onError: onError
+                )
+            )
+        }
+        self.disappearHandler = {}
+    }
+
+    @MainActor
+    public init<Action: HotKeyAction>(
+        action: Action,
+        center: HotKeyCenter<Action>,
+        allowClear: Bool = true,
+        allowReset: Bool = true,
+        showsInlineError: Bool = true
+    ) {
+        ModaHotKeyLocalization.register()
+        self.contentBuilder = {
+            AnyView(
+                ManagedShortcutRecorderView(
+                    action: action,
+                    center: center,
+                    allowClear: allowClear,
+                    allowReset: allowReset,
+                    showsInlineError: showsInlineError
+                )
+            )
+        }
+        self.disappearHandler = {
+            if center.editing == action {
+                center.cancelRecording()
+            }
+        }
+    }
+
+    public var body: some View {
+        contentBuilder()
+    }
+
+    @MainActor
+    internal func handleDisappear() {
+        disappearHandler()
     }
 }
 
 public struct ModaHotKeyRow<Action: HotKeyAction>: View {
     public let action: Action
-    public let symbol: String
+    public let symbol: String?
     public let detail: String?
     public let allowClear: Bool
+    public let allowReset: Bool
     public let showsInlineError: Bool
     @ObservedObject public var center: HotKeyCenter<Action>
 
     public init(
         action: Action,
-        symbol: String = "command",
+        symbol: String? = "command",
         detail: String? = nil,
         center: HotKeyCenter<Action>,
         allowClear: Bool = true,
-        showsInlineError: Bool = false
+        allowReset: Bool = true,
+        showsInlineError: Bool = true
     ) {
         self.action = action
         self.symbol = symbol
         self.detail = detail
         self.center = center
         self.allowClear = allowClear
+        self.allowReset = allowReset
         self.showsInlineError = showsInlineError
     }
 
+    private var rowError: String {
+        guard showsInlineError,
+              (center.editing == action || center.messageAction == action),
+              !center.message.isEmpty else {
+            return ""
+        }
+        return center.message
+    }
+
     public var body: some View {
-        ModaSettingRow(action.title, symbol, detail: detail) {
-            ShortcutRecorder(
-                action: action,
-                center: center,
-                allowClear: allowClear,
-                showsInlineError: showsInlineError
-            )
+        VStack(alignment: .leading, spacing: 6) {
+            ModaSettingRow(action.title, symbol, detail: detail) {
+                ShortcutRecorder(
+                    action: action,
+                    center: center,
+                    allowClear: allowClear,
+                    allowReset: allowReset,
+                    showsInlineError: false
+                )
+            }
+
+            if !rowError.isEmpty {
+                ModaInlineBanner(
+                    tone: .warning,
+                    message: rowError,
+                    locale: center.locale,
+                    onDismiss: { center.clearMessage() }
+                )
+                .padding(.bottom, 6)
+            }
         }
     }
 }

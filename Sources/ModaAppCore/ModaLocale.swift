@@ -76,7 +76,45 @@ public final class ModaLocale {
         language == .chinese ? zh : en
     }
 
+    private static let moduleTranslations = OSAllocatedUnfairLock<[String: [String: String]]>(initialState: [:])
+
+    public static func registerTranslations(
+        _ translations: [String: String],
+        for domain: String,
+        overwrite: Bool = false
+    ) {
+        moduleTranslations.withLock { storage in
+            guard overwrite || storage[domain] == nil else { return }
+            storage[domain] = translations
+        }
+    }
+
+    /// Registers multiple feature-module localization tables upfront (e.g. during app startup)
+    /// so direct `tr(_:)` / `ModaLocale.localized(_:)` lookups translate immediately even before
+    /// a module's views or controllers are instantiated.
+    public static func registerModuleLocalizations(_ modules: [ModaModuleLocalization]) {
+        moduleTranslations.withLock { storage in
+            for module in modules where storage[module.domain] == nil {
+                storage[module.domain] = module.english
+            }
+        }
+    }
+
+    internal static func clearRegisteredTranslations(for domain: String) {
+        moduleTranslations.withLock { storage in
+            _ = storage.removeValue(forKey: domain)
+        }
+    }
+
     public func localized(_ key: String, bundle: Bundle? = nil) -> String {
+        localized(key, table: nil, bundle: bundle)
+    }
+
+    public func localized(
+        _ key: String,
+        table: [String: String]?,
+        bundle: Bundle? = nil
+    ) -> String {
         guard language == .english else { return key }
         if let bundle,
            let enBundle = bundle.url(forResource: "en", withExtension: "lproj").flatMap(Bundle.init(url:)) {
@@ -86,21 +124,51 @@ public final class ModaLocale {
                 return value
             }
         }
-        return Self.builtInEnglish[key] ?? key
+        if let value = table?[key] {
+            return value
+        }
+        if let value = Self.builtInEnglish[key] {
+            return value
+        }
+        if let value = Self.moduleTranslations.withLock({ storage -> String? in
+            for domain in storage.keys.sorted() {
+                if let match = storage[domain]?[key] {
+                    return match
+                }
+            }
+            return nil
+        }) {
+            return value
+        }
+        return key
     }
 
     public func format(_ key: String, bundle: Bundle? = nil, arguments: [CVarArg]) -> String {
-        let template = localized(key, bundle: bundle)
+        format(key, table: nil, bundle: bundle, arguments: arguments)
+    }
+
+    public func format(
+        _ key: String,
+        table: [String: String]?,
+        bundle: Bundle? = nil,
+        arguments: [CVarArg]
+    ) -> String {
+        let template = localized(key, table: table, bundle: bundle)
         return arguments.isEmpty ? template : String(format: template, arguments: arguments)
     }
 
+    /// Core/shared English translations owned by `ModaAppCore`.
+    /// Feature-specific translations live in their respective modules (`ModaDesign`,
+    /// `ModaUpdate`, `ModaDiagnostics`, `ModaPermissions`, `ModaHotKey`) and register
+    /// automatically when those modules are entered, or eagerly via
+    /// `ModaLocale.registerModuleLocalizations(_:)`.
     public static let builtInEnglish: [String: String] = [
         "通用": "General",
         "更新": "Updates",
         "关于": "About",
         "语言": "Language",
-        "界面": "Appearance",
         "外观": "Appearance",
+        "界面": "Appearance",
         "浅色": "Light",
         "深色": "Dark",
         "系统": "System",
@@ -110,89 +178,43 @@ public final class ModaLocale {
         "登录时自动启动应用。": "Start automatically when you sign in.",
         "跟随 macOS 外观或固定浅色、深色模式。": "Follow macOS appearance or choose Light or Dark.",
         "切换界面显示语言。": "Choose the interface display language.",
-        "下一步": "Continue",
-        "上一步": "Back",
-        "跳过": "Skip",
-        "完成": "Done",
-        "开始使用": "Get Started",
         "前往批准": "Approve in Settings",
         "请在系统设置中批准登录项。": "Approve in System Settings to enable launch at login.",
         "请将应用放入「应用程序」后重试。": "Move the app to Applications and try again.",
-        "软件更新": "Software Updates",
-        "版本": "Version",
-        "版本 %@": "Version %@",
-        "开发版": "Development",
-        "检查更新": "Check for Updates",
-        "检测更新": "Check for Updates",
-        "每天自动检测更新": "Check for Updates Daily",
-        "自动检查更新": "Check for Updates Automatically",
-        "上次检测 %@": "Last checked %@",
-        "正在检测更新…": "Checking for updates…",
-        "已是最新版本": "Up to date",
-        "发现新版本 %@": "New version %@ available",
-        "正在下载更新…": "Downloading update…",
-        "正在准备安装…": "Preparing update…",
-        "更新已就绪": "Ready to install",
-        "正在安装更新…": "Installing update…",
-        "更新已安装": "Update installed",
-        "安装并重启": "Install and Relaunch",
-        "稍后": "Later",
         "取消": "Cancel",
-        "重试": "Retry",
-        "版本记录": "Release Notes",
-        "GitHub 仓库": "GitHub Repository",
-        "请前往 GitHub 发布页查看此版本。": "Visit GitHub Releases to view this version.",
-        "诊断与反馈": "Diagnostics & Feedback",
-        "问题反馈": "Feedback",
-        "反馈问题": "Report an Issue",
-        "反馈问题…": "Report an Issue…",
-        "反馈与问题报告": "Feedback & Issue Report",
-        "填写说明并附上脱敏环境与错误日志。": "Describe an issue with redacted environment and error logs.",
-        "报告会自动脱敏用户路径、邮箱与凭据。": "User paths, emails, and credentials are automatically redacted.",
-        "诊断包": "Diagnostic Bundle",
-        "导出诊断包…": "Export Diagnostics…",
-        "导出诊断报告": "Export Diagnostic Report",
-        "导出诊断报告…": "Export Diagnostic Report…",
-        "环境摘要": "Environment Summary",
-        "复制环境摘要": "Copy Environment Summary",
-        "复制 Markdown": "Copy Markdown",
-        "复制报告": "Copy Report",
-        "提交 GitHub Issue": "Open GitHub Issue",
-        "发送邮件": "Send Email",
         "关闭": "Close",
-        "类型": "Category",
-        "问题标题": "Title",
-        "简述遇到的问题或建议": "Brief summary of the issue or suggestion",
-        "问题描述": "Description",
-        "请描述现象、触发条件或建议内容": "Describe what happened or what you would like to suggest",
-        "复现细节": "Reproduction Details",
-        "复现步骤": "Steps to Reproduce",
-        "预期结果": "Expected Result",
-        "实际结果": "Actual Result",
-        "附加信息": "Included Context",
-        "包含环境信息": "Include Environment Summary",
-        "包含最近错误日志": "Include Recent Errors",
-        "包含应用诊断快照": "Include App Diagnostics",
-        "问题报告": "Issue Report",
-        "功能建议": "Feature Request",
-        "性能或卡顿": "Performance",
-        "其他反馈": "Other",
-        "环境信息": "Environment",
-        "最近错误": "Recent Errors",
-        "暂无近期错误": "No recent errors",
-        "近期 %ld 条错误": "%ld recent errors",
-        "已复制环境摘要": "Environment summary copied.",
-        "已复制脱敏报告": "Redacted report copied.",
-        "已导出诊断包": "Diagnostic bundle exported.",
-        "已打开 GitHub Issue 页面": "Opened GitHub Issue page.",
-        "已打开邮件客户端": "Opened mail client.",
-        "无法打开目标链接。": "Unable to open the destination link.",
-        "报告较长，已截断链接并将完整报告复制到剪贴板，请直接粘贴。": "Report was too long for the URL; the full redacted report was copied to your clipboard—please paste it.",
-        "诊断信息仅保存在本机，已自动脱敏路径与凭据，发送前可自行检查。": "Diagnostics stay local with paths and credentials redacted. You can inspect the archive before sharing.",
-        "诊断包压缩失败（错误码 %ld）。": "Failed to compress diagnostic bundle (exit code %ld).",
-        "附件文件名无效：%@": "Invalid attachment file name: %@",
-        "诊断包检测到未脱敏敏感信息（%@：%@）。": "Sensitive data detected in diagnostic bundle (%@: %@).",
+        "重试": "Retry",
+        "完成": "Done",
     ]
+}
+
+public struct ModaModuleLocalization: Sendable {
+    public let domain: String
+    public let english: [String: String]
+
+    public init(domain: String, english: [String: String]) {
+        self.domain = domain
+        self.english = english
+    }
+
+    public func register() {
+        ModaLocale.registerTranslations(english, for: domain)
+    }
+
+    public func localized(_ key: String, in locale: ModaLocale = .shared) -> String {
+        register()
+        return locale.localized(key, table: english)
+    }
+
+    public func format(_ key: String, in locale: ModaLocale = .shared, _ arguments: CVarArg...) -> String {
+        register()
+        return locale.format(key, table: english, arguments: arguments)
+    }
+
+    public func format(_ key: String, in locale: ModaLocale = .shared, arguments: [CVarArg]) -> String {
+        register()
+        return locale.format(key, table: english, arguments: arguments)
+    }
 }
 
 public func tr(_ zh: String, _ en: String) -> String {

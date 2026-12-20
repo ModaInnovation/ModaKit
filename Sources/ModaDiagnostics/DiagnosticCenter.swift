@@ -78,6 +78,7 @@ public final class DiagnosticCenter: @unchecked Sendable {
         subsystem: String? = nil
     ) {
         let resolvedAppName = Self.resolvedAppName(bundle: bundle, appName: appName)
+        ModaDiagnosticsLocalization.register()
         self.directoryURL = directoryURL ?? Self.defaultDirectory(bundle: bundle, appName: resolvedAppName)
         self.fileName = fileName ?? Self.defaultFileName(bundle: bundle, appName: resolvedAppName)
         self.maxMemoryEntries = max(1, maxMemoryEntries)

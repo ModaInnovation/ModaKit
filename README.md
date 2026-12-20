@@ -52,12 +52,14 @@ Same-major minor versions remain forward-compatible when new fields are additive
 is rejected before it reaches the catalog.
 
 `ProductIndexStore` accepts an injected `ProductIndexSource`, verifies the Ed25519 signature against an
-explicit trusted-key set, writes only verified envelopes to `ProductIndexCache`, and verifies the cache
-again during offline fallback. A refreshed signed index can add products to the catalog without a Hub
-binary update. `InstalledProductDiscoverer` resolves identity from `CFBundleIdentifier` and retains the
-application path, version, build, architecture, code-signature status, and notarization status. The
-current product state can therefore be represented explicitly as `arm64`, `selfSigned`, and
-`notNotarized`.
+explicit trusted-key set, enforces the signed monotonic `sequence`, persists the accepted sequence with
+the cache, and verifies the cache again during offline fallback. `generatedAt`, cache TTL, and an
+explicit offline policy govern stale fallback. A refreshed signed index can add products to the catalog
+without a Hub binary update. `InstalledProductDiscoverer` resolves identity from `CFBundleIdentifier`
+and retains the application path, version, build, architecture, code-signature status, and notarization
+status. The current product state can therefore be represented explicitly as `arm64`, `selfSigned`, and
+`unnotarized`. Notarization uses the `spctl` exit status and structured `source` field, distinguishing
+`notarized`, `unnotarized`, `rejected`, `toolUnavailable`, and `unknown`.
 
 The existing Sparkle appcast remains an update transport. `SparkleAppcastManifestAdapter` exposes a
 compatibility mapping into a partial `ReleaseManifest` and does not treat an appcast as the complete

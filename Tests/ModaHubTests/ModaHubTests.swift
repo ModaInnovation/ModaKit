@@ -20,6 +20,15 @@ private struct StubSignatureInspector: ProductSignatureInspecting {
     }
 }
 
+private struct StubSignatureToolRunner: ProductSignatureToolRunning {
+    let results: [String: ProductSignatureToolResult]
+
+    func run(executable: String, arguments: [String]) -> ProductSignatureToolResult {
+        results[(executable + " " + arguments.joined(separator: " "))]
+            ?? ProductSignatureToolResult(output: "", exitStatus: nil, isAvailable: false)
+    }
+}
+
 private actor MutableIndexSource: ProductIndexSource {
     private var data: Data
 
@@ -51,6 +60,7 @@ private func makeProduct(
 
 private func makeDocument(products: [ProductDescriptor]) -> ProductIndexDocument {
     ProductIndexDocument(
+        sequence: 1,
         generatedAt: Date(timeIntervalSince1970: 1_700_000_000),
         products: products
     )
@@ -154,6 +164,7 @@ struct ModaHubTests {
 
         let future = ProductIndexDocument(
             schemaVersion: "1.1",
+            sequence: 2,
             generatedAt: Date(timeIntervalSince1970: 1_700_000_000),
             products: [makeProduct()]
         )
@@ -171,10 +182,22 @@ struct ModaHubTests {
         let product1 = try #require(fixtureDocument.products.first)
         let product2 = makeProduct(id: "moda.clip", bundleID: "com.modainnovation.modaclip", name: "modaClip")
         let data1 = try signedData(document: fixtureDocument, key: privateKey)
-        let data2 = try signedData(document: makeDocument(products: [product1, product2]), key: privateKey)
+        let data2 = try signedData(document: ProductIndexDocument(
+            sequence: 2,
+            generatedAt: Date(timeIntervalSince1970: 1_700_000_000),
+            products: [product1, product2]
+        ), key: privateKey)
         let source = MutableIndexSource(data: data1)
         let cache = MemoryProductIndexCache()
-        let store = ProductIndexStore(source: source, cache: cache, verifier: verifier)
+        let store = ProductIndexStore(
+            source: source,
+            cache: cache,
+            verifier: verifier,
+            freshnessPolicy: ProductIndexFreshnessPolicy(
+                cacheTTL: 10_000_000_000,
+                offlinePolicy: .allowWithinTTL
+            )
+        )
 
         let first = try await store.refresh()
         #expect(first.source == .network)
@@ -198,13 +221,179 @@ struct ModaHubTests {
                 keyID: "test-key",
                 payload: tamperedPayload,
                 signature: "invalid"
-            )
+            ),
+            acceptedSequence: second.document.sequence
         )
         try await cache.write(tampered)
         do {
             _ = try await store.loadVerifiedCache()
             Issue.record("A tampered cache was accepted")
         } catch ModaReleaseProtocolError.invalidSignature {
+        }
+    }
+
+    @Test("Rejects sequence replay across restart and enforces cache TTL and explicit offline policy")
+    func sequenceReplayAndFreshnessPolicy() async throws {
+        let privateKey = Curve25519.Signing.PrivateKey()
+        let verifier = try ProductIndexVerifier(rawTrustedKeys: ["test-key": privateKey.publicKey.rawRepresentation])
+        let now = Date(timeIntervalSince1970: 1_800_000_100)
+        let latest = ProductIndexDocument(
+            sequence: 5,
+            generatedAt: now.addingTimeInterval(-10),
+            products: [makeProduct()]
+        )
+        let replay = ProductIndexDocument(
+            sequence: 4,
+            generatedAt: now.addingTimeInterval(-10),
+            products: [makeProduct(id: "old", bundleID: "com.example.old", name: "Old")]
+        )
+        let cache = MemoryProductIndexCache()
+        let source = MutableIndexSource(data: try signedData(document: latest, key: privateKey))
+        let policy = ProductIndexFreshnessPolicy(cacheTTL: 100, offlinePolicy: .allowWithinTTL)
+        let firstStore = ProductIndexStore(
+            source: source,
+            cache: cache,
+            verifier: verifier,
+            freshnessPolicy: policy,
+            now: { now }
+        )
+        #expect(try await firstStore.refresh().document.sequence == 5)
+
+        // A new store restores sequence 5 from the persisted cache before it accepts network data.
+        await source.setData(try signedData(document: replay, key: privateKey))
+        let restartedStore = ProductIndexStore(
+            source: source,
+            cache: cache,
+            verifier: verifier,
+            freshnessPolicy: policy,
+            now: { now }
+        )
+        let fallback = try await restartedStore.refresh()
+        #expect(fallback.source == .cache)
+        #expect(fallback.document.sequence == 5)
+        #expect(try await cache.read().acceptedSequence == 5)
+
+        let expiredCache = MemoryProductIndexCache(value: CachedProductIndex(
+            envelope: try ProductIndexSigner(keyID: "test-key", privateKey: privateKey).sign(latest),
+            cachedAt: now.addingTimeInterval(-101),
+            acceptedSequence: 5
+        ))
+        let offlineSource = DataProductIndexSource(data: Data("offline".utf8))
+        let strictStore = ProductIndexStore(
+            source: offlineSource,
+            cache: expiredCache,
+            verifier: verifier,
+            freshnessPolicy: policy,
+            now: { now }
+        )
+        do {
+            _ = try await strictStore.refresh()
+            Issue.record("An expired cache was accepted")
+        } catch ModaReleaseProtocolError.staleIndex {
+        }
+
+        let disabledStore = ProductIndexStore(
+            source: offlineSource,
+            cache: expiredCache,
+            verifier: verifier,
+            freshnessPolicy: ProductIndexFreshnessPolicy(cacheTTL: 100, offlinePolicy: .disabled),
+            now: { now }
+        )
+        do {
+            _ = try await disabledStore.refresh()
+            Issue.record("Offline fallback was accepted while disabled")
+        } catch ModaReleaseProtocolError.offlineFallbackDisabled {
+        }
+
+        let staleAllowedStore = ProductIndexStore(
+            source: offlineSource,
+            cache: expiredCache,
+            verifier: verifier,
+            freshnessPolicy: ProductIndexFreshnessPolicy(cacheTTL: 100, offlinePolicy: .allowStale),
+            now: { now }
+        )
+        #expect(try await staleAllowedStore.refresh().document.sequence == 5)
+    }
+
+    @Test("Validates entitlement schema versions and envelope-document schema agreement")
+    func entitlementSchemaValidation() throws {
+        let privateKey = Curve25519.Signing.PrivateKey()
+        let verifier = try ProductIndexVerifier(rawTrustedKeys: ["test-key": privateKey.publicKey.rawRepresentation])
+        let fixedDate = Date(timeIntervalSince1970: 1_700_000_000)
+
+        let futureMinor = ProductIndexDocument(
+            sequence: 1,
+            generatedAt: fixedDate,
+            products: [makeProduct()],
+            entitlements: [EntitlementSnapshot(schemaVersion: "1.1", productID: "moda.bar", capturedAt: fixedDate)]
+        )
+        #expect(try verifier.verify(ProductIndexSigner(keyID: "test-key", privateKey: privateKey).sign(futureMinor)) == futureMinor)
+
+        for schemaVersion in ["2.0", "99.0"] {
+            let invalid = ProductIndexDocument(
+                sequence: 1,
+                generatedAt: fixedDate,
+                products: [makeProduct()],
+                entitlements: [EntitlementSnapshot(schemaVersion: schemaVersion, productID: "moda.bar", capturedAt: fixedDate)]
+            )
+            do {
+                _ = try verifier.verify(ProductIndexSigner(keyID: "test-key", privateKey: privateKey).sign(invalid))
+                Issue.record("Entitlement schema \(schemaVersion) was accepted")
+            } catch ModaReleaseProtocolError.incompatibleSchema {
+            }
+        }
+
+        let mismatchedDocument = ProductIndexDocument(
+            schemaVersion: "1.1",
+            sequence: 1,
+            generatedAt: fixedDate,
+            products: [makeProduct()]
+        )
+        let payload = try mismatchedDocument.canonicalData()
+        let mismatchedSignature = try ProductIndexVerifier.signature(
+            for: payload,
+            schemaVersion: "1.0",
+            keyID: "test-key",
+            privateKey: privateKey
+        )
+        let mismatchedEnvelope = SignedProductIndexEnvelope(
+            schemaVersion: "1.0",
+            keyID: "test-key",
+            payload: payload,
+            signature: mismatchedSignature
+        )
+        do {
+            _ = try verifier.verify(mismatchedEnvelope)
+            Issue.record("Envelope and document schema versions were accepted as different")
+        } catch ModaReleaseProtocolError.schemaVersionMismatch(let envelope, let document) {
+            #expect(envelope == "1.0")
+            #expect(document == "1.1")
+        }
+    }
+
+    @Test("Classifies notarization from spctl exit status and structured source output")
+    func notarizationClassification() {
+        let display = ProductSignatureToolResult(
+            output: "Identifier=com.modainnovation.modabar\nAuthority=Developer ID Application: Moda Innovation\n",
+            exitStatus: 0
+        )
+        let verified = ProductSignatureToolResult(output: "valid", exitStatus: 0)
+        let cases: [(ProductSignatureToolResult, NotarizationStatus)] = [
+            (ProductSignatureToolResult(output: "path: accepted\nsource=Notarized Developer ID\n", exitStatus: 0), .notarized),
+            (ProductSignatureToolResult(output: "path: accepted\nsource=Developer ID Application\n", exitStatus: 0), .unnotarized),
+            (ProductSignatureToolResult(output: "path: rejected\nsource=Notarized Developer ID\n", exitStatus: 1), .rejected),
+            (ProductSignatureToolResult(output: "", exitStatus: nil, isAvailable: false), .toolUnavailable),
+            (ProductSignatureToolResult(output: "path: accepted\nassessment=accepted\n", exitStatus: 0), .unknown),
+        ]
+        for (spctl, expected) in cases {
+            let inspector = SystemProductSignatureInspector(runner: StubSignatureToolRunner(
+                results: [
+                    "/usr/bin/codesign --display --verbose=4 /tmp/modaBar.app": display,
+                    "/usr/bin/codesign --verify --deep --strict --verbose=2 /tmp/modaBar.app": verified,
+                    "/usr/sbin/spctl --assess --type execute --verbose=4 /tmp/modaBar.app": spctl,
+                ]
+            ))
+            #expect(inspector.inspect(appURL: URL(fileURLWithPath: "/tmp/modaBar.app")).notarization == expected)
         }
     }
 

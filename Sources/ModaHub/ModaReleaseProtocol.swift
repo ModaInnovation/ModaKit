@@ -60,10 +60,15 @@ public enum ModaReleaseProtocol {
 
 public enum ModaReleaseProtocolError: Error, Equatable, Sendable {
     case incompatibleSchema(String)
+    case schemaVersionMismatch(envelope: String, document: String)
     case malformedSchemaVersion(String)
     case invalidSignature
     case unknownSigningKey(String)
     case cacheUnavailable
+    case sequenceRollback(previous: UInt64, received: UInt64)
+    case staleIndex
+    case futureIndex
+    case offlineFallbackDisabled
 }
 
 public struct ModaSchemaVersion: Codable, Equatable, Hashable, Sendable, RawRepresentable {
@@ -161,8 +166,13 @@ public enum CodeSignatureStatus: String, Codable, Equatable, Hashable, Sendable 
 
 public enum NotarizationStatus: String, Codable, Equatable, Hashable, Sendable {
     case notarized
-    case notNotarized
+    case unnotarized
+    case rejected
+    case toolUnavailable
     case unknown
+
+    /// Compatibility spelling for the first PR revision. The wire value is `unnotarized`.
+    public static var notNotarized: Self { .unnotarized }
 }
 
 public struct ProductDescriptor: ModaSchemaVersioned, Codable, Equatable, Hashable, Sendable, Identifiable {
@@ -514,6 +524,8 @@ public struct EntitlementSnapshot: ModaSchemaVersioned, Codable, Equatable, Hash
 
 public struct ProductIndexDocument: ModaSchemaVersioned, Codable, Equatable, Hashable, Sendable {
     public let schemaVersion: String
+    /// Monotonic publisher sequence. A signed document with a lower sequence is a replay.
+    public let sequence: UInt64
     public let generatedAt: Date
     public let products: [ProductDescriptor]
     public let releases: [ReleaseManifest]
@@ -521,12 +533,14 @@ public struct ProductIndexDocument: ModaSchemaVersioned, Codable, Equatable, Has
 
     public init(
         schemaVersion: String = ModaReleaseProtocol.currentSchemaVersion,
+        sequence: UInt64 = 0,
         generatedAt: Date = Date(),
         products: [ProductDescriptor],
         releases: [ReleaseManifest] = [],
         entitlements: [EntitlementSnapshot] = []
     ) {
         self.schemaVersion = schemaVersion
+        self.sequence = sequence
         self.generatedAt = generatedAt
         self.products = products
         self.releases = releases
@@ -552,7 +566,17 @@ public struct ProductIndexDocument: ModaSchemaVersioned, Codable, Equatable, Has
         try ModaReleaseProtocol.makeEncoder().encode(self)
     }
 
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.schemaVersion = try container.decode(String.self, forKey: .schemaVersion)
+        self.sequence = try container.decodeIfPresent(UInt64.self, forKey: .sequence) ?? 0
+        self.generatedAt = try container.decode(Date.self, forKey: .generatedAt)
+        self.products = try container.decode([ProductDescriptor].self, forKey: .products)
+        self.releases = try container.decode([ReleaseManifest].self, forKey: .releases)
+        self.entitlements = try container.decodeIfPresent([EntitlementSnapshot].self, forKey: .entitlements) ?? []
+    }
+
     private enum CodingKeys: String, CodingKey {
-        case schemaVersion, generatedAt, products, releases, entitlements
+        case schemaVersion, sequence, generatedAt, products, releases, entitlements
     }
 }

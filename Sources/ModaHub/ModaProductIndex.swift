@@ -84,6 +84,12 @@ public struct ProductIndexVerifier: Sendable {
         }
 
         let document = try envelope.decodeDocument()
+        guard envelope.schemaVersion == document.schemaVersion else {
+            throw ModaReleaseProtocolError.schemaVersionMismatch(
+                envelope: envelope.schemaVersion,
+                document: document.schemaVersion
+            )
+        }
         try ModaReleaseProtocol.validate(schemaVersion: document.schemaVersion)
         for product in document.products {
             try ModaReleaseProtocol.validate(schemaVersion: product.schemaVersion)
@@ -94,10 +100,13 @@ public struct ProductIndexVerifier: Sendable {
                 try ModaReleaseProtocol.validate(schemaVersion: artifact.schemaVersion)
             }
         }
+        for entitlement in document.entitlements {
+            try ModaReleaseProtocol.validate(schemaVersion: entitlement.schemaVersion)
+        }
         return document
     }
 
-    fileprivate static func signature(
+    internal static func signature(
         for payload: Data,
         schemaVersion: String,
         keyID: String,
@@ -109,7 +118,7 @@ public struct ProductIndexVerifier: Sendable {
         return signature.base64EncodedString()
     }
 
-    fileprivate static func signedMessage(payload: Data, schemaVersion: String, keyID: String) -> Data {
+    internal static func signedMessage(payload: Data, schemaVersion: String, keyID: String) -> Data {
         var message = Data("ModaReleaseProtocol|".utf8)
         message.append(Data(schemaVersion.utf8))
         message.append(0)
@@ -175,10 +184,34 @@ public struct URLProductIndexSource: ProductIndexSource {
 public struct CachedProductIndex: Codable, Equatable, Hashable, Sendable {
     public let envelope: SignedProductIndexEnvelope
     public let cachedAt: Date
+    /// Persisted alongside the signed envelope so a newly created store can reject a replay
+    /// before attempting to replace the cache.
+    public let acceptedSequence: UInt64
 
-    public init(envelope: SignedProductIndexEnvelope, cachedAt: Date = Date()) {
+    public init(
+        envelope: SignedProductIndexEnvelope,
+        cachedAt: Date = Date(),
+        acceptedSequence: UInt64 = 0
+    ) {
         self.envelope = envelope
         self.cachedAt = cachedAt
+        self.acceptedSequence = acceptedSequence
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.envelope = try container.decode(SignedProductIndexEnvelope.self, forKey: .envelope)
+        self.cachedAt = try container.decode(Date.self, forKey: .cachedAt)
+        if let acceptedSequence = try container.decodeIfPresent(UInt64.self, forKey: .acceptedSequence) {
+            self.acceptedSequence = acceptedSequence
+        } else {
+            let document = try envelope.decodeDocument()
+            self.acceptedSequence = document.sequence
+        }
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case envelope, cachedAt, acceptedSequence
     }
 }
 
@@ -234,6 +267,28 @@ public enum ProductIndexLoadSource: Equatable, Sendable {
     case cache
 }
 
+public enum ProductIndexOfflinePolicy: String, Codable, Equatable, Sendable {
+    case disabled
+    case allowWithinTTL
+    case allowStale
+}
+
+public struct ProductIndexFreshnessPolicy: Equatable, Sendable {
+    public let cacheTTL: TimeInterval
+    public let offlinePolicy: ProductIndexOfflinePolicy
+    public let maximumClockSkew: TimeInterval
+
+    public init(
+        cacheTTL: TimeInterval = 7 * 24 * 60 * 60,
+        offlinePolicy: ProductIndexOfflinePolicy = .allowWithinTTL,
+        maximumClockSkew: TimeInterval = 5 * 60
+    ) {
+        self.cacheTTL = cacheTTL
+        self.offlinePolicy = offlinePolicy
+        self.maximumClockSkew = maximumClockSkew
+    }
+}
+
 public struct ProductIndexRefreshResult: Equatable, Sendable {
     public let document: ProductIndexDocument
     public let source: ProductIndexLoadSource
@@ -257,18 +312,22 @@ public actor ProductIndexStore {
     private let source: any ProductIndexSource
     private let cache: any ProductIndexCache
     private let verifier: ProductIndexVerifier
+    private let freshnessPolicy: ProductIndexFreshnessPolicy
     private let now: @Sendable () -> Date
     private var currentDocument: ProductIndexDocument?
+    private var acceptedSequence: UInt64?
 
     public init(
         source: any ProductIndexSource,
         cache: any ProductIndexCache,
         verifier: ProductIndexVerifier,
+        freshnessPolicy: ProductIndexFreshnessPolicy = ProductIndexFreshnessPolicy(),
         now: (@Sendable () -> Date)? = nil
     ) {
         self.source = source
         self.cache = cache
         self.verifier = verifier
+        self.freshnessPolicy = freshnessPolicy
         self.now = now ?? { Date() }
     }
 
@@ -277,15 +336,23 @@ public actor ProductIndexStore {
     }
 
     public func refresh() async throws -> ProductIndexRefreshResult {
+        await restoreAcceptedSequenceFromCache()
         do {
             let data = try await source.fetchIndexData()
             let envelope = try ModaReleaseProtocol.makeDecoder().decode(SignedProductIndexEnvelope.self, from: data)
             let document = try verifier.verify(envelope)
+            try validateGeneratedAt(document.generatedAt)
+            try validateSequence(document.sequence)
             currentDocument = document
+            acceptedSequence = max(acceptedSequence ?? 0, document.sequence)
 
             var warning: String?
             do {
-                try await cache.write(CachedProductIndex(envelope: envelope, cachedAt: now()))
+                try await cache.write(CachedProductIndex(
+                    envelope: envelope,
+                    cachedAt: now(),
+                    acceptedSequence: document.sequence
+                ))
             } catch {
                 warning = "Index refreshed but could not update cache: \(error.localizedDescription)"
             }
@@ -296,10 +363,22 @@ public actor ProductIndexStore {
                 warning: warning
             )
         } catch {
+            guard freshnessPolicy.offlinePolicy != .disabled else {
+                throw ModaReleaseProtocolError.offlineFallbackDisabled
+            }
             do {
                 let cached = try await cache.read()
                 let document = try verifier.verify(cached.envelope)
+                guard cached.acceptedSequence == document.sequence else {
+                    throw ModaReleaseProtocolError.sequenceRollback(
+                        previous: cached.acceptedSequence,
+                        received: document.sequence
+                    )
+                }
+                try validateSequence(document.sequence)
+                try validateCachedAt(cached.cachedAt, document: document)
                 currentDocument = document
+                acceptedSequence = max(acceptedSequence ?? 0, document.sequence)
                 return ProductIndexRefreshResult(
                     document: document,
                     source: .cache,
@@ -313,10 +392,73 @@ public actor ProductIndexStore {
     }
 
     public func loadVerifiedCache() async throws -> ProductIndexRefreshResult {
+        guard freshnessPolicy.offlinePolicy != .disabled else {
+            throw ModaReleaseProtocolError.offlineFallbackDisabled
+        }
         let cached = try await cache.read()
         let document = try verifier.verify(cached.envelope)
+        guard cached.acceptedSequence == document.sequence else {
+            throw ModaReleaseProtocolError.sequenceRollback(
+                previous: cached.acceptedSequence,
+                received: document.sequence
+            )
+        }
+        try validateSequence(document.sequence)
+        try validateCachedAt(cached.cachedAt, document: document)
         currentDocument = document
+        acceptedSequence = max(acceptedSequence ?? 0, document.sequence)
         return ProductIndexRefreshResult(document: document, source: .cache, loadedAt: now())
+    }
+
+    private func restoreAcceptedSequenceFromCache() async {
+        guard acceptedSequence == nil else { return }
+        guard let cached = try? await cache.read(),
+              let document = try? verifier.verify(cached.envelope),
+              cached.acceptedSequence == document.sequence else {
+            return
+        }
+        acceptedSequence = document.sequence
+    }
+
+    private func validateSequence(_ sequence: UInt64) throws {
+        if let acceptedSequence, sequence < acceptedSequence {
+            throw ModaReleaseProtocolError.sequenceRollback(
+                previous: acceptedSequence,
+                received: sequence
+            )
+        }
+    }
+
+    private func validateGeneratedAt(_ generatedAt: Date) throws {
+        let age = now().timeIntervalSince(generatedAt)
+        if age < -freshnessPolicy.maximumClockSkew {
+            throw ModaReleaseProtocolError.futureIndex
+        }
+        if age > freshnessPolicy.cacheTTL {
+            throw ModaReleaseProtocolError.staleIndex
+        }
+    }
+
+    private func validateCachedAt(_ cachedAt: Date, document: ProductIndexDocument) throws {
+        let age = now().timeIntervalSince(cachedAt)
+        if age < -freshnessPolicy.maximumClockSkew {
+            throw ModaReleaseProtocolError.futureIndex
+        }
+        if freshnessPolicy.offlinePolicy == .allowStale {
+            // Even an explicitly stale offline fallback must have a non-future signed timestamp.
+            try validateGeneratedAtWithoutTTL(document.generatedAt)
+            return
+        }
+        try validateGeneratedAt(document.generatedAt)
+        if age > freshnessPolicy.cacheTTL {
+            throw ModaReleaseProtocolError.staleIndex
+        }
+    }
+
+    private func validateGeneratedAtWithoutTTL(_ generatedAt: Date) throws {
+        if now().timeIntervalSince(generatedAt) < -freshnessPolicy.maximumClockSkew {
+            throw ModaReleaseProtocolError.futureIndex
+        }
     }
 }
 

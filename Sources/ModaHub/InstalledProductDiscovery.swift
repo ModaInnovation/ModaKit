@@ -27,6 +27,46 @@ public protocol ProductSignatureInspecting: Sendable {
     func inspect(appURL: URL) -> ProductSignatureInspection
 }
 
+public struct ProductSignatureToolResult: Equatable, Sendable {
+    public let output: String
+    public let exitStatus: Int32?
+    public let isAvailable: Bool
+
+    public init(output: String, exitStatus: Int32?, isAvailable: Bool = true) {
+        self.output = output
+        self.exitStatus = exitStatus
+        self.isAvailable = isAvailable
+    }
+}
+
+public protocol ProductSignatureToolRunning: Sendable {
+    func run(executable: String, arguments: [String]) -> ProductSignatureToolResult
+}
+
+public struct SystemProductSignatureToolRunner: ProductSignatureToolRunning {
+    public init() {}
+
+    public func run(executable: String, arguments: [String]) -> ProductSignatureToolResult {
+        let process = Process()
+        let pipe = Pipe()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+        process.standardOutput = pipe
+        process.standardError = pipe
+        do {
+            try process.run()
+            process.waitUntilExit()
+        } catch {
+            return ProductSignatureToolResult(output: "", exitStatus: nil, isAvailable: false)
+        }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        return ProductSignatureToolResult(
+            output: String(data: data, encoding: .utf8) ?? "",
+            exitStatus: process.terminationStatus
+        )
+    }
+}
+
 public struct SystemProductArchitectureReader: ProductArchitectureReading {
     public init() {}
 
@@ -72,17 +112,23 @@ public struct SystemProductArchitectureReader: ProductArchitectureReading {
 }
 
 public struct SystemProductSignatureInspector: ProductSignatureInspecting {
-    public init() {}
+    private let runner: any ProductSignatureToolRunning
+
+    public init(runner: any ProductSignatureToolRunning = SystemProductSignatureToolRunner()) {
+        self.runner = runner
+    }
 
     public func inspect(appURL: URL) -> ProductSignatureInspection {
-        let display = Self.runTool(
+        let displayResult = runner.run(
             executable: "/usr/bin/codesign",
             arguments: ["--display", "--verbose=4", appURL.path]
-        ) ?? ""
-        let verified = Self.runToolSucceeded(
+        )
+        let verifyResult = runner.run(
             executable: "/usr/bin/codesign",
             arguments: ["--verify", "--deep", "--strict", "--verbose=2", appURL.path]
         )
+        let display = displayResult.output
+        let verified = verifyResult.isAvailable && verifyResult.exitStatus == 0
 
         let identifier = Self.value(after: "Identifier=", in: display)
         let teamIdentifier = Self.value(after: "TeamIdentifier=", in: display)
@@ -104,6 +150,8 @@ public struct SystemProductSignatureInspector: ProductSignatureInspecting {
                 // surfaced as self-signed. This is the state of current Moda product builds.
                 status = .selfSigned
             }
+        } else if !displayResult.isAvailable || !verifyResult.isAvailable {
+            status = .unknown
         } else if display.isEmpty || display.localizedCaseInsensitiveContains("not signed at all") {
             status = .unsigned
         } else {
@@ -111,16 +159,14 @@ public struct SystemProductSignatureInspector: ProductSignatureInspecting {
         }
 
         let notarization: NotarizationStatus
-        if !verified {
+        if !displayResult.isAvailable || !verifyResult.isAvailable {
             notarization = .unknown
         } else {
-            let assessment = Self.runTool(
+            let assessment = runner.run(
                 executable: "/usr/sbin/spctl",
                 arguments: ["--assess", "--type", "execute", "--verbose=4", appURL.path]
-            ) ?? ""
-            notarization = assessment.localizedCaseInsensitiveContains("notarized")
-                ? .notarized
-                : .notNotarized
+            )
+            notarization = Self.notarizationStatus(from: assessment)
         }
 
         return ProductSignatureInspection(
@@ -138,41 +184,28 @@ public struct SystemProductSignatureInspector: ProductSignatureInspecting {
             .map { String($0.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines) }
     }
 
-    private static func runTool(executable: String, arguments: [String]) -> String? {
-        let process = Process()
-        let pipe = Pipe()
-        process.executableURL = URL(fileURLWithPath: executable)
-        process.arguments = arguments
-        process.standardOutput = pipe
-        process.standardError = pipe
-        do {
-            try process.run()
-            process.waitUntilExit()
-        } catch {
-            return nil
-        }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        guard process.terminationStatus == 0 else {
-            // codesign emits useful diagnostics on failure, so return them to distinguish an
-            // unsigned bundle from a signed bundle with an invalid signature.
-            return String(data: data, encoding: .utf8)
-        }
-        return String(data: data, encoding: .utf8)
-    }
+    private static func notarizationStatus(from result: ProductSignatureToolResult) -> NotarizationStatus {
+        guard result.isAvailable else { return .toolUnavailable }
+        guard result.exitStatus == 0 else { return .rejected }
 
-    private static func runToolSucceeded(executable: String, arguments: [String]) -> Bool {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: executable)
-        process.arguments = arguments
-        process.standardOutput = Pipe()
-        process.standardError = process.standardOutput
-        do {
-            try process.run()
-            process.waitUntilExit()
-            return process.terminationStatus == 0
-        } catch {
-            return false
+        let fields = result.output
+            .split(whereSeparator: { $0.isNewline })
+            .reduce(into: [String: String]()) { fields, line in
+                let pieces = line.split(separator: "=", maxSplits: 1).map(String.init)
+                guard pieces.count == 2 else { return }
+                fields[pieces[0].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()] =
+                    pieces[1].trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        guard let source = fields["source"]?.lowercased() else {
+            return .unknown
         }
+        if source.contains("notarized") {
+            return .notarized
+        }
+        if source.contains("developer id") || source.contains("app store") {
+            return .unnotarized
+        }
+        return .unknown
     }
 }
 

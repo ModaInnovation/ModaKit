@@ -32,4 +32,85 @@ struct ModaHubUpdateOperationTests {
         #expect(secondLock.isLockedByThisProcess)
         second.cancel()
     }
+
+    @Test("Dismiss releases cancellable phases, while installing remains non-cancellable and locked")
+    @MainActor
+    func dismissLifecycleAcrossPhases() throws {
+        for phase in ["available", "downloading", "extracting", "ready"] {
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent("ModaDismiss-\(phase)-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: url) }
+            let firstLock = ModaUpdateOperationLock(fileURL: url)
+            let secondLock = ModaUpdateOperationLock(fileURL: url)
+            let first = UpdateCenter(bundle: .main, operationLock: firstLock)
+            first.applyFoundUpdate(version: "2.0.0") { _ in }
+
+            switch phase {
+            case "downloading":
+                first.install()
+            case "extracting":
+                first.install()
+                first.showDownloadDidStartExtractingUpdate()
+            case "ready":
+                first.showReady { _ in }
+            default:
+                break
+            }
+            first.dismissUpdateInstallation()
+            #expect(!firstLock.isLockedByThisProcess)
+
+            let second = UpdateCenter(bundle: .main, operationLock: secondLock)
+            second.applyFoundUpdate(version: "2.0.0") { _ in }
+            second.install()
+            #expect(second.phase == .downloading)
+            #expect(secondLock.isLockedByThisProcess)
+            second.cancel()
+        }
+
+        let installingURL = FileManager.default.temporaryDirectory.appendingPathComponent("ModaDismiss-installing-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: installingURL) }
+        let installingLock = ModaUpdateOperationLock(fileURL: installingURL)
+        let competingLock = ModaUpdateOperationLock(fileURL: installingURL)
+        let installing = UpdateCenter(bundle: .main, operationLock: installingLock)
+        installing.applyFoundUpdate(version: "2.0.0") { _ in }
+        installing.install()
+        installing.showReady { _ in }
+        #expect(installing.phase == .installing)
+        installing.dismissUpdateInstallation()
+        #expect(installing.phase == .installing)
+        #expect(installingLock.isLockedByThisProcess)
+
+        let competing = UpdateCenter(bundle: .main, operationLock: competingLock)
+        competing.applyFoundUpdate(version: "2.0.0") { _ in }
+        competing.install()
+        #expect(competing.phase == .available("2.0.0"))
+        #expect(competing.blocker != nil)
+
+        // Sparkle completion is the terminal release path for the non-cancellable phase.
+        installing.showUpdateInstalledAndRelaunched(true) {}
+        #expect(!installingLock.isLockedByThisProcess)
+        competing.install()
+        #expect(competing.phase == .downloading)
+        competing.cancel()
+    }
+
+    @Test("Dismiss releases the lock object that acquired the lease even when operationLock is replaced")
+    @MainActor
+    func dismissUsesCapturedLockInstance() {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("ModaDismissReplacement-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let acquiredLock = ModaUpdateOperationLock(fileURL: url)
+        let replacementLock = ModaUpdateOperationLock(fileURL: url)
+        let center = UpdateCenter(bundle: .main, operationLock: acquiredLock)
+        center.applyFoundUpdate(version: "2.0.0") { _ in }
+        center.install()
+        #expect(acquiredLock.isLockedByThisProcess)
+        center.operationLock = replacementLock
+
+        center.dismissUpdateInstallation()
+        #expect(!acquiredLock.isLockedByThisProcess)
+        #expect(!replacementLock.isLockedByThisProcess)
+        let lease = try? replacementLock.acquire(owner: "replacement")
+        #expect(lease != nil)
+        if let lease { try? replacementLock.release(lease) }
+    }
 }

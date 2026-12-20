@@ -182,19 +182,19 @@ private struct RecorderControlContent: View {
                     }
                     Text(verbatim: "…")
                         .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(ModaTheme.accentText)
+                        .foregroundStyle(ModaTheme.selectedText)
                         .padding(.leading, 1)
                 } else {
                     Text(ModaHotKeyLocalization.localized("按下快捷键…", in: locale))
                         .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(ModaTheme.accentText)
+                        .foregroundStyle(ModaTheme.selectedText)
                         .lineLimit(1)
                 }
             }
             .padding(.horizontal, 9)
             .frame(minWidth: 96, minHeight: 26, maxHeight: 26)
             .background(ModaTheme.selectedFill, in: shape)
-            .overlay(shape.strokeBorder(ModaTheme.accentFill, lineWidth: 1))
+            .overlay(shape.strokeBorder(ModaTheme.selectedBorder, lineWidth: 1))
             .contentShape(shape)
         } else if let combo = currentCombo {
             HStack(spacing: 3) {

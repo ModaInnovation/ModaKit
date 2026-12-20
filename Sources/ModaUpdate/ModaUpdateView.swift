@@ -292,14 +292,14 @@ public struct ModaUpdatePill: View {
                             .controlSize(.mini)
                     } else {
                         Circle()
-                            .fill(center.phase == .ready ? ModaTheme.success : ModaTheme.accentFill)
+                            .fill(center.phase == .ready ? ModaTheme.success : ModaTheme.accentText)
                             .frame(width: 6, height: 6)
                             .accessibilityHidden(true)
                     }
 
                     Text(labelText)
                         .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(ModaTheme.accentText)
+                        .foregroundStyle(ModaTheme.selectedText)
                         .lineLimit(1)
                         .truncationMode(.tail)
 
@@ -307,7 +307,7 @@ public struct ModaUpdatePill: View {
 
                     Image(systemName: "chevron.right")
                         .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(ModaTheme.accentText.opacity(0.8))
+                        .foregroundStyle(ModaTheme.accentText)
                         .accessibilityHidden(true)
                 }
                 .padding(.horizontal, 10)

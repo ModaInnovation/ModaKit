@@ -426,7 +426,7 @@ public final class PermissionMonitor {
         i=0
         while kill -0 "$2" 2>/dev/null; do
             i=$((i + 1))
-            if [ "$i" -ge 50 ]; then exit 0; fi
+            if [ "$i" -ge 100 ]; then exit 0; fi
             sleep 0.1
         done
         /usr/bin/open -n "$1"
@@ -438,6 +438,8 @@ public final class PermissionMonitor {
         process.standardError = FileHandle.nullDevice
         do {
             try process.run()
+            AppLaunch.markPendingRelaunch()
+            AppLaunch.releaseAllLocks()
             NSApp?.terminate(nil)
             return true
         } catch {

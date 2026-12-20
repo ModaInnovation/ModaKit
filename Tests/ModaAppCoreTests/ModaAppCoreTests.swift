@@ -73,6 +73,71 @@ struct ModaAppCoreTests {
         #expect(!backgroundReopened)
     }
 
+    @Test("AppLaunch retries lock acquisition during relaunch handoff and releaseAllLocks frees held descriptors")
+    func relaunchLockRetryAndReleaseAll() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ModaKitRelaunchLock-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let lockURL = dir.appendingPathComponent("instance.lock")
+        let holderFD = try #require(AppLaunch.interactive.acquireLock(at: lockURL) {})
+
+        // Simulate an exiting predecessor releasing its lock shortly after the new process starts.
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.08) {
+            AppLaunch.releaseLock(holderFD)
+        }
+
+        var reopened = false
+        let successorFD = AppLaunch.interactive.acquireLock(
+            at: lockURL,
+            retryTimeout: 1.0,
+            retryInterval: 0.02
+        ) {
+            reopened = true
+        }
+        #expect(successorFD != nil)
+        #expect(!reopened)
+        if let successorFD {
+            AppLaunch.releaseLock(successorFD)
+        }
+
+        // claimInstance(at:) + releaseAllLocks() hands off cleanly to the next instance.
+        let claimed = AppLaunch.interactive.claimInstance(at: lockURL) {
+            Issue.record("Initial claim should not reopen")
+        }
+        #expect(claimed)
+        #expect(AppLaunch.heldLockCount >= 1)
+
+        AppLaunch.releaseAllLocks()
+        #expect(AppLaunch.heldLockCount == 0)
+
+        let nextFD = AppLaunch.interactive.acquireLock(at: lockURL) {
+            Issue.record("Lock should be free after releaseAllLocks()")
+        }
+        #expect(nextFD != nil)
+        if let nextFD {
+            AppLaunch.releaseLock(nextFD)
+        }
+    }
+
+    @Test("AppLaunch pending relaunch marker honors TTL and single consumption")
+    func pendingRelaunchMarkerLifecycle() {
+        let suiteName = "ModaKitRelaunchMarker.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        #expect(!AppLaunch.hasPendingRelaunch(defaults: defaults, now: t0))
+
+        AppLaunch.markPendingRelaunch(defaults: defaults, now: t0)
+        #expect(AppLaunch.hasPendingRelaunch(defaults: defaults, now: t0.addingTimeInterval(5)))
+        #expect(!AppLaunch.hasPendingRelaunch(defaults: defaults, now: t0.addingTimeInterval(60), ttl: 30))
+
+        #expect(AppLaunch.consumePendingRelaunch(defaults: defaults, now: t0.addingTimeInterval(10), ttl: 30))
+        // Second consumption returns false.
+        #expect(!AppLaunch.consumePendingRelaunch(defaults: defaults, now: t0.addingTimeInterval(10), ttl: 30))
+    }
+
     @Test("LoginItemController updates status and records registration errors")
     @MainActor
     func loginItemControllerLifecycle() {

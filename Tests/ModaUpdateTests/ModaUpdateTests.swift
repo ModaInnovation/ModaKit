@@ -235,4 +235,106 @@ struct ModaUpdateTests {
         _ = pillReady.body
         _ = bannerReady.body
     }
+
+    @Test("UpdateCenter prepareForRelaunch releases locks and successor reopens after update within TTL")
+    @MainActor
+    func updateRelaunchHandoffAndAutoReopen() throws {
+        let suiteName = "ModaUpdateRelaunch.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ModaUpdateLock-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let lockURL = dir.appendingPathComponent("instance.lock")
+
+        #expect(AppLaunch.interactive.claimInstance(at: lockURL) {})
+
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        let oldCenter = UpdateCenter(bundle: .main, defaults: defaults)
+        var oldEvents: [UpdateEvent] = []
+        oldCenter.onEvent = { oldEvents.append($0) }
+
+        oldCenter.prepareForRelaunch(now: t0)
+        #expect(oldEvents.contains(.willRelaunch))
+        #expect(AppLaunch.hasPendingRelaunch(defaults: defaults, now: t0.addingTimeInterval(2)))
+
+        // Lock must already be released before Sparkle terminates the old process.
+        let successorFD = AppLaunch.interactive.acquireLock(at: lockURL) {
+            Issue.record("Lock should be released during prepareForRelaunch")
+        }
+        #expect(successorFD != nil)
+        if let successorFD { AppLaunch.releaseLock(successorFD) }
+
+        // Successor instance detects relaunch, records event, and triggers reopen callback.
+        let newCenter = UpdateCenter(bundle: .main, defaults: defaults)
+        var newEvents: [UpdateEvent] = []
+        var reopenedCount = 0
+        newCenter.onEvent = { newEvents.append($0) }
+        newCenter.reopenAfterUpdateExecutor = { reopenedCount += 1 }
+
+        let handled = newCenter.handlePendingUpdateRelaunchIfNeeded(now: t0.addingTimeInterval(3), scheduleReopen: false)
+        #expect(handled)
+        #expect(newCenter.didRelaunchAfterUpdate)
+        #expect(newCenter.relaunchedFromVersion == oldCenter.version)
+        #expect(newEvents.contains(.relaunchedAfterUpdate))
+
+        newCenter.performPostUpdateReopen()
+        #expect(reopenedCount == 1)
+
+        // Custom onRelaunchedAfterUpdate callback overrides default executor.
+        var customCallbackCount = 0
+        newCenter.onRelaunchedAfterUpdate = { customCallbackCount += 1 }
+        newCenter.performPostUpdateReopen()
+        #expect(customCallbackCount == 1)
+        #expect(reopenedCount == 1)
+
+        // Expired marker must not trigger post-update reopen.
+        oldCenter.prepareForRelaunch(now: t0)
+        let staleCenter = UpdateCenter(bundle: .main, defaults: defaults)
+        let staleHandled = staleCenter.handlePendingUpdateRelaunchIfNeeded(
+            now: t0.addingTimeInterval(UpdateCenter.defaultUpdateRelaunchTTL + 10),
+            scheduleReopen: false
+        )
+        #expect(!staleHandled)
+        #expect(!staleCenter.didRelaunchAfterUpdate)
+    }
+
+    @Test("Already-staged update enters .ready directly and updaterShouldRelaunchApplication never suppresses relaunch")
+    @MainActor
+    func stagedUpdateReadyAndRelaunchNeverSuppressed() {
+        let suiteName = "ModaUpdateStaged.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let center = UpdateCenter(bundle: .main, defaults: defaults)
+        var events: [UpdateEvent] = []
+        center.onEvent = { events.append($0) }
+
+        var chosen: SPUUserUpdateChoice?
+        center.applyFoundUpdate(
+            version: "0.4.1",
+            isReadyToInstall: true
+        ) { chosen = $0 }
+
+        #expect(center.phase == .ready)
+        #expect(center.availableVersion == "0.4.1")
+        #expect(events.contains(.readyToInstall))
+
+        // Blocker prevents starting installation before choice(.install) is invoked.
+        center.updateBlocker = { "Recording in progress" }
+        center.install()
+        #expect(chosen == nil)
+        #expect(center.blocker == "Recording in progress")
+
+        // Even with a blocker set, updaterShouldRelaunchApplication must remain true so Sparkle
+        // never installs-and-quits without relaunching.
+        let dummyUpdater = SPUUpdater(hostBundle: .main, applicationBundle: .main, userDriver: center, delegate: center)
+        #expect(center.updaterShouldRelaunchApplication(dummyUpdater))
+
+        center.updateBlocker = nil
+        center.install()
+        #expect(chosen == .install)
+        #expect(center.phase == .installing)
+    }
 }

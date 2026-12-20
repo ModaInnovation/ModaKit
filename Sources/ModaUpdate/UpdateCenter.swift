@@ -15,6 +15,8 @@ public enum UpdateEvent: Equatable, Sendable {
     case readyToInstall
     case blocked(String)
     case installing
+    case willRelaunch
+    case relaunchedAfterUpdate
     case installed
     case error(String)
 }
@@ -36,18 +38,34 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
         case failed(String)
     }
 
+    public static let didRelaunchAfterUpdateNotification = Notification.Name("ModaKit.didRelaunchAfterUpdate")
+    internal static let pendingUpdateRelaunchTimestampKey = "ModaKit.UpdateCenter.pendingRelaunchTimestamp"
+    internal static let pendingUpdateRelaunchVersionKey = "ModaKit.UpdateCenter.pendingRelaunchVersion"
+    public static let defaultUpdateRelaunchTTL: TimeInterval = 120
+
     private let bundle: Bundle
+    private let defaults: UserDefaults
     private var updater: SPUUpdater?
     private var cancellation: (() -> Void)?
     private var choice: ((SPUUserUpdateChoice) -> Void)?
+    private var retryTermination: (() -> Void)?
     private var expected: UInt64 = 0
     private var received: UInt64 = 0
     private var pendingVersion: String?
+    private var hasCheckedPendingRelaunch = false
     internal private(set) var autoInstallAfterManualClick = false
+    internal var reopenAfterUpdateExecutor: (() -> Void)?
 
     public var defaultAutomaticChecks: Bool
     public var updateBlocker: (() -> String?)? = nil
     public var onEvent: ((UpdateEvent) -> Void)? = nil
+    /// When `true` (default), automatically reopens the app's main/settings window via
+    /// `NSApplicationDelegate.applicationShouldHandleReopen(_:hasVisibleWindows:)` after a
+    /// Sparkle update relaunch if no regular window is already visible (critical for `.accessory` menu bar apps).
+    public var reopenWindowAfterUpdate: Bool = true
+    /// Optional custom callback invoked on the main actor when this launch immediately follows
+    /// a Sparkle update relaunch. Overrides the default `applicationShouldHandleReopen` dispatch.
+    public var onRelaunchedAfterUpdate: (() -> Void)? = nil
 
     @Published public private(set) var phase: Phase = .idle
     @Published public private(set) var progress: Double?
@@ -57,6 +75,8 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
     @Published public private(set) var automatic: Bool
     @Published public private(set) var releaseNotesHTML: String?
     @Published public private(set) var releaseNotesSummary: String?
+    @Published public private(set) var didRelaunchAfterUpdate = false
+    public private(set) var relaunchedFromVersion: String?
 
     public var version: String {
         bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
@@ -83,15 +103,21 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
         }
     }
 
-    public init(bundle: Bundle = .main, defaultAutomaticChecks: Bool = true) {
+    public init(
+        bundle: Bundle = .main,
+        defaultAutomaticChecks: Bool = true,
+        defaults: UserDefaults = .standard
+    ) {
         ModaUpdateLocalization.register()
         self.bundle = bundle
         self.defaultAutomaticChecks = defaultAutomaticChecks
+        self.defaults = defaults
         self.automatic = defaultAutomaticChecks
         super.init()
     }
 
     public func start() {
+        _ = handlePendingUpdateRelaunchIfNeeded()
         guard updater == nil, bundle.bundleURL.pathExtension == "app" else { return }
         let updater = SPUUpdater(hostBundle: bundle, applicationBundle: bundle, userDriver: self, delegate: self)
         do {
@@ -159,11 +185,76 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
     // MARK: - SPUUpdaterDelegate
 
     public func updaterShouldRelaunchApplication(_ updater: SPUUpdater) -> Bool {
-        guard let reason = updateBlocker?() else { return true }
-        blocker = nil
-        phase = .failed(reason)
-        onEvent?(.blocked(reason))
-        return false
+        // Sparkle invokes this after installation is already underway; returning `false` does NOT
+        // cancel installation—it installs, terminates the app, and suppresses relaunch.
+        // Update blockers are enforced earlier in `install()` before invoking `choice(.install)`.
+        true
+    }
+
+    public func updaterWillRelaunchApplication(_ updater: SPUUpdater) {
+        prepareForRelaunch()
+    }
+
+    internal func prepareForRelaunch(now: Date = Date()) {
+        AppLaunch.markPendingRelaunch(defaults: defaults, now: now)
+        AppLaunch.releaseAllLocks()
+        defaults.set(now.timeIntervalSince1970, forKey: Self.pendingUpdateRelaunchTimestampKey)
+        defaults.set(version, forKey: Self.pendingUpdateRelaunchVersionKey)
+        onEvent?(.willRelaunch)
+    }
+
+    @discardableResult
+    internal func handlePendingUpdateRelaunchIfNeeded(
+        now: Date = Date(),
+        scheduleReopen: Bool = true
+    ) -> Bool {
+        guard !hasCheckedPendingRelaunch else { return false }
+        hasCheckedPendingRelaunch = true
+
+        let timestamp = defaults.double(forKey: Self.pendingUpdateRelaunchTimestampKey)
+        let previousVersion = defaults.string(forKey: Self.pendingUpdateRelaunchVersionKey)
+        if defaults.object(forKey: Self.pendingUpdateRelaunchTimestampKey) != nil {
+            defaults.removeObject(forKey: Self.pendingUpdateRelaunchTimestampKey)
+        }
+        if defaults.object(forKey: Self.pendingUpdateRelaunchVersionKey) != nil {
+            defaults.removeObject(forKey: Self.pendingUpdateRelaunchVersionKey)
+        }
+
+        guard timestamp > 0 else { return false }
+        let age = now.timeIntervalSince1970 - timestamp
+        guard age >= -5 && age <= Self.defaultUpdateRelaunchTTL else { return false }
+
+        didRelaunchAfterUpdate = true
+        relaunchedFromVersion = previousVersion
+        onEvent?(.relaunchedAfterUpdate)
+        NotificationCenter.default.post(name: Self.didRelaunchAfterUpdateNotification, object: self)
+
+        if scheduleReopen {
+            DispatchQueue.main.async { [weak self] in
+                self?.performPostUpdateReopen()
+            }
+        }
+        return true
+    }
+
+    internal func performPostUpdateReopen() {
+        if let onRelaunchedAfterUpdate {
+            onRelaunchedAfterUpdate()
+            return
+        }
+        guard reopenWindowAfterUpdate else { return }
+        if let reopenAfterUpdateExecutor {
+            reopenAfterUpdateExecutor()
+            return
+        }
+        guard let app = NSApp else { return }
+        let hasVisibleNormalWindow = app.windows.contains { window in
+            window.isVisible && !window.isMiniaturized && window.level == .normal && window.canBecomeMain
+        }
+        if !hasVisibleNormalWindow {
+            _ = app.delegate?.applicationShouldHandleReopen?(app, hasVisibleWindows: false)
+        }
+        app.activate(ignoringOtherApps: true)
     }
 
     // MARK: - SPUUserDriver
@@ -190,6 +281,7 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
             version: item.displayVersionString,
             descriptionHTML: item.itemDescription,
             isInformationOnly: item.isInformationOnlyUpdate,
+            isReadyToInstall: state.stage == .installing,
             reply: reply
         )
     }
@@ -198,6 +290,7 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
         version: String,
         descriptionHTML: String? = nil,
         isInformationOnly: Bool = false,
+        isReadyToInstall: Bool = false,
         reply: @escaping (SPUUserUpdateChoice) -> Void
     ) {
         cancellation = nil
@@ -215,8 +308,13 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
         if let descriptionHTML, !descriptionHTML.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             applyReleaseNotes(rawHTML: descriptionHTML)
         }
-        phase = .available(version)
-        onEvent?(.updateAvailable(version))
+        if isReadyToInstall {
+            phase = .ready
+            onEvent?(.readyToInstall)
+        } else {
+            phase = .available(version)
+            onEvent?(.updateAvailable(version))
+        }
     }
 
     public func showUpdateReleaseNotes(with downloadData: SPUDownloadData) {
@@ -327,11 +425,13 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
         withApplicationTerminated terminated: Bool,
         retryTerminatingApplication: @escaping () -> Void
     ) {
+        retryTermination = terminated ? nil : retryTerminatingApplication
         phase = .installing
     }
 
     public func showUpdateInstalledAndRelaunched(_ relaunched: Bool, acknowledgement: @escaping () -> Void) {
         autoInstallAfterManualClick = false
+        retryTermination = nil
         pendingVersion = nil
         releaseNotesHTML = nil
         releaseNotesSummary = nil
@@ -343,6 +443,7 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
     public func dismissUpdateInstallation() {
         choice = nil
         cancellation = nil
+        retryTermination = nil
         progress = nil
         blocker = nil
         autoInstallAfterManualClick = false

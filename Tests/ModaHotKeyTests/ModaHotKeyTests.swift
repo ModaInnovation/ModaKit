@@ -1,6 +1,8 @@
+import AppKit
 import Carbon.HIToolbox
 import Foundation
 import ModaAppCore
+import ModaDesign
 import Testing
 @testable import ModaHotKey
 
@@ -450,6 +452,133 @@ struct ModaHotKeyTests {
         #expect(center.assign(captureDefault, to: .capture))
         #expect(center.failed.isEmpty)
         #expect(backend.activeRegistrations.values.contains(captureDefault))
+
+        center.unregisterAll()
+    }
+
+    @Test("HotKeyCenter supports ref-counted suspend/resume, recording isolation, single-key reset, focus-loss cancel, and live modifier preview")
+    @MainActor
+    func suspendResumeSingleResetFocusLossAndModifiers() throws {
+        let suiteName = "ModaHotKeyTests.wave0b2.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let backend = MockHotKeyBackend()
+        let nc = NotificationCenter()
+        let en = makeLocale(.english)
+        let center = HotKeyCenter<SampleAction>(
+            defaults: defaults,
+            storageKey: "shortcuts",
+            locale: en,
+            backend: backend,
+            notificationCenter: nc
+        )
+        center.start()
+        #expect(backend.activeRegistrations.count == 3)
+
+        // Nested suspendRegistrations / resumeRegistrations uses reference counting.
+        center.suspendRegistrations()
+        #expect(center.isSuspended)
+        #expect(backend.activeRegistrations.isEmpty)
+
+        center.suspendRegistrations()
+        #expect(center.isSuspended)
+        #expect(backend.activeRegistrations.isEmpty)
+
+        center.resumeRegistrations()
+        #expect(center.isSuspended)
+        #expect(backend.activeRegistrations.isEmpty)
+
+        center.resumeRegistrations()
+        #expect(!center.isSuspended)
+        #expect(backend.activeRegistrations.count == 3)
+
+        // Entering recording suspends Carbon registrations and sets ModaSettingsWindow.isCapturingShortcut.
+        center.beginRecording(.capture)
+        #expect(center.isSuspended)
+        #expect(backend.activeRegistrations.isEmpty)
+        #expect(ModaSettingsWindow.isCapturingShortcut)
+        #expect(center.localMonitorObserverCount == 2)
+
+        // Live modifier preview updates via .flagsChanged.
+        let flagsEvent = try #require(
+            NSEvent.keyEvent(
+                with: .flagsChanged,
+                location: .zero,
+                modifierFlags: [.command, .shift],
+                timestamp: 0,
+                windowNumber: 0,
+                context: nil,
+                characters: "",
+                charactersIgnoringModifiers: "",
+                isARepeat: false,
+                keyCode: UInt16(kVK_Command)
+            )
+        )
+        #expect(center.handleRecordedEvent(flagsEvent))
+        #expect(center.recordingModifiers == [.command, .shift])
+        #expect(KeyCombo.modifierLabels(for: center.recordingModifiers) == ["⇧", "⌘"])
+
+        // Window resign-key immediately cancels ghost recording and removes all observers.
+        nc.post(name: NSWindow.didResignKeyNotification, object: nil)
+        #expect(center.editing == nil)
+        #expect(center.recordingModifiers.isEmpty)
+        #expect(!center.isMonitoringLocalEvents)
+        #expect(center.localMonitorObserverCount == 0)
+        #expect(!center.isSuspended)
+        #expect(!ModaSettingsWindow.isCapturingShortcut)
+        #expect(backend.activeRegistrations.count == 3)
+
+        // App resign-active also cancels recording cleanly.
+        center.beginRecording(.pause)
+        #expect(center.editing == .pause)
+        nc.post(name: NSApplication.didResignActiveNotification, object: nil)
+        #expect(center.editing == nil)
+        #expect(center.localMonitorObserverCount == 0)
+        #expect(backend.activeRegistrations.count == 3)
+
+        // Standalone recording session via HotKeyRecordingCoordinator also suspends active HotKeyCenter.
+        let standaloneToken = HotKeyRecordingCoordinator.shared.beginSession()
+        #expect(center.isSuspended)
+        #expect(backend.activeRegistrations.isEmpty)
+        #expect(ModaSettingsWindow.isCapturingShortcut)
+        HotKeyRecordingCoordinator.shared.endSession(standaloneToken)
+        #expect(!center.isSuspended)
+        #expect(backend.activeRegistrations.count == 3)
+        #expect(!ModaSettingsWindow.isCapturingShortcut)
+
+        // Single-key reset restores only the targeted action to its default.
+        let customCapture = KeyCombo(code: UInt32(kVK_ANSI_K), modifiers: UInt32(controlKey | optionKey), name: "K")
+        let customPause = KeyCombo(code: UInt32(kVK_ANSI_M), modifiers: UInt32(controlKey | optionKey), name: "M")
+        #expect(center.assign(customCapture, to: .capture))
+        #expect(center.assign(customPause, to: .pause))
+        #expect(center.isModified(.capture))
+        #expect(center.isModified(.pause))
+
+        #expect(center.reset(.capture))
+        #expect(center.bindings[.capture] == SampleAction.capture.defaultCombo)
+        #expect(!center.isModified(.capture))
+        #expect(center.bindings[.pause] == customPause)
+
+        // Single-key reset reports conflict when another action holds the default combo.
+        let pauseDefault = SampleAction.pause.defaultCombo!
+        #expect(center.assign(pauseDefault, to: .itemA))
+        #expect(!center.reset(.pause))
+        #expect(center.messageAction == .pause)
+        #expect(center.message.contains("Item A"))
+
+        // Verify ModaHotKeyLocalization bilingual table.
+        let zh = makeLocale(.chinese)
+        for (key, expected) in ModaHotKeyLocalization.table.english {
+            #expect(ModaHotKeyLocalization.localized(key, in: zh) == key)
+            #expect(ModaHotKeyLocalization.localized(key, in: en) == expected)
+            #expect(en.localized(key) == expected)
+        }
+
+        // Verify ModaHotKeyRow defaults showsInlineError = true.
+        let row = ModaHotKeyRow(action: .capture, center: center)
+        #expect(row.showsInlineError)
+        _ = row.body
 
         center.unregisterAll()
     }

@@ -1,5 +1,7 @@
+import AppKit
 import Foundation
 import ModaAppCore
+import SwiftUI
 import Testing
 @testable import ModaPermissions
 
@@ -182,5 +184,156 @@ struct ModaPermissionsTests {
         #expect(ModaPermissionStatus.limited.defaultLabel(in: en) == "Selected apps")
         #expect(ModaPermissionStatus.notGranted.defaultLabel(in: zh) == "需要授权")
         #expect(ModaPermissionStatus.notGranted.defaultLabel(in: en) == "Access needed")
+        #expect(ModaPermissionStatus.waitingForGrant.defaultLabel(in: zh) == "等待授权…")
+        #expect(ModaPermissionStatus.waitingForGrant.defaultLabel(in: en) == "Waiting for access…")
+        #expect(ModaPermissionStatus.needsRelaunch.defaultLabel(in: zh) == "需重新打开应用")
+        #expect(ModaPermissionStatus.needsRelaunch.defaultLabel(in: en) == "Relaunch required")
+    }
+
+    @Test("AccessibilityAccess separates openSettings from requestAccess to prevent dual-popup collision")
+    @MainActor
+    func accessibilityNoDualPopup() {
+        var promptCalls = 0
+        var openedURLs: [URL] = []
+
+        // Default openSettings() must NOT invoke the AX prompt dialog.
+        let opened = AccessibilityAccess.openSettings(
+            currentAccess: { .basic },
+            prompter: { _, _ in promptCalls += 1; return false },
+            opener: { openedURLs.append($0); return true }
+        )
+        #expect(opened)
+        #expect(promptCalls == 0)
+        #expect(openedURLs == [AccessPane.current.settingsURL])
+
+        // Explicit prompt: true invokes prompter when access != .full.
+        _ = AccessibilityAccess.openSettings(
+            prompt: true,
+            currentAccess: { .basic },
+            prompter: { _, _ in promptCalls += 1; return false },
+            opener: { openedURLs.append($0); return true }
+        )
+        #expect(promptCalls == 1)
+
+        // requestAccess() prompts without opening System Settings simultaneously.
+        openedURLs.removeAll()
+        let prompted = AccessibilityAccess.requestAccess(
+            promptScope: .allApplications,
+            currentAccess: { .basic },
+            prompter: { _, _ in promptCalls += 1; return true }
+        )
+        #expect(prompted)
+        #expect(promptCalls == 2)
+        #expect(openedURLs.isEmpty)
+    }
+
+    @Test("PermissionMonitor polls in waitingForGrant, stops on grant, fires callback, activates app, and handles timeout/relaunch")
+    @MainActor
+    func permissionMonitorReactiveLifecycle() async throws {
+        var liveStatuses: [ModaPermissionKind: ModaPermissionStatus] = [
+            .accessibility: .denied,
+            .screenCapture: .denied,
+        ]
+        var grantedEvents: [ModaPermissionKind] = []
+        var relaunchEvents: [ModaPermissionKind] = []
+        var activateCount = 0
+        var relaunchCount = 0
+        var requestedKinds: [ModaPermissionKind] = []
+        let nc = NotificationCenter()
+
+        let monitor = PermissionMonitor(
+            kinds: [.accessibility, .screenCapture],
+            activateAppOnGrant: true,
+            screenCaptureRequiresRelaunch: true,
+            checker: { liveStatuses[$0] ?? .denied },
+            requester: { kind in
+                requestedKinds.append(kind)
+                return false
+            },
+            settingsOpener: { _ in true },
+            appActivator: { activateCount += 1 },
+            relaunchHandler: { relaunchCount += 1; return true },
+            notificationCenter: nc
+        )
+        monitor.onGranted = { grantedEvents.append($0) }
+        monitor.onNeedsRelaunch = { relaunchEvents.append($0) }
+
+        #expect(monitor.status(for: .accessibility) == .denied)
+        #expect(!monitor.isPolling)
+        #expect(activateCount == 0)
+
+        // Requesting denied permission enters .waitingForGrant and starts polling.
+        let statusAfterRequest = monitor.request(.accessibility, interval: 0.03, timeout: 5)
+        #expect(requestedKinds == [.accessibility])
+        #expect(statusAfterRequest == .waitingForGrant)
+        #expect(monitor.status(for: .accessibility) == .waitingForGrant)
+        #expect(monitor.isPolling)
+
+        // Granting permission is picked up automatically by polling -> stops polling, fires callback & activates app.
+        liveStatuses[.accessibility] = .granted
+        try await Task.sleep(nanoseconds: 100_000_000)
+
+        #expect(monitor.status(for: .accessibility) == .granted)
+        #expect(!monitor.isPolling)
+        #expect(grantedEvents == [.accessibility])
+        #expect(activateCount == 1)
+
+        // didBecomeActiveNotification refreshes immediately while polling screenCapture -> transitions to .needsRelaunch.
+        monitor.startPolling(for: .screenCapture, interval: 5.0, timeout: 30)
+        #expect(monitor.status(for: .screenCapture) == .waitingForGrant)
+        #expect(monitor.isPolling)
+
+        liveStatuses[.screenCapture] = .granted
+        nc.post(name: NSApplication.didBecomeActiveNotification, object: nil)
+        #expect(monitor.status(for: .screenCapture) == .needsRelaunch)
+        #expect(!monitor.isPolling)
+        #expect(relaunchEvents == [.screenCapture])
+        #expect(activateCount == 2)
+
+        // relaunchApplication invokes injectable handler.
+        #expect(monitor.relaunchApplication())
+        #expect(relaunchCount == 1)
+
+        // Polling timeout cleanly reverts .waitingForGrant to .denied and stops polling.
+        liveStatuses[.postEvent] = .denied
+        monitor.startPolling(for: .postEvent, interval: 0.02, timeout: 0.06)
+        #expect(monitor.status(for: .postEvent) == .waitingForGrant)
+        #expect(monitor.isPolling)
+
+        try await Task.sleep(nanoseconds: 130_000_000)
+        #expect(!monitor.isPolling)
+        #expect(monitor.status(for: .postEvent) == .denied)
+    }
+
+    @Test("ModaPermissionsLocalization covers all keys and views instantiate cleanly")
+    @MainActor
+    func permissionsLocalizationAndViews() {
+        let zh = makeLocale(.chinese)
+        let en = makeLocale(.english)
+
+        for (key, expected) in ModaPermissionsLocalization.table.english {
+            #expect(ModaPermissionsLocalization.localized(key, in: zh) == key)
+            #expect(ModaPermissionsLocalization.localized(key, in: en) == expected)
+            #expect(en.localized(key) == expected)
+        }
+
+        let monitor = PermissionMonitor(
+            kinds: [.accessibility, .screenCapture],
+            checker: { $0 == .accessibility ? .waitingForGrant : .needsRelaunch }
+        )
+        let monitoredRow = ModaPermissionRow(kind: .accessibility, monitor: monitor, locale: en)
+        let relaunchRow = ModaPermissionRow(kind: .screenCapture, monitor: monitor, locale: zh)
+        let legacyRow = ModaPermissionRow("Legacy", status: .notGranted, locale: en, onAction: {}, onRefresh: {})
+        let guideCard = ModaAccessGuideCard(
+            appName: "modaBar",
+            access: .basic,
+            isWaiting: true,
+            onPrimaryAction: {},
+            locale: en
+        )
+        _ = monitoredRow.body
+        _ = relaunchRow.body
+        _ = legacyRow.body
+        _ = guideCard.body
     }
 }

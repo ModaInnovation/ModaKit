@@ -437,4 +437,25 @@ struct ModaDesignTests {
         let emptyAppBundle = try #require(Bundle(url: emptyAppURL))
         #expect(ModaTheme.resolveResourceBundle(mainBundle: emptyAppBundle, tokenBundle: emptyAppBundle) == nil)
     }
+
+    @Test("ModaDesignLocalization translates onboarding copy and KeyCap supports compact and highlighted variants")
+    @MainActor
+    func designLocalizationAndKeyCapVariants() {
+        let suiteName = "ModaDesignLocTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let zh = ModaLocale(defaults: defaults, preferredLanguages: { ["zh-Hans"] })
+        let en = ModaLocale(defaults: defaults, preferredLanguages: { ["en-US"] })
+
+        for (key, expected) in ModaDesignLocalization.table.english {
+            #expect(ModaDesignLocalization.localized(key, in: zh) == key)
+            #expect(ModaDesignLocalization.localized(key, in: en) == expected)
+            #expect(en.localized(key) == expected)
+        }
+
+        _ = KeyCap(text: "⌘")
+        _ = KeyCap(text: "⇧", compact: true)
+        _ = KeyCap(text: "⌥", compact: true, highlighted: true)
+    }
 }

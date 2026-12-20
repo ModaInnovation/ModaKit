@@ -63,11 +63,11 @@ let package = Package(
         ),
         .testTarget(
             name: "ModaUpdateTests",
-            dependencies: ["ModaUpdate"]
+            dependencies: ["ModaUpdate", "ModaAppCore"]
         ),
         .testTarget(
             name: "ModaHotKeyTests",
-            dependencies: ["ModaHotKey", "ModaAppCore"]
+            dependencies: ["ModaHotKey", "ModaAppCore", "ModaDesign"]
         ),
         .testTarget(
             name: "ModaPermissionsTests",

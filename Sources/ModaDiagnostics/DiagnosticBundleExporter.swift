@@ -15,11 +15,11 @@ public enum DiagnosticExportError: LocalizedError, Equatable, Sendable {
     public func localizedDescription(in locale: ModaLocale) -> String {
         switch self {
         case .invalidAttachmentFileName(let name):
-            return locale.format("附件文件名无效：%@", arguments: [name])
+            return ModaDiagnosticsLocalization.format("附件文件名无效：%@", in: locale, name)
         case .sensitiveDataDetected(let fileName, let reason):
-            return locale.format("诊断包检测到未脱敏敏感信息（%@：%@）。", arguments: [fileName, reason])
+            return ModaDiagnosticsLocalization.format("诊断包检测到未脱敏敏感信息（%@：%@）。", in: locale, fileName, reason)
         case .compressionFailed(let status):
-            return locale.format("诊断包压缩失败（错误码 %ld）。", arguments: [Int(status)])
+            return ModaDiagnosticsLocalization.format("诊断包压缩失败（错误码 %ld）。", in: locale, Int(status))
         }
     }
 }
@@ -225,6 +225,66 @@ public enum DiagnosticBundleExporter {
         )
     }
 
+    @discardableResult
+    public static func exportArchiveAsync(
+        environment: DiagnosticEnvironment,
+        logText: String,
+        sections: [DiagnosticSection] = [],
+        attachments: [DiagnosticAttachment] = [],
+        reportMarkdown: String? = nil,
+        to destinationURL: URL,
+        compressorPath: String = "/usr/bin/ditto",
+        homeDirectory: String = NSHomeDirectory(),
+        priority: TaskPriority = .userInitiated
+    ) async throws -> URL {
+        try await Task.detached(priority: priority) {
+            try exportArchive(
+                environment: environment,
+                logText: logText,
+                sections: sections,
+                attachments: attachments,
+                reportMarkdown: reportMarkdown,
+                to: destinationURL,
+                compressorPath: compressorPath,
+                homeDirectory: homeDirectory
+            )
+            return destinationURL
+        }.value
+    }
+
+    @discardableResult
+    public static func exportArchiveAsync(
+        center: DiagnosticCenter = .shared,
+        environment: DiagnosticEnvironment? = nil,
+        extraSectionsProvider: (() -> [DiagnosticSection])? = nil,
+        extraAttachmentsProvider: (() -> [DiagnosticAttachment])? = nil,
+        reportMarkdown: String? = nil,
+        maxLogBytes: Int = 512 * 1024,
+        to destinationURL: URL,
+        compressorPath: String = "/usr/bin/ditto",
+        homeDirectory: String? = nil,
+        priority: TaskPriority = .userInitiated
+    ) async throws -> URL {
+        let resolvedHome = homeDirectory ?? center.homeDirectory
+        let resolvedEnv = environment ?? DiagnosticEnvironment.current(homeDirectory: resolvedHome)
+        let sections = extraSectionsProvider?() ?? []
+        let attachments = extraAttachmentsProvider?() ?? []
+        return try await Task.detached(priority: priority) {
+            let logs = center.recentLogs(maxBytes: maxLogBytes)
+            try exportArchive(
+                environment: resolvedEnv,
+                logText: logs,
+                sections: sections,
+                attachments: attachments,
+                reportMarkdown: reportMarkdown,
+                to: destinationURL,
+                compressorPath: compressorPath,
+                homeDirectory: resolvedHome
+            )
+            return destinationURL
+        }.value
+    }
+
     public static func verifyNoSensitiveLeaks(
         in directoryURL: URL,
         fileNames: [String]? = nil,
@@ -249,6 +309,70 @@ public enum DiagnosticBundleExporter {
     }
 
     @MainActor
+    public static func presentSavePanelAsync(
+        appName: String? = nil,
+        center: DiagnosticCenter = .shared,
+        environment: DiagnosticEnvironment? = nil,
+        extraSectionsProvider: (() -> [DiagnosticSection])? = nil,
+        extraAttachmentsProvider: (() -> [DiagnosticAttachment])? = nil,
+        reportMarkdown: String? = nil,
+        locale: ModaLocale = .shared,
+        revealInFinder: Bool = true,
+        hostWindow: NSWindow? = nil,
+        onExportStarted: (@MainActor () -> Void)? = nil
+    ) async -> Result<URL?, Error> {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.zip]
+        panel.nameFieldStringValue = defaultArchiveName(appName: appName)
+        panel.canCreateDirectories = true
+        panel.isExtensionHidden = false
+        panel.title = ModaDiagnosticsLocalization.localized("导出诊断报告", in: locale)
+
+        let targetWindow = hostWindow ?? NSApp?.keyWindow
+        let selectedURL: URL? = await withCheckedContinuation { continuation in
+            let finish: @MainActor (NSApplication.ModalResponse) -> Void = { response in
+                continuation.resume(returning: response == .OK ? panel.url : nil)
+            }
+            if let targetWindow {
+                panel.beginSheetModal(for: targetWindow) { response in
+                    Task { @MainActor in
+                        finish(response)
+                    }
+                }
+            } else {
+                panel.begin { response in
+                    Task { @MainActor in
+                        finish(response)
+                    }
+                }
+            }
+        }
+
+        guard let url = selectedURL else { return .success(nil) }
+        onExportStarted?()
+
+        do {
+            let exportedURL = try await exportArchiveAsync(
+                center: center,
+                environment: environment,
+                extraSectionsProvider: extraSectionsProvider,
+                extraAttachmentsProvider: extraAttachmentsProvider,
+                reportMarkdown: reportMarkdown,
+                to: url
+            )
+            if revealInFinder {
+                NSWorkspace.shared.activateFileViewerSelecting([exportedURL])
+            }
+            center.info(category: "diagnostics", event: "bundle_exported")
+            return .success(exportedURL)
+        } catch {
+            center.recordError(error, category: "diagnostics", event: "bundle_export_failed")
+            return .failure(error)
+        }
+    }
+
+    @MainActor
+    @available(*, deprecated, message: "Use presentSavePanelAsync(...) to avoid blocking the main thread.")
     public static func presentSavePanel(
         appName: String? = nil,
         center: DiagnosticCenter = .shared,
@@ -264,7 +388,7 @@ public enum DiagnosticBundleExporter {
         panel.nameFieldStringValue = defaultArchiveName(appName: appName)
         panel.canCreateDirectories = true
         panel.isExtensionHidden = false
-        panel.title = locale.localized("导出诊断报告")
+        panel.title = ModaDiagnosticsLocalization.localized("导出诊断报告", in: locale)
         let response = panel.runModal()
         guard response == .OK, let url = panel.url else { return .success(nil) }
         do {

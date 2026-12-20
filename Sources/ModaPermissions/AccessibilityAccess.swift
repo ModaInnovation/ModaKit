@@ -28,11 +28,11 @@ public enum AccessibilityAccess: Equatable, Hashable, Sendable {
     public func title(in locale: ModaLocale = .shared) -> String {
         switch self {
         case .basic:
-            return locale.string("需要授权", "Access needed")
+            return ModaPermissionsLocalization.localized("需要授权", in: locale)
         case .limited:
-            return locale.string("仅部分 App", "Selected apps")
+            return ModaPermissionsLocalization.localized("仅部分 App", in: locale)
         case .full:
-            return locale.string("已完整授权", "All apps")
+            return ModaPermissionsLocalization.localized("已完整授权", in: locale)
         }
     }
 
@@ -93,29 +93,86 @@ public enum AccessibilityAccess: Equatable, Hashable, Sendable {
         }
     }
 
+    /// Prompts the system Accessibility dialog without opening System Settings simultaneously.
+    @MainActor
+    @discardableResult
+    public static func requestAccess(
+        promptScope: TargetScope = .allApplications
+    ) -> Bool {
+        requestAccess(
+            promptScope: promptScope,
+            currentAccess: current,
+            prompter: { triggerSystemPrompt(scope: $0, currentAccess: $1) }
+        )
+    }
+
+    @MainActor
+    @discardableResult
+    internal static func requestAccess(
+        promptScope: TargetScope = .allApplications,
+        currentAccess: () -> AccessibilityAccess,
+        prompter: (TargetScope, AccessibilityAccess) -> Bool
+    ) -> Bool {
+        let access = currentAccess()
+        guard access != .full else { return true }
+        return prompter(promptScope, access)
+    }
+
+    /// Opens the Accessibility pane in System Settings.
+    ///
+    /// `prompt` defaults to `false` to prevent the system AX permission prompt from colliding
+    /// with the System Settings window. Call `requestAccess()` when you explicitly want the
+    /// system prompt instead.
     @MainActor
     @discardableResult
     public static func openSettings(
+        prompt: Bool = false,
         promptScope: TargetScope? = .allApplications,
         opener: (URL) -> Bool = { NSWorkspace.shared.open($0) }
     ) -> Bool {
-        let access = current()
-        if access != .full, let promptScope {
-            if #available(macOS 27.3, *) {
-                switch promptScope {
-                case .allApplications:
-                    _ = check(target: allApplications, prompt: true)
-                case .bundleIdentifier(let bundleID):
-                    if !bundleID.isEmpty, !access.permits(bundleID) {
-                        _ = check(target: bundleID, prompt: true)
-                    }
-                }
-            } else {
-                let promptKey = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
-                _ = AXIsProcessTrustedWithOptions([promptKey: true] as CFDictionary)
+        openSettings(
+            prompt: prompt,
+            promptScope: promptScope,
+            currentAccess: current,
+            prompter: { triggerSystemPrompt(scope: $0, currentAccess: $1) },
+            opener: opener
+        )
+    }
+
+    @MainActor
+    @discardableResult
+    internal static func openSettings(
+        prompt: Bool = false,
+        promptScope: TargetScope? = .allApplications,
+        currentAccess: () -> AccessibilityAccess,
+        prompter: (TargetScope, AccessibilityAccess) -> Bool,
+        opener: (URL) -> Bool
+    ) -> Bool {
+        if prompt, let promptScope {
+            let access = currentAccess()
+            if access != .full {
+                _ = prompter(promptScope, access)
             }
         }
         return opener(AccessPane.current.settingsURL)
+    }
+
+    private static func triggerSystemPrompt(scope: TargetScope, currentAccess: AccessibilityAccess) -> Bool {
+        if #available(macOS 27.3, *) {
+            switch scope {
+            case .allApplications:
+                return check(target: allApplications, prompt: true) ?? false
+            case .bundleIdentifier(let bundleID):
+                guard !bundleID.isEmpty else { return false }
+                if currentAccess.permits(bundleID) {
+                    return true
+                }
+                return check(target: bundleID, prompt: true) ?? false
+            }
+        } else {
+            let promptKey = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+            return AXIsProcessTrustedWithOptions([promptKey: true] as CFDictionary)
+        }
     }
 
     /// Loads a macOS 27.3+ `CFString` symbol dynamically via `dlsym` so binaries built with

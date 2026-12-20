@@ -13,13 +13,13 @@ public enum IssueCategory: String, CaseIterable, Codable, Sendable, Hashable, Id
     public func title(in locale: ModaLocale = .shared) -> String {
         switch self {
         case .bug:
-            return locale.localized("问题报告")
+            return ModaDiagnosticsLocalization.localized("问题报告", in: locale)
         case .feature:
-            return locale.localized("功能建议")
+            return ModaDiagnosticsLocalization.localized("功能建议", in: locale)
         case .performance:
-            return locale.localized("性能或卡顿")
+            return ModaDiagnosticsLocalization.localized("性能或卡顿", in: locale)
         case .other:
-            return locale.localized("其他反馈")
+            return ModaDiagnosticsLocalization.localized("其他反馈", in: locale)
         }
     }
 
@@ -154,14 +154,14 @@ public enum IssueReportBuilder {
         let heading = cleanTitle.isEmpty ? draft.category.title(in: locale) : cleanTitle
         var parts: [String] = [
             "# \(heading)",
-            "- \(locale.localized("类型")): \(draft.category.title(in: locale))",
+            "- \(ModaDiagnosticsLocalization.localized("类型", in: locale)): \(draft.category.title(in: locale))",
         ]
 
         let textFields: [(String, String)] = [
-            (locale.localized("问题描述"), draft.summary),
-            (locale.localized("复现步骤"), draft.steps),
-            (locale.localized("预期结果"), draft.expected),
-            (locale.localized("实际结果"), draft.actual),
+            (ModaDiagnosticsLocalization.localized("问题描述", in: locale), draft.summary),
+            (ModaDiagnosticsLocalization.localized("复现步骤", in: locale), draft.steps),
+            (ModaDiagnosticsLocalization.localized("预期结果", in: locale), draft.expected),
+            (ModaDiagnosticsLocalization.localized("实际结果", in: locale), draft.actual),
         ]
         for (label, raw) in textFields {
             let clean = DiagnosticRedactor.sanitizeMultilineText(raw, home: homeDirectory)
@@ -173,7 +173,7 @@ public enum IssueReportBuilder {
 
         if draft.includeEnvironment {
             let cleanEnv = environment.sanitized(home: homeDirectory)
-            parts.append("## \(locale.localized("环境信息"))\n\n\(cleanEnv.markdownSummary())")
+            parts.append("## \(ModaDiagnosticsLocalization.localized("环境信息", in: locale))\n\n\(cleanEnv.markdownSummary())")
         }
 
         if draft.includeRecentErrors && !recentErrors.isEmpty {
@@ -187,7 +187,7 @@ public enum IssueReportBuilder {
                 )
                 return sanitized.formattedSummary()
             }.joined(separator: "\n")
-            parts.append("## \(locale.localized("最近错误"))\n\n```text\n\(errorLines)\n```")
+            parts.append("## \(ModaDiagnosticsLocalization.localized("最近错误", in: locale))\n\n```text\n\(errorLines)\n```")
         }
 
         if draft.includeExtraSections && !extraSections.isEmpty {

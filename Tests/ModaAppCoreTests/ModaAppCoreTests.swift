@@ -247,4 +247,43 @@ struct ModaAppCoreTests {
         #expect(coordinator.activeWindowCount == 0)
         #expect(coordinator.currentPolicy == .accessory)
     }
+
+    @Test("ModaLocale decouples module translations and supports dynamic module registration")
+    func localeDecouplesModuleTranslations() {
+        let suiteName = "ModaKitLocaleDecouple.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // Feature-module strings must not pollute ModaAppCore's built-in core table.
+        #expect(ModaLocale.builtInEnglish["提交 GitHub Issue"] == nil)
+        #expect(ModaLocale.builtInEnglish["正在下载更新…"] == nil)
+        #expect(ModaLocale.builtInEnglish["检查更新"] == nil)
+        #expect(ModaLocale.builtInEnglish["界面"] == nil)
+
+        // Core strings remain in ModaAppCore.
+        #expect(ModaLocale.builtInEnglish["通用"] == "General")
+        #expect(ModaLocale.builtInEnglish["外观"] == "Appearance")
+        #expect(ModaLocale.builtInEnglish["取消"] == "Cancel")
+        #expect(ModaLocale.builtInEnglish["关闭"] == "Close")
+
+        let domain = "ModaTestModule.\(UUID().uuidString)"
+        defer { ModaLocale.clearRegisteredTranslations(for: domain) }
+
+        let moduleLoc = ModaModuleLocalization(
+            domain: domain,
+            english: [
+                "自定义模块文案": "Custom Module Copy",
+                "进度 %ld%%": "Progress %ld%%",
+            ]
+        )
+
+        let zh = ModaLocale(defaults: defaults, preferredLanguages: { ["zh-Hans"] })
+        #expect(moduleLoc.localized("自定义模块文案", in: zh) == "自定义模块文案")
+        #expect(moduleLoc.format("进度 %ld%%", in: zh, 42) == "进度 42%")
+
+        zh.preference = .english
+        #expect(moduleLoc.localized("自定义模块文案", in: zh) == "Custom Module Copy")
+        #expect(zh.localized("自定义模块文案") == "Custom Module Copy")
+        #expect(moduleLoc.format("进度 %ld%%", in: zh, 42) == "Progress 42%")
+    }
 }

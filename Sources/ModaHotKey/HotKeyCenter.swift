@@ -2,6 +2,7 @@ import AppKit
 import Carbon.HIToolbox
 import Foundation
 import ModaAppCore
+import ModaDesign
 
 public protocol HotKeyAction: Hashable, Codable, Sendable {
     var title: String { get }
@@ -184,30 +185,142 @@ public final class CarbonHotKeyBackend: HotKeyRegistrationBackend {
     }
 }
 
+/// Coordinates active shortcut recording sessions across all `HotKeyCenter` instances
+/// (including standalone `ShortcutRecorder` controls) so global Carbon hotkeys are
+/// suspended and `ModaSettingsWindow.isCapturingShortcut` stays accurately synchronized.
+@MainActor
+internal final class HotKeyRecordingCoordinator {
+    static let shared = HotKeyRecordingCoordinator()
+
+    private struct CenterEntry {
+        let isAlive: () -> Bool
+        let suspend: () -> Void
+        let resume: () -> Void
+    }
+
+    private var centers: [ObjectIdentifier: CenterEntry] = [:]
+    private var activeSessions: [UUID: [ObjectIdentifier]] = [:]
+
+    func register(
+        id: ObjectIdentifier,
+        isAlive: @escaping () -> Bool,
+        suspend: @escaping () -> Void,
+        resume: @escaping () -> Void
+    ) {
+        pruneDeadCenters()
+        centers[id] = CenterEntry(isAlive: isAlive, suspend: suspend, resume: resume)
+    }
+
+    func unregister(id: ObjectIdentifier) {
+        centers.removeValue(forKey: id)
+        for sessionID in Array(activeSessions.keys) {
+            activeSessions[sessionID]?.removeAll { $0 == id }
+        }
+    }
+
+    func beginSession() -> UUID {
+        pruneDeadCenters()
+        let sessionID = UUID()
+        var suspendedIDs: [ObjectIdentifier] = []
+        for (id, entry) in centers where entry.isAlive() {
+            entry.suspend()
+            suspendedIDs.append(id)
+        }
+        activeSessions[sessionID] = suspendedIDs
+        ModaSettingsWindow.isCapturingShortcut = !activeSessions.isEmpty
+        return sessionID
+    }
+
+    func endSession(_ sessionID: UUID) {
+        guard let suspendedIDs = activeSessions.removeValue(forKey: sessionID) else { return }
+        for id in suspendedIDs {
+            if let entry = centers[id], entry.isAlive() {
+                entry.resume()
+            }
+        }
+        pruneDeadCenters()
+        ModaSettingsWindow.isCapturingShortcut = !activeSessions.isEmpty
+    }
+
+    private func pruneDeadCenters() {
+        let dead = centers.compactMap { $0.value.isAlive() ? nil : $0.key }
+        for id in dead {
+            centers.removeValue(forKey: id)
+        }
+    }
+}
+
 internal final class LocalKeyEventMonitor {
     private var token: Any?
+    private var observers: [NSObjectProtocol] = []
+    private let notificationCenter: NotificationCenter
 
-    @MainActor
-    var isActive: Bool {
-        token != nil
+    init(notificationCenter: NotificationCenter = .default) {
+        self.notificationCenter = notificationCenter
     }
 
     @MainActor
-    func start(handler: @escaping @MainActor (NSEvent) -> NSEvent?) {
+    var isActive: Bool {
+        token != nil || !observers.isEmpty
+    }
+
+    @MainActor
+    var observerCount: Int {
+        observers.count
+    }
+
+    @MainActor
+    func start(
+        onFocusLost: (@MainActor () -> Void)? = nil,
+        handler: @escaping @MainActor (NSEvent) -> NSEvent?
+    ) {
         stop()
-        token = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+        let mask: NSEvent.EventTypeMask = [.keyDown, .flagsChanged, .leftMouseDown, .rightMouseDown]
+        token = NSEvent.addLocalMonitorForEvents(matching: mask) { event in
             handler(event)
+        }
+
+        if let onFocusLost {
+            let resignKey = notificationCenter.addObserver(
+                forName: NSWindow.didResignKeyNotification,
+                object: nil,
+                queue: .main
+            ) { _ in
+                MainActor.assumeIsolated {
+                    onFocusLost()
+                }
+            }
+            let resignActive = notificationCenter.addObserver(
+                forName: NSApplication.didResignActiveNotification,
+                object: nil,
+                queue: .main
+            ) { _ in
+                MainActor.assumeIsolated {
+                    onFocusLost()
+                }
+            }
+            observers = [resignKey, resignActive]
         }
     }
 
     @MainActor
     func stop() {
-        guard let token else { return }
-        NSEvent.removeMonitor(token)
-        self.token = nil
+        if let token {
+            NSEvent.removeMonitor(token)
+            self.token = nil
+        }
+        if !observers.isEmpty {
+            for observer in observers {
+                notificationCenter.removeObserver(observer)
+            }
+            observers.removeAll()
+        }
     }
 
     deinit {
+        for observer in observers {
+            notificationCenter.removeObserver(observer)
+        }
         guard let token else { return }
         if Thread.isMainThread {
             NSEvent.removeMonitor(token)
@@ -226,6 +339,8 @@ public final class HotKeyCenter<Action: HotKeyAction>: ObservableObject {
     @Published public private(set) var failed: Set<Action> = []
     @Published public var editing: Action?
     @Published public var message: String = ""
+    @Published public private(set) var messageAction: Action?
+    @Published public private(set) var recordingModifiers: NSEvent.ModifierFlags = []
 
     public var perform: ((Action) -> Void)?
     public var onFailure: ((Action?, KeyCombo?, HotKeyFailureReason) -> Void)?
@@ -236,15 +351,26 @@ public final class HotKeyCenter<Action: HotKeyAction>: ObservableObject {
     private let storageKey: String
     private let defaultBindings: [Action: KeyCombo]
     private let backend: any HotKeyRegistrationBackend
-    private let monitor = LocalKeyEventMonitor()
+    private let monitor: LocalKeyEventMonitor
 
     private var isActionActive: (Action) -> Bool
     private var registrations: [UInt32: HotKeyRegistrationToken] = [:]
     private var isStarted = false
     private var handlerFailed = false
+    private var suspensionCount = 0
+    private var recordingSessionID: UUID?
+    private weak var recordingAnchorView: NSView?
+
+    public var isSuspended: Bool {
+        suspensionCount > 0
+    }
 
     internal var isMonitoringLocalEvents: Bool {
         monitor.isActive
+    }
+
+    internal var localMonitorObserverCount: Int {
+        monitor.observerCount
     }
 
     public init(
@@ -256,8 +382,10 @@ public final class HotKeyCenter<Action: HotKeyAction>: ObservableObject {
         locale: ModaLocale = .shared,
         isActionActive: @escaping (Action) -> Bool = { _ in true },
         backend: (any HotKeyRegistrationBackend)? = nil,
+        notificationCenter: NotificationCenter = .default,
         migrateLoaded: ((inout [Action: KeyCombo], UserDefaults) -> Void)? = nil
     ) {
+        ModaHotKeyLocalization.register()
         self.defaults = defaults
         self.storageKey = storageKey
         self.defaultBindings = defaultBindings
@@ -265,6 +393,7 @@ public final class HotKeyCenter<Action: HotKeyAction>: ObservableObject {
         self.locale = locale
         self.isActionActive = isActionActive
         self.backend = backend ?? CarbonHotKeyBackend(signature: signature)
+        self.monitor = LocalKeyEventMonitor(notificationCenter: notificationCenter)
 
         var loaded: [Action: KeyCombo]
         if let data = defaults.data(forKey: storageKey),
@@ -275,6 +404,14 @@ public final class HotKeyCenter<Action: HotKeyAction>: ObservableObject {
         }
         migrateLoaded?(&loaded, defaults)
         self.bindings = loaded
+
+        let id = ObjectIdentifier(self)
+        HotKeyRecordingCoordinator.shared.register(
+            id: id,
+            isAlive: { [weak self] in self != nil },
+            suspend: { [weak self] in self?.suspendRegistrations() },
+            resume: { [weak self] in self?.resumeRegistrations() }
+        )
     }
 
     public convenience init(
@@ -285,6 +422,7 @@ public final class HotKeyCenter<Action: HotKeyAction>: ObservableObject {
         locale: ModaLocale = .shared,
         isActionActive: @escaping (Action) -> Bool = { _ in true },
         backend: (any HotKeyRegistrationBackend)? = nil,
+        notificationCenter: NotificationCenter = .default,
         migrateLoaded: ((inout [Action: KeyCombo], UserDefaults) -> Void)? = nil
     ) where Action: CaseIterable {
         var standard: [Action: KeyCombo] = [:]
@@ -302,12 +440,29 @@ public final class HotKeyCenter<Action: HotKeyAction>: ObservableObject {
             locale: locale,
             isActionActive: isActionActive,
             backend: backend,
+            notificationCenter: notificationCenter,
             migrateLoaded: migrateLoaded
         )
     }
 
     deinit {
-        // LocalKeyEventMonitor and CarbonHotKeyBackend clean up their own resources safely in deinit.
+        let id = ObjectIdentifier(self)
+        let session = recordingSessionID
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                if let session {
+                    HotKeyRecordingCoordinator.shared.endSession(session)
+                }
+                HotKeyRecordingCoordinator.shared.unregister(id: id)
+            }
+        } else {
+            DispatchQueue.main.async {
+                if let session {
+                    HotKeyRecordingCoordinator.shared.endSession(session)
+                }
+                HotKeyRecordingCoordinator.shared.unregister(id: id)
+            }
+        }
     }
 
     public func start() {
@@ -323,7 +478,9 @@ public final class HotKeyCenter<Action: HotKeyAction>: ObservableObject {
         }
         isStarted = true
         handlerFailed = false
-        refreshRegistrations()
+        if !isSuspended {
+            refreshRegistrations()
+        }
     }
 
     public func unregisterAll() {
@@ -344,15 +501,33 @@ public final class HotKeyCenter<Action: HotKeyAction>: ObservableObject {
         unregisterAll()
     }
 
+    /// Reference-counted suspension of active global hotkey registrations (e.g. while recording).
+    public func suspendRegistrations() {
+        suspensionCount += 1
+        guard suspensionCount == 1, isStarted else { return }
+        for token in registrations.values {
+            backend.unregister(token)
+        }
+        registrations.removeAll()
+    }
+
+    /// Matches a prior `suspendRegistrations()` call and restores registrations when the count reaches zero.
+    public func resumeRegistrations() {
+        guard suspensionCount > 0 else { return }
+        suspensionCount -= 1
+        guard suspensionCount == 0, isStarted else { return }
+        refreshRegistrations()
+    }
+
     public func setActiveFilter(_ filter: @escaping (Action) -> Bool) {
         isActionActive = filter
-        if isStarted {
+        if isStarted && !isSuspended {
             refreshRegistrations()
         }
     }
 
     public func refreshRegistrations() {
-        guard isStarted else { return }
+        guard isStarted, !isSuspended else { return }
         let active = bindings.filter { isActionActive($0.key) }
         let wanted = Set(active.values.map(\.id))
 
@@ -375,24 +550,85 @@ public final class HotKeyCenter<Action: HotKeyAction>: ObservableObject {
         failed = unavailable
     }
 
+    public func defaultCombo(for action: Action) -> KeyCombo? {
+        defaultBindings[action]
+    }
+
+    public func isModified(_ action: Action) -> Bool {
+        bindings[action] != defaultBindings[action]
+    }
+
     public func beginRecording(_ action: Action) {
+        beginRecording(action, anchorView: nil)
+    }
+
+    internal func beginRecording(_ action: Action, anchorView: NSView?) {
         cancelRecording()
         editing = action
-        monitor.start { [weak self] event in
-            guard let self, self.editing != nil else { return event }
-            return self.handleRecordedEvent(event) ? nil : event
-        }
+        recordingModifiers = []
+        recordingAnchorView = anchorView
+        recordingSessionID = HotKeyRecordingCoordinator.shared.beginSession()
+        monitor.start(
+            onFocusLost: { [weak self] in
+                self?.cancelRecording()
+            },
+            handler: { [weak self] event in
+                guard let self, self.editing != nil else { return event }
+                switch event.type {
+                case .flagsChanged:
+                    self.recordingModifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
+                    return event
+                case .leftMouseDown, .rightMouseDown:
+                    if let anchor = self.recordingAnchorView,
+                       let eventWindow = event.window,
+                       eventWindow === anchor.window {
+                        let localPoint = anchor.convert(event.locationInWindow, from: nil)
+                        if anchor.bounds.contains(localPoint) {
+                            return event
+                        }
+                    }
+                    self.cancelRecording()
+                    return event
+                case .keyDown:
+                    return self.handleRecordedEvent(event) ? nil : event
+                default:
+                    return event
+                }
+            }
+        )
+    }
+
+    public func clearMessage() {
+        message = ""
+        messageAction = nil
     }
 
     public func cancelRecording() {
         monitor.stop()
         editing = nil
         message = ""
+        messageAction = nil
+        recordingModifiers = []
+        recordingAnchorView = nil
+        if let session = recordingSessionID {
+            recordingSessionID = nil
+            HotKeyRecordingCoordinator.shared.endSession(session)
+        }
     }
 
     @discardableResult
     public func handleRecordedEvent(_ event: NSEvent) -> Bool {
         guard let editing else { return false }
+
+        if event.type == .flagsChanged {
+            recordingModifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
+            return true
+        }
+        if event.type == .leftMouseDown || event.type == .rightMouseDown {
+            cancelRecording()
+            return false
+        }
+
         guard !event.isARepeat else { return true }
 
         let keyCode = Int(event.keyCode)
@@ -418,8 +654,10 @@ public final class HotKeyCenter<Action: HotKeyAction>: ObservableObject {
             assign(combo, to: editing)
         } catch let error as HotKeyValidationError {
             message = error.localizedMessage(in: locale)
+            messageAction = editing
         } catch {
             message = error.localizedDescription
+            messageAction = editing
         }
         return true
     }
@@ -429,6 +667,7 @@ public final class HotKeyCenter<Action: HotKeyAction>: ObservableObject {
         if let combo, let conflict = conflictingAction(for: combo, excluding: action) {
             message = HotKeyValidationError.alreadyAssigned(combo, actionTitle: conflict.title)
                 .localizedMessage(in: locale)
+            messageAction = action
             return false
         }
         if bindings[action] == combo && !failed.contains(action) {
@@ -441,6 +680,11 @@ public final class HotKeyCenter<Action: HotKeyAction>: ObservableObject {
     }
 
     @discardableResult
+    public func reset(_ action: Action) -> Bool {
+        assign(defaultBindings[action], to: action)
+    }
+
+    @discardableResult
     public func apply(_ updated: [Action: KeyCombo]) -> Bool {
         apply(updated, retrying: editing)
     }
@@ -450,14 +694,13 @@ public final class HotKeyCenter<Action: HotKeyAction>: ObservableObject {
         if let conflict = firstDuplicateConflict(in: updated) {
             message = HotKeyValidationError.alreadyAssigned(conflict.combo, actionTitle: conflict.other.title)
                 .localizedMessage(in: locale)
+            messageAction = targetAction
             return false
         }
 
         if handlerFailed {
-            message = locale.string(
-                "全局快捷键服务不可用。",
-                "Global shortcut service is unavailable."
-            )
+            message = ModaHotKeyLocalization.localized("全局快捷键服务不可用。", in: locale)
+            messageAction = targetAction
             return false
         }
 
@@ -475,10 +718,12 @@ public final class HotKeyCenter<Action: HotKeyAction>: ObservableObject {
                         backend.unregister(token)
                     }
                     let display = combo.display(in: locale)
-                    message = locale.string(
-                        "\(display) 已被系统或其他应用占用。",
-                        "\(display) is already in use by the system or another app."
+                    message = ModaHotKeyLocalization.format(
+                        "%@ 已被系统或其他应用占用。",
+                        in: locale,
+                        display
                     )
+                    messageAction = targetAction ?? action
                     onFailure?(action, combo, reason)
                     return false
                 }
@@ -488,12 +733,20 @@ public final class HotKeyCenter<Action: HotKeyAction>: ObservableObject {
 
         bindings = updated
         persist()
+        cancelRecording()
+
         if isStarted {
-            refreshRegistrations()
+            if isSuspended {
+                for token in registrations.values {
+                    backend.unregister(token)
+                }
+                registrations.removeAll()
+            } else {
+                refreshRegistrations()
+            }
         } else {
             failed.removeAll()
         }
-        cancelRecording()
         return true
     }
 
@@ -521,9 +774,9 @@ public final class HotKeyCenter<Action: HotKeyAction>: ObservableObject {
         bindings = target
         persist()
         cancelRecording()
-        if isStarted {
+        if isStarted && !isSuspended {
             refreshRegistrations()
-        } else {
+        } else if !isStarted {
             failed.removeAll()
         }
         return failed.isEmpty
@@ -545,7 +798,7 @@ public final class HotKeyCenter<Action: HotKeyAction>: ObservableObject {
         }
         if mutated {
             persist()
-            if isStarted {
+            if isStarted && !isSuspended {
                 refreshRegistrations()
             }
         }
@@ -557,12 +810,13 @@ public final class HotKeyCenter<Action: HotKeyAction>: ObservableObject {
 
     public func hint(for action: Action) -> String {
         guard let combo = bindings[action] else { return "" }
-        let suffix = failed.contains(action) ? locale.string("（已占用）", " (In use)") : ""
+        let suffix = failed.contains(action) ? ModaHotKeyLocalization.localized("（已占用）", in: locale) : ""
         return combo.display(in: locale) + suffix
     }
 
     public func receive(_ comboID: UInt32) {
-        guard registrations[comboID] != nil,
+        guard !isSuspended,
+              registrations[comboID] != nil,
               let action = bindings.first(where: { $0.value.id == comboID && isActionActive($0.key) })?.key else {
             return
         }

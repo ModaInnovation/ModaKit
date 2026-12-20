@@ -680,28 +680,12 @@ struct ModaDiagnosticsTests {
     func localizationsAndViewsInstantiate() {
         let zh = makeLocale(.chinese)
         let en = makeLocale(.english)
+        ModaDiagnosticsLocalization.register()
 
-        let keys = [
-            "诊断与反馈",
-            "问题反馈",
-            "反馈问题…",
-            "反馈与问题报告",
-            "导出诊断包…",
-            "复制报告",
-            "提交 GitHub Issue",
-            "发送邮件",
-            "包含环境信息",
-            "包含最近错误日志",
-            "包含应用诊断快照",
-            "问题报告",
-            "功能建议",
-            "性能或卡顿",
-            "其他反馈",
-            "报告较长，已截断链接并将完整报告复制到剪贴板，请直接粘贴。",
-        ]
-        for key in keys {
-            #expect(zh.localized(key) == key)
-            #expect(en.localized(key) != key, "Missing English translation for: \(key)")
+        for (key, expected) in ModaDiagnosticsLocalization.table.english {
+            #expect(ModaDiagnosticsLocalization.localized(key, in: zh) == key)
+            #expect(ModaDiagnosticsLocalization.localized(key, in: en) == expected)
+            #expect(en.localized(key) == expected, "Missing English translation for: \(key)")
         }
 
         #expect(IssueCategory.bug.title(in: zh) == "问题报告")
@@ -717,6 +701,53 @@ struct ModaDiagnosticsTests {
         let feedback = ModaFeedbackView(config: config, locale: zh)
         _ = section.body
         _ = feedback.body
+    }
+
+    @Test("exportArchiveAsync compresses off the main thread without blocking MainActor")
+    @MainActor
+    func asyncExportRunsOffMainThread() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let wrapper = dir.appendingPathComponent("slow-ditto.sh")
+        let script = """
+        #!/bin/sh
+        /bin/sleep 0.12
+        exec /usr/bin/ditto "$@"
+        """
+        try Data(script.utf8).write(to: wrapper)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: wrapper.path)
+
+        let zipURL = dir.appendingPathComponent("async-diag.zip")
+        var mainActorTicksWhileExporting = 0
+        var exportFinished = false
+        let exportTask = Task {
+            let url = try await DiagnosticBundleExporter.exportArchiveAsync(
+                environment: sampleEnvironment(),
+                logText: "async_check=ok",
+                to: zipURL,
+                compressorPath: wrapper.path,
+                homeDirectory: "/Users/Jane Doe"
+            )
+            exportFinished = true
+            return url
+        }
+
+        // MainActor remains responsive while background compression is sleeping/running.
+        var ticksWhileStillRunning = 0
+        for _ in 0..<4 {
+            try await Task.sleep(nanoseconds: 20_000_000)
+            if !exportFinished {
+                ticksWhileStillRunning += 1
+            }
+            mainActorTicksWhileExporting += 1
+        }
+
+        let returnedURL = try await exportTask.value
+        #expect(returnedURL == zipURL)
+        #expect(mainActorTicksWhileExporting == 4)
+        #expect(ticksWhileStillRunning >= 1)
+        #expect(FileManager.default.fileExists(atPath: zipURL.path))
     }
 
     @Test("Staging directory enforces 0o700 permissions during exportArchive")

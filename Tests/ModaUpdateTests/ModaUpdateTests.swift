@@ -4,11 +4,18 @@ import Sparkle
 import Testing
 @testable import ModaUpdate
 
+private func makeLocale(_ language: ModaLanguage) -> ModaLocale {
+    let suiteName = "ModaUpdateTests.locale.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suiteName)!
+    defaults.set(language.rawValue, forKey: ModaLocale.defaultsKey)
+    return ModaLocale(defaults: defaults, preferredLanguages: { ["en-US"] })
+}
+
 @Suite("ModaUpdate")
 struct ModaUpdateTests {
-    @Test("Transitions through check, download progress, extraction, ready, and blocker gating")
+    @Test("Background ready update waits in .ready without force-installing, and respects blocker on explicit install")
     @MainActor
-    func updateStateMachineAndBlocker() {
+    func backgroundReadyDoesNotForceInstallAndRespectsBlocker() {
         let center = UpdateCenter(bundle: .main)
         var events: [UpdateEvent] = []
         center.onEvent = { events.append($0) }
@@ -31,10 +38,17 @@ struct ModaUpdateTests {
         center.showExtractionReceivedProgress(0.6)
         #expect(center.progress == 0.6)
 
-        // Blocker prevents automatic install when ready.
-        center.updateBlocker = { "Recording in progress" }
+        // Reaching .ready without manual user trigger must NOT call choice(.install) even when unblocked.
         var installedChoice: SPUUserUpdateChoice?
         center.showReady { choice in installedChoice = choice }
+        #expect(center.phase == .ready)
+        #expect(installedChoice == nil)
+        #expect(events.contains(.readyToInstall))
+        #expect(!events.contains(.installing))
+
+        // Blocker prevents explicit install() until cleared.
+        center.updateBlocker = { "Recording in progress" }
+        center.install()
         #expect(center.phase == .ready)
         #expect(center.blocker == "Recording in progress")
         #expect(installedChoice == nil)
@@ -50,6 +64,97 @@ struct ModaUpdateTests {
         center.showUpdateInstalledAndRelaunched(true) {}
         #expect(center.phase == .installed)
         #expect(!cancelled)
+    }
+
+    @Test("Manual update trigger chains into install when ready")
+    @MainActor
+    func manualUpdateChainsIntoInstallOnReady() {
+        let center = UpdateCenter(bundle: .main)
+        var foundChoice: SPUUserUpdateChoice?
+        center.applyFoundUpdate(
+            version: "1.4.0",
+            descriptionHTML: "<ul><li>Faster launch</li><li>Dark mode polish</li></ul>"
+        ) {
+            foundChoice = $0
+        }
+        #expect(center.phase == .available("1.4.0"))
+        #expect(center.availableVersion == "1.4.0")
+        #expect(center.hasPendingUpdate)
+        #expect(center.releaseNotesSummary?.contains("• Faster launch") == true)
+
+        // User explicitly clicks "Update Now" -> sets autoInstallAfterManualClick.
+        center.install()
+        #expect(foundChoice == .install)
+        #expect(center.autoInstallAfterManualClick)
+        #expect(center.availableVersion == "1.4.0")
+
+        // When download finishes and Sparkle calls showReady, it automatically chains into install().
+        var readyChoice: SPUUserUpdateChoice?
+        center.showReady { choice in readyChoice = choice }
+        #expect(readyChoice == .install)
+        #expect(center.phase == .installing)
+        #expect(!center.autoInstallAfterManualClick)
+    }
+
+    @Test("First-time permission request enables automatic update checks by default")
+    @MainActor
+    func firstTimePermissionEnablesAutomaticChecks() {
+        let center = UpdateCenter(bundle: .main)
+        #expect(center.automatic)
+
+        let request = SPUUpdatePermissionRequest(systemProfile: [])
+        var response: SUUpdatePermissionResponse?
+        center.show(request) { response = $0 }
+        #expect(response?.automaticUpdateChecks == true)
+        #expect(response?.sendSystemProfile == false)
+    }
+
+    @Test("Extracts and sanitizes HTML and plain-text release notes summaries")
+    @MainActor
+    func releaseNotesSanitizationAndSummary() {
+        let html = """
+        <style>body { color: red; }</style>
+        <script>alert('xss')</script>
+        <h3>What's New in 1.2.0</h3>
+        <ul>
+            <li>Improved dark mode &amp; high-contrast surfaces</li>
+            <li>Fixed shortcut recorder focus handling &#8212; no ghost state</li>
+            <li>Added lightweight update pill &quot;ready&quot; badge</li>
+        </ul>
+        """
+        let summary = UpdateCenter.summarizeReleaseNotes(html: html)
+        #expect(summary != nil)
+        #expect(summary?.contains("color: red") == false)
+        #expect(summary?.contains("alert") == false)
+        #expect(summary?.contains("What's New in 1.2.0") == true)
+        #expect(summary?.contains("• Improved dark mode & high-contrast surfaces") == true)
+        #expect(summary?.contains("— no ghost state") == true)
+        #expect(summary?.contains("\"ready\"") == true)
+
+        // Long notes truncate cleanly with ellipsis.
+        let manyLines = (1...12).map { "<li>Change item \($0)</li>" }.joined()
+        let truncated = UpdateCenter.summarizeReleaseNotes(html: "<ul>\(manyLines)</ul>", maxLines: 3)
+        #expect(truncated?.hasSuffix("…") == true)
+        #expect(truncated?.split(separator: "\n").count == 3)
+
+        // Downloaded HTML release notes populate releaseNotesHTML & releaseNotesSummary.
+        let center = UpdateCenter(bundle: .main)
+        center.applyDownloadedReleaseNotes(
+            data: Data(html.utf8),
+            textEncodingName: "utf-8",
+            mimeType: "text/html"
+        )
+        #expect(center.releaseNotesHTML == html)
+        #expect(center.releaseNotesSummary == summary)
+
+        // Plain-text release notes also work cleanly.
+        center.applyDownloadedReleaseNotes(
+            data: Data("Line one\n\nLine two".utf8),
+            textEncodingName: "utf-8",
+            mimeType: "text/plain"
+        )
+        #expect(center.releaseNotesHTML == nil)
+        #expect(center.releaseNotesSummary == "Line one\nLine two")
     }
 
     @Test("Cancel dismisses active check and invokes cancellation handler")
@@ -80,9 +185,9 @@ struct ModaUpdateTests {
         #expect(center.phase == .failed("Network offline"))
     }
 
-    @Test("Fallback version string reacts live to ModaLocale changes")
+    @Test("Fallback version string reacts live to ModaLocale changes and ModaUpdateLocalization covers all keys")
     @MainActor
-    func versionReactsToLocaleChanges() {
+    func versionAndLocalizationAndReminderViews() {
         let original = ModaLocale.shared.preference
         defer { ModaLocale.shared.preference = original }
 
@@ -92,5 +197,28 @@ struct ModaUpdateTests {
 
         ModaLocale.shared.preference = .english
         #expect(center.version == "Development")
+
+        let zh = makeLocale(.chinese)
+        let en = makeLocale(.english)
+        for (key, expected) in ModaUpdateLocalization.table.english {
+            #expect(ModaUpdateLocalization.localized(key, in: zh) == key)
+            #expect(ModaUpdateLocalization.localized(key, in: en) == expected)
+            #expect(en.localized(key) == expected)
+        }
+
+        // ModaUpdatePill & ModaUpdateBanner hide when idle, show when ready.
+        let pillIdle = ModaUpdatePill(center: center, locale: en) {}
+        let bannerIdle = ModaUpdateBanner(center: center, locale: en)
+        #expect(!pillIdle.isVisible)
+        #expect(!bannerIdle.isVisible)
+
+        center.showReady { _ in }
+        let pillReady = ModaUpdatePill(center: center, locale: en) {}
+        let bannerReady = ModaUpdateBanner(center: center, locale: zh)
+        #expect(pillReady.isVisible)
+        #expect(pillReady.labelText == "Ready to install")
+        #expect(bannerReady.isVisible)
+        _ = pillReady.body
+        _ = bannerReady.body
     }
 }

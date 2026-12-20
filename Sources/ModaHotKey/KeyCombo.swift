@@ -13,29 +13,23 @@ public enum HotKeyValidationError: LocalizedError, Equatable, Sendable {
     public func localizedMessage(in locale: ModaLocale = .shared) -> String {
         switch self {
         case .missingModifier:
-            return locale.string(
+            return ModaHotKeyLocalization.localized(
                 "请搭配 ⌘、⌥ 或 ⌃，也可以单独使用功能键。",
-                "Include ⌘, ⌥, or ⌃, or use a function key."
+                in: locale
             )
         case .unsupportedKey:
-            return locale.string("请换一个按键。", "Try a different key.")
+            return ModaHotKeyLocalization.localized("请换一个按键。", in: locale)
         case .reservedForEditing:
-            return locale.string(
+            return ModaHotKeyLocalization.localized(
                 "这个组合键用于编辑或窗口操作，请换一个。",
-                "This combination is used for editing or window commands."
+                in: locale
             )
         case .reservedBySystem(let combo):
             let display = combo.display(in: locale)
-            return locale.string(
-                "\(display) 已被系统占用，请换一个。",
-                "\(display) is reserved by the system. Choose another."
-            )
+            return ModaHotKeyLocalization.format("%@ 已被系统占用，请换一个。", in: locale, display)
         case .alreadyAssigned(let combo, let actionTitle):
             let display = combo.display(in: locale)
-            return locale.string(
-                "\(display) 已用于「\(actionTitle)」。",
-                "\(display) is already assigned to \(actionTitle)."
-            )
+            return ModaHotKeyLocalization.format("%@ 已用于「%@」。", in: locale, display, actionTitle)
         }
     }
 
@@ -199,6 +193,15 @@ public struct KeyCombo: Codable, Equatable, Hashable, Sendable {
         return result
     }
 
+    public static func modifierLabels(for flags: NSEvent.ModifierFlags) -> [String] {
+        var result: [String] = []
+        if flags.contains(.control) { result.append("⌃") }
+        if flags.contains(.option) { result.append("⌥") }
+        if flags.contains(.shift) { result.append("⇧") }
+        if flags.contains(.command) { result.append("⌘") }
+        return result
+    }
+
     public func labels(in locale: ModaLocale = .shared) -> [String] {
         var result: [String] = []
         for (mask, symbol) in [(controlKey, "⌃"), (optionKey, "⌥"), (shiftKey, "⇧"), (cmdKey, "⌘")] {
@@ -225,7 +228,7 @@ public struct KeyCombo: Codable, Equatable, Hashable, Sendable {
     private func keyLabel(in locale: ModaLocale) -> String {
         let intCode = Int(code)
         if intCode == kVK_Space {
-            return locale.string("空格", "Space")
+            return ModaHotKeyLocalization.localized("空格", in: locale)
         }
         if let symbol = Self.specialKeySymbols[intCode] {
             return symbol

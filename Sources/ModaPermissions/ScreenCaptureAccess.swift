@@ -40,7 +40,7 @@ public enum ScreenCaptureAccess: Sendable {
     }
 
     public static func paneTitle(in locale: ModaLocale = .shared) -> String {
-        locale.string("屏幕与系统音频录制", "Screen & System Audio Recording")
+        ModaPermissionsLocalization.localized("屏幕与系统音频录制", in: locale)
     }
 
     public static func shortPath(in locale: ModaLocale = .shared) -> String {

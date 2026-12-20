@@ -125,21 +125,28 @@ public struct IconAction: View {
 public struct KeyCap: View {
     public let text: String
     public var compact: Bool
+    public var highlighted: Bool
 
-    public init(text: String, compact: Bool = false) {
+    public init(text: String, compact: Bool = false, highlighted: Bool = false) {
         self.text = text
         self.compact = compact
+        self.highlighted = highlighted
     }
 
     public var body: some View {
-        let shape = RoundedRectangle(cornerRadius: compact ? 5 : ModaRadius.control, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: compact ? 4.5 : 5, style: .continuous)
         Text(verbatim: text)
-            .font(.system(size: compact ? 11 : 14, weight: .medium, design: .rounded))
-            .foregroundStyle(ModaTheme.textPrimary)
+            .font(.system(size: compact ? 11 : 12, weight: .medium, design: .rounded))
+            .foregroundStyle(highlighted ? ModaTheme.accentText : ModaTheme.textPrimary)
             .lineLimit(1)
-            .padding(.horizontal, compact ? 5 : 8)
-            .frame(minWidth: compact ? 19 : 30, minHeight: compact ? 18 : 28)
-            .background(ModaTheme.surfaceElevated, in: shape)
-            .overlay(shape.strokeBorder(ModaTheme.separator, lineWidth: 0.75))
+            .padding(.horizontal, compact ? 4.5 : 6)
+            .frame(minWidth: compact ? 18 : 22, minHeight: compact ? 18 : 22)
+            .background(highlighted ? ModaTheme.selectedFill : ModaTheme.surfaceWell, in: shape)
+            .overlay(
+                shape.strokeBorder(
+                    highlighted ? ModaTheme.selectedBorder : ModaTheme.separator,
+                    lineWidth: 0.5
+                )
+            )
     }
 }

@@ -2,35 +2,25 @@ import ModaAppCore
 import ModaDesign
 import SwiftUI
 
-public enum ModaPermissionStatus: Equatable, Hashable, Sendable {
-    case granted
-    case limited
-    case notGranted
+private typealias ViewState<Value> = SwiftUI.State<Value>
 
-    public init(granted: Bool) {
-        self = granted ? .granted : .notGranted
-    }
+private struct ModaWaitingPulseDot: View {
+    @Environment(\.accessibilityReduceMotion) private var reducedMotion
+    @ViewState private var pulsing = false
 
-    public init(accessibility: AccessibilityAccess) {
-        switch accessibility {
-        case .full:
-            self = .granted
-        case .limited:
-            self = .limited
-        case .basic:
-            self = .notGranted
-        }
-    }
-
-    public func defaultLabel(in locale: ModaLocale = .shared) -> String {
-        switch self {
-        case .granted:
-            return locale.string("已允许", "Allowed")
-        case .limited:
-            return locale.string("仅部分 App", "Selected apps")
-        case .notGranted:
-            return locale.string("需要授权", "Access needed")
-        }
+    var body: some View {
+        Circle()
+            .fill(ModaTheme.accentFill)
+            .frame(width: 7, height: 7)
+            .scaleEffect(reducedMotion ? 1.0 : (pulsing ? 1.15 : 0.78))
+            .opacity(reducedMotion ? 0.9 : (pulsing ? 1.0 : 0.45))
+            .onAppear {
+                guard !reducedMotion else { return }
+                withAnimation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true)) {
+                    pulsing = true
+                }
+            }
+            .accessibilityHidden(true)
     }
 }
 
@@ -45,7 +35,12 @@ public struct ModaPermissionRow: View {
     public let actionDisabled: Bool
     public let onAction: (() -> Void)?
     public let onRefresh: (() -> Void)?
+    public let onRelaunch: (() -> Void)?
     public let locale: ModaLocale
+
+    private let monitor: PermissionMonitor?
+    private let monitoredKind: ModaPermissionKind?
+    @Environment(\.accessibilityReduceMotion) private var reducedMotion
 
     public init(
         _ title: String,
@@ -58,7 +53,8 @@ public struct ModaPermissionRow: View {
         actionDisabled: Bool = false,
         locale: ModaLocale = .shared,
         onAction: (() -> Void)? = nil,
-        onRefresh: (() -> Void)? = nil
+        onRefresh: (() -> Void)? = nil,
+        onRelaunch: (() -> Void)? = nil
     ) {
         self.title = title
         self.symbol = symbol
@@ -71,53 +67,105 @@ public struct ModaPermissionRow: View {
         self.locale = locale
         self.onAction = onAction
         self.onRefresh = onRefresh
+        self.onRelaunch = onRelaunch
+        self.monitor = nil
+        self.monitoredKind = nil
+    }
+
+    @MainActor
+    public init(
+        _ title: String? = nil,
+        kind: ModaPermissionKind,
+        monitor: PermissionMonitor,
+        symbol: String? = nil,
+        detail: String? = nil,
+        statusLabel: String? = nil,
+        actionTitle: String? = nil,
+        prominentAction: Bool = false,
+        actionDisabled: Bool = false,
+        locale: ModaLocale = .shared,
+        onAction: (() -> Void)? = nil,
+        onRelaunch: (() -> Void)? = nil
+    ) {
+        self.title = title ?? kind.title(in: locale)
+        self.symbol = symbol ?? kind.symbol
+        self.detail = detail
+        self.status = monitor.status(for: kind)
+        self.statusLabel = statusLabel
+        self.actionTitle = actionTitle
+        self.prominentAction = prominentAction
+        self.actionDisabled = actionDisabled
+        self.locale = locale
+        self.onAction = onAction ?? { _ = monitor.openSettings(kind) }
+        self.onRefresh = nil
+        self.onRelaunch = onRelaunch ?? { _ = monitor.relaunchApplication() }
+        self.monitor = monitor
+        self.monitoredKind = kind
+    }
+
+    private var effectiveStatus: ModaPermissionStatus {
+        if let monitor, let monitoredKind {
+            return monitor.status(for: monitoredKind)
+        }
+        return status
     }
 
     private var resolvedStatusLabel: String {
-        statusLabel ?? status.defaultLabel(in: locale)
+        statusLabel ?? effectiveStatus.defaultLabel(in: locale)
     }
 
     private var resolvedActionTitle: String {
-        actionTitle ?? locale.string("打开系统设置", "Open System Settings")
+        actionTitle ?? ModaPermissionsLocalization.localized("打开系统设置", in: locale)
     }
 
     public var body: some View {
+        let currentStatus = effectiveStatus
         ModaSettingRow(title, symbol, detail: detail) {
-            HStack(spacing: 8) {
-                statusBadge
+            HStack(spacing: ModaSpacing.sm) {
+                statusBadge(for: currentStatus)
+                    .transition(ModaMotion.transition(.opacity.combined(with: .scale(scale: 0.94)), reducedMotion: reducedMotion))
 
-                if status != .granted, let onAction {
+                if currentStatus == .needsRelaunch, let onRelaunch {
+                    Button(ModaPermissionsLocalization.localized("立即重新打开应用", in: locale), action: onRelaunch)
+                        .buttonStyle(ActionStyle(prominent: true, size: .small))
+                        .disabled(actionDisabled)
+                } else if currentStatus != .granted, currentStatus != .needsRelaunch, let onAction {
                     Button(resolvedActionTitle, action: onAction)
-                        .buttonStyle(ActionStyle(prominent: prominentAction))
+                        .buttonStyle(ActionStyle(prominent: prominentAction && currentStatus != .waitingForGrant, size: .small))
                         .disabled(actionDisabled)
                 }
-
-                if let onRefresh {
-                    IconAction(
-                        title: locale.string("重新检测", "Refresh"),
-                        symbol: "arrow.clockwise",
-                        action: onRefresh
-                    )
-                }
             }
+            .animation(ModaMotion.animation(ModaMotion.quick, reducedMotion: reducedMotion), value: currentStatus)
         }
     }
 
     @ViewBuilder
-    private var statusBadge: some View {
-        switch status {
+    private func statusBadge(for currentStatus: ModaPermissionStatus) -> some View {
+        switch currentStatus {
         case .granted:
             Label(resolvedStatusLabel, systemImage: "checkmark.circle.fill")
-                .font(.system(size: 13, weight: .medium))
+                .font(.system(size: 12.5, weight: .medium))
                 .foregroundStyle(ModaTheme.success)
+        case .waitingForGrant:
+            HStack(spacing: 6) {
+                ModaWaitingPulseDot()
+                Text(resolvedStatusLabel)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(ModaTheme.accentText)
+            }
+            .accessibilityElement(children: .combine)
+        case .needsRelaunch:
+            Label(resolvedStatusLabel, systemImage: "arrow.clockwise.circle.fill")
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(ModaTheme.warning)
         case .limited:
             Text(resolvedStatusLabel)
-                .font(.system(size: 13, weight: .medium))
+                .font(.system(size: 12.5, weight: .medium))
                 .foregroundStyle(ModaTheme.warning)
-        case .notGranted:
+        case .denied, .unknown:
             Text(resolvedStatusLabel)
-                .font(.system(size: 13))
-                .foregroundStyle(ModaTheme.quiet)
+                .font(.system(size: 12.5))
+                .foregroundStyle(ModaTheme.textSecondary)
         }
     }
 }
@@ -129,11 +177,14 @@ public struct ModaAccessGuideCard: View {
     public let steps: [String]
     public let statusMessage: String?
     public let isWarning: Bool
+    public let isWaiting: Bool
     public let primaryActionTitle: String?
     public let onPrimaryAction: (() -> Void)?
     public let secondaryActionTitle: String?
     public let onSecondaryAction: (() -> Void)?
     public let locale: ModaLocale
+
+    @ViewState private var stepsExpanded: Bool
 
     public init(
         title: String,
@@ -142,6 +193,8 @@ public struct ModaAccessGuideCard: View {
         steps: [String],
         statusMessage: String? = nil,
         isWarning: Bool = false,
+        isWaiting: Bool = false,
+        initiallyExpanded: Bool = false,
         primaryActionTitle: String? = nil,
         onPrimaryAction: (() -> Void)? = nil,
         secondaryActionTitle: String? = nil,
@@ -154,6 +207,8 @@ public struct ModaAccessGuideCard: View {
         self.steps = steps
         self.statusMessage = statusMessage
         self.isWarning = isWarning
+        self.isWaiting = isWaiting
+        self._stepsExpanded = ViewState(initialValue: initiallyExpanded)
         self.primaryActionTitle = primaryActionTitle
         self.onPrimaryAction = onPrimaryAction
         self.secondaryActionTitle = secondaryActionTitle
@@ -168,6 +223,8 @@ public struct ModaAccessGuideCard: View {
         summary: String? = nil,
         statusMessage: String? = nil,
         isWarning: Bool = false,
+        isWaiting: Bool = false,
+        initiallyExpanded: Bool = false,
         primaryActionTitle: String? = nil,
         onPrimaryAction: (() -> Void)? = nil,
         secondaryActionTitle: String? = nil,
@@ -175,8 +232,8 @@ public struct ModaAccessGuideCard: View {
         locale: ModaLocale = .shared
     ) {
         let resolvedTitle = access == .limited
-            ? locale.string("已授权部分 App", "Granted for Selected Apps")
-            : locale.string("需要系统授权", "System Permission Required")
+            ? ModaPermissionsLocalization.localized("已授权部分 App", in: locale)
+            : ModaPermissionsLocalization.localized("需要系统授权", in: locale)
         let resolvedSummary = summary ?? (
             pane == .protection
                 ? locale.string(
@@ -195,6 +252,8 @@ public struct ModaAccessGuideCard: View {
             steps: pane.steps(for: access, appName: appName, locale: locale),
             statusMessage: statusMessage,
             isWarning: isWarning,
+            isWaiting: isWaiting,
+            initiallyExpanded: initiallyExpanded,
             primaryActionTitle: primaryActionTitle,
             onPrimaryAction: onPrimaryAction,
             secondaryActionTitle: secondaryActionTitle,
@@ -204,78 +263,94 @@ public struct ModaAccessGuideCard: View {
     }
 
     public var body: some View {
-        ModaSettingsCard(paddingHorizontal: 16, paddingVertical: 14) {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 10) {
+        ModaSettingsCard(paddingHorizontal: 14, paddingVertical: 12) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .center, spacing: 10) {
                     Image(systemName: "lock.shield.fill")
-                        .font(.system(size: 20, weight: .medium))
-                        .foregroundStyle(ModaTheme.accent)
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(ModaTheme.accentText)
                         .accessibilityHidden(true)
-                    Text(title)
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(ModaTheme.ink)
-                        .accessibilityAddTraits(.isHeader)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(title)
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(ModaTheme.textPrimary)
+                            .accessibilityAddTraits(.isHeader)
+                        Text(summary)
+                            .font(ModaTypography.caption)
+                            .foregroundStyle(ModaTheme.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    Spacer(minLength: ModaSpacing.xs)
+
+                    if let onPrimaryAction {
+                        Button(
+                            primaryActionTitle ?? ModaPermissionsLocalization.localized("打开系统设置", in: locale),
+                            action: onPrimaryAction
+                        )
+                        .buttonStyle(ActionStyle(prominent: true, size: .small))
+                    }
                 }
 
-                Text(summary)
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(ModaTheme.quiet)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                Divider()
-
-                Label(pane.shortPath(in: locale), systemImage: "gearshape")
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(ModaTheme.ink)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                VStack(alignment: .leading, spacing: 8) {
-                    ForEach(Array(steps.enumerated()), id: \.offset) { index, step in
-                        HStack(alignment: .firstTextBaseline, spacing: 8) {
-                            Image(systemName: "\(index + 1).circle.fill")
-                                .font(.system(size: 13))
-                                .foregroundStyle(ModaTheme.accent)
-                                .accessibilityHidden(true)
-                            Text(step)
-                                .font(.system(size: 12.5))
-                                .foregroundStyle(ModaTheme.ink)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
+                if isWaiting {
+                    HStack(spacing: 6) {
+                        ModaWaitingPulseDot()
+                        Text(ModaPermissionsLocalization.localized("等待在系统设置中完成授权，授权后将自动生效…", in: locale))
+                            .font(ModaTypography.caption)
+                            .foregroundStyle(ModaTheme.accentText)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
 
                 if let statusMessage, !statusMessage.isEmpty {
-                    Text(statusMessage)
-                        .font(.system(size: 12))
-                        .foregroundStyle(isWarning ? ModaTheme.warning : ModaTheme.quiet)
-                        .fixedSize(horizontal: false, vertical: true)
+                    ModaInlineBanner(
+                        tone: isWarning ? .warning : .info,
+                        message: statusMessage,
+                        locale: locale
+                    )
                 }
 
-                if onSecondaryAction != nil || onPrimaryAction != nil {
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 10) { actionButtons }
-                        VStack(alignment: .trailing, spacing: 10) { actionButtons }
+                if !steps.isEmpty || (onSecondaryAction != nil && secondaryActionTitle != nil) {
+                    HStack(alignment: .top, spacing: ModaSpacing.sm) {
+                        if !steps.isEmpty {
+                            DisclosureGroup(isExpanded: $stepsExpanded) {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Label(pane.shortPath(in: locale), systemImage: "gearshape")
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .foregroundStyle(ModaTheme.textPrimary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                        .padding(.top, 4)
+
+                                    ForEach(Array(steps.enumerated()), id: \.offset) { index, step in
+                                        HStack(alignment: .firstTextBaseline, spacing: 7) {
+                                            Image(systemName: "\(index + 1).circle.fill")
+                                                .font(.system(size: 12))
+                                                .foregroundStyle(ModaTheme.accentText)
+                                                .accessibilityHidden(true)
+                                            Text(step)
+                                                .font(ModaTypography.caption)
+                                                .foregroundStyle(ModaTheme.textPrimary)
+                                                .fixedSize(horizontal: false, vertical: true)
+                                        }
+                                    }
+                                }
+                                .padding(.top, 2)
+                            } label: {
+                                Text(ModaPermissionsLocalization.localized("查看操作步骤", in: locale))
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(ModaTheme.textSecondary)
+                            }
+                        }
+
+                        if let onSecondaryAction, let secondaryActionTitle {
+                            Spacer(minLength: 0)
+                            Button(secondaryActionTitle, action: onSecondaryAction)
+                                .buttonStyle(ActionStyle(size: .small))
+                        }
                     }
-                    .padding(.top, 2)
                 }
             }
-        }
-    }
-
-    @ViewBuilder
-    private var actionButtons: some View {
-        if let onSecondaryAction, let secondaryActionTitle {
-            Button(secondaryActionTitle, action: onSecondaryAction)
-                .buttonStyle(ActionStyle())
-        }
-        Spacer(minLength: 0)
-        if let onPrimaryAction {
-            Button(
-                primaryActionTitle ?? locale.string("打开系统设置", "Open System Settings"),
-                systemImage: "arrow.up.forward",
-                action: onPrimaryAction
-            )
-            .buttonStyle(ActionStyle(prominent: true))
         }
     }
 }

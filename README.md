@@ -17,6 +17,7 @@ Shared SwiftUI design system, macOS app core, global hotkeys, system permissions
 | `ModaHotKey` | `ModaDesign`, `ModaAppCore` | Carbon global shortcut engine (`HotKeyCenter<Action>`), legacy-compatible `KeyCombo` JSON model, `CopySymbolicHotKeys` & editing-shortcut validation (`HotKeyValidationPolicy`), and `ShortcutRecorder` / `ModaHotKeyRow` |
 | `ModaPermissions` | `ModaDesign`, `ModaAppCore` | 3-state `AccessibilityAccess` with macOS 27.3 `dlsym` per-app trust & versioned `AccessPane`, `ScreenCaptureAccess`, `PostEventAccess` with fallback deep links, and `ModaPermissionRow` / `ModaAccessGuideCard` |
 | `ModaDiagnostics` | `ModaDesign`, `ModaAppCore` | Privacy-redacted ring & rolling JSONL logger (`DiagnosticRedactor`, `DiagnosticCenter`), `DiagnosticEnvironment`, extensible ZIP bundle export (`DiagnosticBundleExporter`), URL-length-protected issue reporting (`IssueReportBuilder`, `FeedbackConfig`), and `ModaDiagnosticsSection` / `ModaFeedbackView` |
+| `ModaHub` | `ModaAppCore` | Shared Moda Release Protocol v1 models, signed product index verification and caching, installed product discovery, Sparkle appcast compatibility mapping, and the process-safe update operation lock used by Hub and Sparkle |
 
 ## Usage
 
@@ -36,10 +37,35 @@ targets: [
             .product(name: "ModaHotKey", package: "ModaKit"),
             .product(name: "ModaPermissions", package: "ModaKit"),
             .product(name: "ModaDiagnostics", package: "ModaKit"),
+            .product(name: "ModaHub", package: "ModaKit"),
         ]
     ),
 ]
 ```
+
+### `ModaHub` shared SDK
+
+`ModaHub` carries the reusable boundary for the future standalone Moda Hub app. The `ProductDescriptor`,
+`Installation`, `ReleaseManifest`, `Artifact`, `UpdateOperation`, `HistoryEvent`, and
+`EntitlementSnapshot` models carry `schemaVersion` and use the Moda Release Protocol v1 policy.
+Same-major minor versions remain forward-compatible when new fields are additive. A new major version
+is rejected before it reaches the catalog.
+
+`ProductIndexStore` accepts an injected `ProductIndexSource`, verifies the Ed25519 signature against an
+explicit trusted-key set, writes only verified envelopes to `ProductIndexCache`, and verifies the cache
+again during offline fallback. A refreshed signed index can add products to the catalog without a Hub
+binary update. `InstalledProductDiscoverer` resolves identity from `CFBundleIdentifier` and retains the
+application path, version, build, architecture, code-signature status, and notarization status. The
+current product state can therefore be represented explicitly as `arm64`, `selfSigned`, and
+`notNotarized`.
+
+The existing Sparkle appcast remains an update transport. `SparkleAppcastManifestAdapter` exposes a
+compatibility mapping into a partial `ReleaseManifest` and does not treat an appcast as the complete
+Moda Release Protocol document. `ModaUpdateOperationLock` provides a shared process-safe lock and a
+unique `updateOwner` for future Hub installation orchestration.
+
+The Moda Hub application shell, catalog UI, final logo, and App icon belong in the independent
+`modahub` repository. This package deliberately contains no Hub application target or release assets.
 
 ### `ModaHotKey`
 

@@ -147,11 +147,14 @@ struct ModaDesignTests {
         let selBgDarkHC = composite(selFillDarkHC, over: darkSidebarTypical)
         #expect(contrastRatio((selTextDarkHC.r, selTextDarkHC.g, selTextDarkHC.b), selBgDarkHC) >= 7.0)
 
-        // Light mode: selected sidebar text over light sidebar + selectedFill
+        // Light mode: selected sidebar text over light sidebar + selectedFill, plus ModaUpdatePill hover overlay
         let selFillLight = try resolvedSRGB(ModaTheme.nsSelectedFill, in: .aqua, highContrast: false)
         let selTextLight = try resolvedSRGB(ModaTheme.nsSelectedText, in: .aqua, highContrast: false)
+        let accentFillLight = try resolvedSRGB(ModaTheme.nsAccentFill, in: .aqua, highContrast: false)
         let selBgLight = composite(selFillLight, over: lightSidebar)
         #expect(contrastRatio((selTextLight.r, selTextLight.g, selTextLight.b), selBgLight) >= 4.5)
+        let pillHoverBgLight = composite((accentFillLight.r, accentFillLight.g, accentFillLight.b, 0.04), over: selBgLight)
+        #expect(contrastRatio((selTextLight.r, selTextLight.g, selTextLight.b), pillHoverBgLight) >= 4.5)
 
         // Prominent buttons: white text on accentFill must meet WCAG AA across all 4 appearance states
         for (appearance, hc) in [
@@ -163,6 +166,54 @@ struct ModaDesignTests {
             let fill = try resolvedSRGB(ModaTheme.nsAccentFill, in: appearance, highContrast: hc)
             #expect(contrastRatio(white, (fill.r, fill.g, fill.b)) >= 4.5)
         }
+    }
+
+    @Test("ModaTheme.appearanceTraits resolves Light, Dark, VibrantDark, and High Contrast without override")
+    func appearanceTraitsWithoutOverride() throws {
+        ModaTheme.highContrastOverride.withLock { $0 = nil }
+        let systemHC = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+
+        let aqua = try #require(NSAppearance(named: .aqua))
+        let darkAqua = try #require(NSAppearance(named: .darkAqua))
+        let vibrantDark = try #require(NSAppearance(named: .vibrantDark))
+
+        let aquaTraits = ModaTheme.appearanceTraits(aqua)
+        #expect(!aquaTraits.isDark)
+        #expect(aquaTraits.isHighContrast == systemHC)
+
+        let darkTraits = ModaTheme.appearanceTraits(darkAqua)
+        #expect(darkTraits.isDark)
+        #expect(darkTraits.isHighContrast == systemHC)
+
+        let vibrantDarkTraits = ModaTheme.appearanceTraits(vibrantDark)
+        #expect(vibrantDarkTraits.isDark)
+        #expect(vibrantDarkTraits.isHighContrast == systemHC)
+
+        // When Increase Contrast is enabled at the workspace level, both Aqua and DarkAqua resolve high contrast.
+        let systemHCAqua = ModaTheme.appearanceTraits(aqua, systemIncreaseContrast: true)
+        #expect(!systemHCAqua.isDark)
+        #expect(systemHCAqua.isHighContrast)
+
+        let systemHCDark = ModaTheme.appearanceTraits(darkAqua, systemIncreaseContrast: true)
+        #expect(systemHCDark.isDark)
+        #expect(systemHCDark.isHighContrast)
+
+        // Explicit Accessibility / HighContrast appearance names resolve high contrast even when systemIncreaseContrast is false.
+        let namedHCAqua = ModaTheme.appearanceTraits(
+            name: .accessibilityHighContrastAqua,
+            bestDarkMatch: .aqua,
+            systemIncreaseContrast: false
+        )
+        #expect(!namedHCAqua.isDark)
+        #expect(namedHCAqua.isHighContrast)
+
+        let namedHCDark = ModaTheme.appearanceTraits(
+            name: .accessibilityHighContrastDarkAqua,
+            bestDarkMatch: .darkAqua,
+            systemIncreaseContrast: false
+        )
+        #expect(namedHCDark.isDark)
+        #expect(namedHCDark.isHighContrast)
     }
 
     @Test("Design tokens and motion helpers meet specifications")

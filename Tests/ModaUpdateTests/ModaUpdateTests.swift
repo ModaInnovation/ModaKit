@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import ModaAppCore
 import Sparkle
@@ -236,7 +237,7 @@ struct ModaUpdateTests {
         _ = bannerReady.body
     }
 
-    @Test("UpdateCenter prepareForRelaunch releases locks and successor reopens after update within TTL")
+    @Test("UpdateCenter defers lock release and relaunch markers until willTerminate, cleans up on cancel, and reopens successor within TTL")
     @MainActor
     func updateRelaunchHandoffAndAutoReopen() throws {
         let suiteName = "ModaUpdateRelaunch.\(UUID().uuidString)"
@@ -246,38 +247,61 @@ struct ModaUpdateTests {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ModaUpdateLock-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
+        defer { AppLaunch.releaseAllLocks() }
         let lockURL = dir.appendingPathComponent("instance.lock")
 
         #expect(AppLaunch.interactive.claimInstance(at: lockURL) {})
 
         let t0 = Date(timeIntervalSince1970: 1_700_000_000)
-        let oldCenter = UpdateCenter(bundle: .main, defaults: defaults)
-        var oldEvents: [UpdateEvent] = []
-        oldCenter.onEvent = { oldEvents.append($0) }
+        let customCenter = NotificationCenter()
+        let oldCenter = UpdateCenter(bundle: .main, defaults: defaults, notificationCenter: customCenter)
 
-        oldCenter.prepareForRelaunch(now: t0)
-        #expect(oldEvents.contains(.willRelaunch))
+        // 1. prepareForRelaunch() alone must NOT release locks or write markers before termination is confirmed.
+        oldCenter.prepareForRelaunch()
+        #expect(oldCenter.isRelaunchPending)
+        #expect(!AppLaunch.hasPendingRelaunch(defaults: defaults, now: t0))
+        #expect(defaults.object(forKey: UpdateCenter.pendingUpdateRelaunchTimestampKey) == nil)
+        #expect(AppLaunch.background.acquireLock(at: lockURL) {} == nil)
+
+        // 2. If termination is cancelled/dismissed, pending state clears with zero stale markers and lock stays held.
+        oldCenter.dismissUpdateInstallation()
+        #expect(!oldCenter.isRelaunchPending)
+        #expect(!AppLaunch.hasPendingRelaunch(defaults: defaults, now: t0))
+        #expect(defaults.object(forKey: UpdateCenter.pendingUpdateRelaunchTimestampKey) == nil)
+        #expect(AppLaunch.background.acquireLock(at: lockURL) {} == nil)
+
+        // 3. When termination IS confirmed via willTerminateNotification, markers are persisted and locks are released.
+        oldCenter.prepareForRelaunch()
+        oldCenter.commitPendingRelaunchOnTerminate(now: t0)
+        NotificationCenter.default.post(name: NSApplication.willTerminateNotification, object: nil)
+        #expect(!oldCenter.isRelaunchPending)
         #expect(AppLaunch.hasPendingRelaunch(defaults: defaults, now: t0.addingTimeInterval(2)))
 
-        // Lock must already be released before Sparkle terminates the old process.
         let successorFD = AppLaunch.interactive.acquireLock(at: lockURL) {
-            Issue.record("Lock should be released during prepareForRelaunch")
+            Issue.record("Lock should be released when willTerminateNotification fires")
         }
         #expect(successorFD != nil)
         if let successorFD { AppLaunch.releaseLock(successorFD) }
 
-        // Successor instance detects relaunch, records event, and triggers reopen callback.
-        let newCenter = UpdateCenter(bundle: .main, defaults: defaults)
-        var newEvents: [UpdateEvent] = []
+        // 4. Successor instance detects relaunch, posts notification, and triggers reopen callback.
+        let newCenter = UpdateCenter(bundle: .main, defaults: defaults, notificationCenter: customCenter)
         var reopenedCount = 0
-        newCenter.onEvent = { newEvents.append($0) }
+        var receivedNotification = false
+        let notifToken = NotificationCenter.default.addObserver(
+            forName: UpdateCenter.didRelaunchAfterUpdateNotification,
+            object: newCenter,
+            queue: nil
+        ) { _ in
+            receivedNotification = true
+        }
+        defer { NotificationCenter.default.removeObserver(notifToken) }
         newCenter.reopenAfterUpdateExecutor = { reopenedCount += 1 }
 
         let handled = newCenter.handlePendingUpdateRelaunchIfNeeded(now: t0.addingTimeInterval(3), scheduleReopen: false)
         #expect(handled)
+        #expect(receivedNotification)
         #expect(newCenter.didRelaunchAfterUpdate)
         #expect(newCenter.relaunchedFromVersion == oldCenter.version)
-        #expect(newEvents.contains(.relaunchedAfterUpdate))
 
         newCenter.performPostUpdateReopen()
         #expect(reopenedCount == 1)
@@ -289,15 +313,85 @@ struct ModaUpdateTests {
         #expect(customCallbackCount == 1)
         #expect(reopenedCount == 1)
 
-        // Expired marker must not trigger post-update reopen.
-        oldCenter.prepareForRelaunch(now: t0)
-        let staleCenter = UpdateCenter(bundle: .main, defaults: defaults)
+        // 5. Expired marker must not trigger post-update reopen.
+        oldCenter.prepareForRelaunch()
+        oldCenter.commitPendingRelaunchOnTerminate(now: t0)
+        let staleCenter = UpdateCenter(bundle: .main, defaults: defaults, notificationCenter: customCenter)
         let staleHandled = staleCenter.handlePendingUpdateRelaunchIfNeeded(
             now: t0.addingTimeInterval(UpdateCenter.defaultUpdateRelaunchTTL + 10),
             scheduleReopen: false
         )
         #expect(!staleHandled)
         #expect(!staleCenter.didRelaunchAfterUpdate)
+    }
+
+    @Test("UpdateCenter.retryTermination retries Sparkle quit event and respects updateBlocker")
+    @MainActor
+    func retryTerminationFlow() {
+        let suiteName = "ModaUpdateRetryTerm.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let center = UpdateCenter(bundle: .main, defaults: defaults)
+        var retryCalls = 0
+        var events: [UpdateEvent] = []
+        center.onEvent = { events.append($0) }
+
+        center.showInstallingUpdate(withApplicationTerminated: false) {
+            retryCalls += 1
+        }
+        #expect(center.phase == .installing)
+        #expect(center.canRetryTermination)
+
+        // Blocker prevents retry until cleared.
+        center.updateBlocker = { "Exporting recording" }
+        center.retryTermination()
+        #expect(retryCalls == 0)
+        #expect(center.blocker == "Exporting recording")
+        #expect(events.contains(.blocked("Exporting recording")))
+
+        // Clearing blocker lets retryTermination invoke Sparkle's closure.
+        center.updateBlocker = nil
+        center.retryTermination()
+        #expect(retryCalls == 1)
+        #expect(center.blocker == nil)
+
+        // Dismiss clears retry capability cleanly.
+        center.dismissUpdateInstallation()
+        #expect(!center.canRetryTermination)
+        center.retryTermination()
+        #expect(retryCalls == 1)
+    }
+
+    @Test("UpdateCenter.hasVisibleInteractiveWindow counts coordinator and interactive key windows while ignoring statusBar overlays")
+    @MainActor
+    func postUpdateInteractiveWindowDetection() {
+        let normalWindow = NSWindow(
+            contentRect: CGRect(x: 0, y: 0, width: 300, height: 200),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        normalWindow.isReleasedWhenClosed = false
+
+        // Hidden window + 0 coordinator count -> false
+        #expect(!UpdateCenter.hasVisibleInteractiveWindow(windows: [normalWindow], activeCoordinatorCount: 0))
+
+        // Active coordinator count -> true even without visible NSWindow
+        #expect(UpdateCenter.hasVisibleInteractiveWindow(windows: [], activeCoordinatorCount: 1))
+
+        // Non-keyable statusBar panel -> false even if shown
+        let nonKeyPanel = NSPanel(
+            contentRect: CGRect(x: 0, y: 0, width: 120, height: 40),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        nonKeyPanel.level = .statusBar
+        nonKeyPanel.isReleasedWhenClosed = false
+        nonKeyPanel.orderFront(nil)
+        defer { nonKeyPanel.orderOut(nil) }
+        #expect(!UpdateCenter.hasVisibleInteractiveWindow(windows: [nonKeyPanel], activeCoordinatorCount: 0))
     }
 
     @Test("Already-staged update enters .ready directly and updaterShouldRelaunchApplication never suppresses relaunch")

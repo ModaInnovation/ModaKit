@@ -59,6 +59,7 @@ public enum AppLaunch: Equatable, Sendable {
     @MainActor
     public func claimInstance(
         bundleIdentifier: String? = Bundle.main.bundleIdentifier,
+        defaults: UserDefaults = .standard,
         onReopenFailure: ((Error) -> Void)? = nil
     ) -> Bool {
         guard let id = bundleIdentifier,
@@ -68,52 +69,100 @@ public enum AppLaunch: Equatable, Sendable {
         let directory = caches.appendingPathComponent(id, isDirectory: true)
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let lockURL = directory.appendingPathComponent("instance.lock")
+        return claimInstance(
+            at: lockURL,
+            bundleIdentifier: id,
+            defaults: defaults,
+            runningCopiesProvider: { Self.runningCopies(bundleIdentifier: $0) },
+            reopenCopy: { bundleID, failure in
+                self.reopenRunningCopy(bundleIdentifier: bundleID, onFailure: failure)
+            },
+            retryTimeout: Self.defaultRelaunchLockRetryTimeout,
+            retryInterval: Self.defaultRelaunchLockRetryInterval,
+            onReopenFailure: onReopenFailure
+        )
+    }
 
+    @MainActor
+    internal func claimInstance(
+        at lockURL: URL,
+        bundleIdentifier id: String,
+        defaults: UserDefaults,
+        runningCopiesProvider: (String) -> [NSRunningApplication],
+        reopenCopy: (String, ((Error) -> Void)?) -> Void,
+        retryTimeout: TimeInterval,
+        retryInterval: TimeInterval,
+        onReopenFailure: ((Error) -> Void)?
+    ) -> Bool {
         if let immediateFD = tryOpenExclusiveLock(at: lockURL) {
-            _ = Self.consumePendingRelaunch()
+            _ = Self.consumePendingRelaunch(defaults: defaults)
             recordHeldLock(immediateFD)
             return true
         }
 
-        let isRelaunching = Self.consumePendingRelaunch()
-        let liveCopies = Self.runningCopies(bundleIdentifier: id)
+        let isRelaunching = Self.consumePendingRelaunch(defaults: defaults)
+        let liveCopies = runningCopiesProvider(id)
         if isRelaunching || liveCopies.isEmpty {
-            if let retriedFD = acquireLock(
-                at: lockURL,
-                retryTimeout: Self.defaultRelaunchLockRetryTimeout,
-                retryInterval: Self.defaultRelaunchLockRetryInterval,
-                reopen: {}
-            ) {
+            let retriedFD = withoutActuallyEscaping(runningCopiesProvider) { copiesProvider in
+                acquireLock(
+                    at: lockURL,
+                    retryTimeout: retryTimeout,
+                    retryInterval: retryInterval,
+                    shouldContinueRetrying: { isRelaunching || copiesProvider(id).isEmpty },
+                    reopen: {}
+                )
+            }
+            if let retriedFD {
                 recordHeldLock(retriedFD)
                 return true
             }
             if self == .interactive {
-                reopenRunningCopy(bundleIdentifier: id, onFailure: onReopenFailure)
+                reopenCopy(id, onReopenFailure)
             }
             return false
         }
 
-        var reopenFailed = false
+        var deferredReopenError: Error?
         if self == .interactive {
-            reopenRunningCopy(bundleIdentifier: id) { error in
-                reopenFailed = true
-                onReopenFailure?(error)
+            reopenCopy(id) { error in
+                deferredReopenError = error
             }
         }
 
-        // If the existing instance exited while we were trying to forward reopen (for example,
-        // during an update relaunch from an older build that did not set the relaunch marker),
-        // retry claiming the lock instead of silently exiting.
-        if reopenFailed || Self.runningCopies(bundleIdentifier: id).isEmpty {
-            if let retriedFD = acquireLock(
-                at: lockURL,
-                retryTimeout: Self.defaultRelaunchLockRetryTimeout,
-                retryInterval: Self.defaultRelaunchLockRetryInterval,
-                reopen: {}
-            ) {
+        // Only retry claiming the lock when the existing copy has exited (or the AppleEvent failed
+        // with procNotFound / -600). Never stall the main thread for 3s when a healthy peer merely
+        // timed out or rejected the AppleEvent.
+        let peerNotFound = Self.isProcessNotFoundError(deferredReopenError)
+        let shouldRetry = peerNotFound || runningCopiesProvider(id).isEmpty
+        if shouldRetry {
+            let retriedFD = withoutActuallyEscaping(runningCopiesProvider) { copiesProvider in
+                acquireLock(
+                    at: lockURL,
+                    retryTimeout: retryTimeout,
+                    retryInterval: retryInterval,
+                    shouldContinueRetrying: { peerNotFound || copiesProvider(id).isEmpty },
+                    reopen: {}
+                )
+            }
+            if let retriedFD {
                 recordHeldLock(retriedFD)
                 return true
             }
+        }
+
+        if let deferredReopenError {
+            onReopenFailure?(deferredReopenError)
+        }
+        return false
+    }
+
+    internal static func isProcessNotFoundError(_ error: Error?) -> Bool {
+        guard let nsError = error as NSError? else { return false }
+        if nsError.code == Int(procNotFound) {
+            return true
+        }
+        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? NSError {
+            return underlying.code == Int(procNotFound)
         }
         return false
     }
@@ -179,7 +228,26 @@ public enum AppLaunch: Equatable, Sendable {
 
     private func recordHeldLock(_ descriptor: Int32) {
         if descriptor >= 0 {
+            Self.installWillTerminateObserverIfNeeded()
             Self.heldLocks.withLock { $0.append(descriptor) }
+        }
+    }
+
+    private static let willTerminateObserverInstalled = OSAllocatedUnfairLock(initialState: false)
+
+    private static func installWillTerminateObserverIfNeeded() {
+        let shouldInstall = willTerminateObserverInstalled.withLock { installed -> Bool in
+            if installed { return false }
+            installed = true
+            return true
+        }
+        guard shouldInstall else { return }
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification,
+            object: nil,
+            queue: nil
+        ) { _ in
+            AppLaunch.releaseAllLocks()
         }
     }
 

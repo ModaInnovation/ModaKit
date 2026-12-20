@@ -62,15 +62,30 @@ public enum ModaTheme {
 
     internal static let highContrastOverride = OSAllocatedUnfairLock<Bool?>(initialState: nil)
 
-    internal static func appearanceTraits(_ appearance: NSAppearance) -> (isDark: Bool, isHighContrast: Bool) {
-        let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            || appearance.name.rawValue.localizedCaseInsensitiveContains("Dark")
+    internal static func appearanceTraits(
+        _ appearance: NSAppearance,
+        systemIncreaseContrast: Bool = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+    ) -> (isDark: Bool, isHighContrast: Bool) {
+        appearanceTraits(
+            name: appearance.name,
+            bestDarkMatch: appearance.bestMatch(from: [.darkAqua, .aqua]),
+            systemIncreaseContrast: systemIncreaseContrast
+        )
+    }
+
+    internal static func appearanceTraits(
+        name: NSAppearance.Name,
+        bestDarkMatch: NSAppearance.Name?,
+        systemIncreaseContrast: Bool
+    ) -> (isDark: Bool, isHighContrast: Bool) {
+        let isDark = bestDarkMatch == .darkAqua
+            || name.rawValue.localizedCaseInsensitiveContains("Dark")
         let override = highContrastOverride.withLock { $0 }
         let isHighContrast = override
-            ?? (highContrastAppearances.contains(appearance.name)
-                || appearance.name.rawValue.localizedCaseInsensitiveContains("Accessibility")
-                || appearance.name.rawValue.localizedCaseInsensitiveContains("HighContrast")
-                || NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast)
+            ?? (highContrastAppearances.contains(name)
+                || name.rawValue.localizedCaseInsensitiveContains("Accessibility")
+                || name.rawValue.localizedCaseInsensitiveContains("HighContrast")
+                || systemIncreaseContrast)
         return (isDark, isHighContrast)
     }
 

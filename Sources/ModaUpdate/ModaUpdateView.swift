@@ -225,8 +225,17 @@ public struct ModaUpdateView: View {
                 .buttonStyle(ActionStyle())
             Button(ModaUpdateLocalization.localized("安装并重启", in: locale), action: center.install)
                 .buttonStyle(ActionStyle(prominent: true))
-        case .extracting, .installing:
+        case .extracting:
             if center.progress == nil {
+                ProgressView().controlSize(.small)
+            }
+        case .installing:
+            if center.canRetryTermination {
+                Button(ModaUpdateLocalization.localized("稍后", in: locale), action: center.cancel)
+                    .buttonStyle(ActionStyle())
+                Button(ModaUpdateLocalization.localized("重试重启", in: locale), action: center.retryTermination)
+                    .buttonStyle(ActionStyle(prominent: true))
+            } else if center.progress == nil {
                 ProgressView().controlSize(.small)
             }
         case .failed:
@@ -315,7 +324,7 @@ public struct ModaUpdatePill: View {
                 .background(ModaTheme.selectedFill, in: shape)
                 .overlay(
                     shape
-                        .fill(hovered ? ModaTheme.accentFill.opacity(0.08) : .clear)
+                        .fill(hovered ? ModaTheme.accentFill.opacity(0.04) : .clear)
                         .allowsHitTesting(false)
                 )
                 .overlay(shape.strokeBorder(ModaTheme.selectedBorder, lineWidth: 0.75))

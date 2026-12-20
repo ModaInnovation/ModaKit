@@ -356,7 +356,7 @@ private struct ModaSettingsNavRow<ID: Hashable>: View {
                 Spacer(minLength: 4)
                 if item.hasBadge {
                     Circle()
-                        .fill(selected ? ModaTheme.accentText : ModaTheme.accentFill)
+                        .fill(selected ? ModaTheme.accentText : ModaTheme.accent)
                         .frame(width: 6, height: 6)
                         .accessibilityHidden(true)
                 }

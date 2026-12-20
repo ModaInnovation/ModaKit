@@ -417,11 +417,78 @@ public final class PermissionMonitor {
         return relaunchHandler()
     }
 
+    private struct PendingRelaunchRequest {
+        let center: NotificationCenter
+        let token: NSObjectProtocol
+        let defaults: UserDefaults
+        let bundleURL: URL
+        let currentPID: pid_t
+        let spawnRelaunchScript: (URL, pid_t) -> Bool
+    }
+
+    private static var pendingRelaunchRequest: PendingRelaunchRequest?
+
     public static func defaultRelaunchApplication(
         bundleURL: URL = Bundle.main.bundleURL,
         currentPID: pid_t = ProcessInfo.processInfo.processIdentifier
     ) -> Bool {
+        defaultRelaunchApplication(
+            bundleURL: bundleURL,
+            currentPID: currentPID,
+            notificationCenter: .default,
+            defaults: .standard,
+            spawnRelaunchScript: { url, pid in
+                spawnRelaunchProcess(bundleURL: url, currentPID: pid)
+            },
+            requestTerminate: {
+                NSApp?.terminate(nil)
+            }
+        )
+    }
+
+    internal static func defaultRelaunchApplication(
+        bundleURL: URL,
+        currentPID: pid_t,
+        notificationCenter: NotificationCenter,
+        defaults: UserDefaults,
+        spawnRelaunchScript: @escaping (URL, pid_t) -> Bool,
+        requestTerminate: () -> Void
+    ) -> Bool {
         guard bundleURL.pathExtension == "app" else { return false }
+        clearPendingRelaunchObserver()
+
+        let token = notificationCenter.addObserver(
+            forName: NSApplication.willTerminateNotification,
+            object: nil,
+            queue: nil
+        ) { _ in
+            MainActor.assumeIsolated {
+                guard let request = pendingRelaunchRequest else { return }
+                clearPendingRelaunchObserver()
+                AppLaunch.markPendingRelaunch(defaults: request.defaults)
+                _ = request.spawnRelaunchScript(request.bundleURL, request.currentPID)
+            }
+        }
+        pendingRelaunchRequest = PendingRelaunchRequest(
+            center: notificationCenter,
+            token: token,
+            defaults: defaults,
+            bundleURL: bundleURL,
+            currentPID: currentPID,
+            spawnRelaunchScript: spawnRelaunchScript
+        )
+        requestTerminate()
+        return true
+    }
+
+    internal static func clearPendingRelaunchObserver() {
+        if let existing = pendingRelaunchRequest {
+            existing.center.removeObserver(existing.token)
+            pendingRelaunchRequest = nil
+        }
+    }
+
+    private static func spawnRelaunchProcess(bundleURL: URL, currentPID: pid_t) -> Bool {
         let script = """
         i=0
         while kill -0 "$2" 2>/dev/null; do
@@ -438,9 +505,6 @@ public final class PermissionMonitor {
         process.standardError = FileHandle.nullDevice
         do {
             try process.run()
-            AppLaunch.markPendingRelaunch()
-            AppLaunch.releaseAllLocks()
-            NSApp?.terminate(nil)
             return true
         } catch {
             return false

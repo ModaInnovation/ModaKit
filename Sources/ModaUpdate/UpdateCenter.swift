@@ -15,8 +15,6 @@ public enum UpdateEvent: Equatable, Sendable {
     case readyToInstall
     case blocked(String)
     case installing
-    case willRelaunch
-    case relaunchedAfterUpdate
     case installed
     case error(String)
 }
@@ -43,16 +41,33 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
     internal static let pendingUpdateRelaunchVersionKey = "ModaKit.UpdateCenter.pendingRelaunchVersion"
     public static let defaultUpdateRelaunchTTL: TimeInterval = 120
 
+    private final class TerminateObserverBox {
+        let notificationCenter: NotificationCenter
+        var observer: NSObjectProtocol?
+
+        init(notificationCenter: NotificationCenter) {
+            self.notificationCenter = notificationCenter
+        }
+
+        deinit {
+            if let observer {
+                notificationCenter.removeObserver(observer)
+            }
+        }
+    }
+
     private let bundle: Bundle
     private let defaults: UserDefaults
+    private let terminateObserverBox: TerminateObserverBox
     private var updater: SPUUpdater?
     private var cancellation: (() -> Void)?
     private var choice: ((SPUUserUpdateChoice) -> Void)?
-    private var retryTermination: (() -> Void)?
+    private var retryTerminationHandler: (() -> Void)?
     private var expected: UInt64 = 0
     private var received: UInt64 = 0
     private var pendingVersion: String?
     private var hasCheckedPendingRelaunch = false
+    internal private(set) var isRelaunchPending = false
     internal private(set) var autoInstallAfterManualClick = false
     internal var reopenAfterUpdateExecutor: (() -> Void)?
 
@@ -61,16 +76,20 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
     public var onEvent: ((UpdateEvent) -> Void)? = nil
     /// When `true` (default), automatically reopens the app's main/settings window via
     /// `NSApplicationDelegate.applicationShouldHandleReopen(_:hasVisibleWindows:)` after a
-    /// Sparkle update relaunch if no regular window is already visible (critical for `.accessory` menu bar apps).
+    /// Sparkle update relaunch if no interactive window is already visible (critical for `.accessory` menu bar apps).
+    /// Apps with incomplete onboarding or custom post-update flows should set this to `false` or
+    /// assign `onRelaunchedAfterUpdate` before calling `start()`.
     public var reopenWindowAfterUpdate: Bool = true
     /// Optional custom callback invoked on the main actor when this launch immediately follows
-    /// a Sparkle update relaunch. Overrides the default `applicationShouldHandleReopen` dispatch.
+    /// a Sparkle update relaunch. Overrides the default `applicationShouldHandleReopen` dispatch;
+    /// configure before calling `start()` if you want custom post-update or onboarding routing.
     public var onRelaunchedAfterUpdate: (() -> Void)? = nil
 
     @Published public private(set) var phase: Phase = .idle
     @Published public private(set) var progress: Double?
     @Published public private(set) var blocker: String?
     @Published public private(set) var canCheck = false
+    @Published public private(set) var canRetryTermination = false
     @Published public private(set) var lastCheck: Date?
     @Published public private(set) var automatic: Bool
     @Published public private(set) var releaseNotesHTML: String?
@@ -106,14 +125,25 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
     public init(
         bundle: Bundle = .main,
         defaultAutomaticChecks: Bool = true,
-        defaults: UserDefaults = .standard
+        defaults: UserDefaults = .standard,
+        notificationCenter: NotificationCenter = .default
     ) {
         ModaUpdateLocalization.register()
         self.bundle = bundle
         self.defaultAutomaticChecks = defaultAutomaticChecks
         self.defaults = defaults
+        self.terminateObserverBox = TerminateObserverBox(notificationCenter: notificationCenter)
         self.automatic = defaultAutomaticChecks
         super.init()
+        self.terminateObserverBox.observer = notificationCenter.addObserver(
+            forName: NSApplication.willTerminateNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.commitPendingRelaunchOnTerminate()
+            }
+        }
     }
 
     public func start() {
@@ -174,6 +204,19 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
         install()
     }
 
+    /// Retries sending Sparkle's quit event when application termination was delayed or cancelled
+    /// during `.installing`. Respects `updateBlocker` before retrying.
+    public func retryTermination() {
+        guard let handler = retryTerminationHandler else { return }
+        if let reason = updateBlocker?() {
+            blocker = reason
+            onEvent?(.blocked(reason))
+            return
+        }
+        blocker = nil
+        handler()
+    }
+
     public func cancel() {
         let cancelAction = cancellation
         let reply = choice
@@ -195,12 +238,32 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
         prepareForRelaunch()
     }
 
-    internal func prepareForRelaunch(now: Date = Date()) {
+    internal func prepareForRelaunch() {
+        // Defer lock release and relaunch markers until NSApplication.willTerminateNotification
+        // confirms irreversible termination; if applicationShouldTerminate cancels exit, the
+        // running process keeps its single-instance lock and leaves no stale relaunch markers.
+        isRelaunchPending = true
+    }
+
+    internal func commitPendingRelaunchOnTerminate(now: Date = Date()) {
+        guard isRelaunchPending else { return }
+        isRelaunchPending = false
         AppLaunch.markPendingRelaunch(defaults: defaults, now: now)
-        AppLaunch.releaseAllLocks()
         defaults.set(now.timeIntervalSince1970, forKey: Self.pendingUpdateRelaunchTimestampKey)
         defaults.set(version, forKey: Self.pendingUpdateRelaunchVersionKey)
-        onEvent?(.willRelaunch)
+    }
+
+    private func clearPendingRelaunchState() {
+        isRelaunchPending = false
+        if defaults.object(forKey: Self.pendingUpdateRelaunchTimestampKey) != nil {
+            defaults.removeObject(forKey: Self.pendingUpdateRelaunchTimestampKey)
+        }
+        if defaults.object(forKey: Self.pendingUpdateRelaunchVersionKey) != nil {
+            defaults.removeObject(forKey: Self.pendingUpdateRelaunchVersionKey)
+        }
+        if defaults.object(forKey: AppLaunch.pendingRelaunchTimestampKey) != nil {
+            defaults.removeObject(forKey: AppLaunch.pendingRelaunchTimestampKey)
+        }
     }
 
     @discardableResult
@@ -226,7 +289,6 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
 
         didRelaunchAfterUpdate = true
         relaunchedFromVersion = previousVersion
-        onEvent?(.relaunchedAfterUpdate)
         NotificationCenter.default.post(name: Self.didRelaunchAfterUpdateNotification, object: self)
 
         if scheduleReopen {
@@ -235,6 +297,22 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
             }
         }
         return true
+    }
+
+    internal static func hasVisibleInteractiveWindow(
+        windows: [NSWindow],
+        activeCoordinatorCount: Int
+    ) -> Bool {
+        if activeCoordinatorCount > 0 {
+            return true
+        }
+        let interactiveLevels: Set<NSWindow.Level> = [.normal, .floating, .modalPanel]
+        return windows.contains { window in
+            window.isVisible
+                && !window.isMiniaturized
+                && interactiveLevels.contains(window.level)
+                && window.canBecomeKey
+        }
     }
 
     internal func performPostUpdateReopen() {
@@ -248,13 +326,19 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
             return
         }
         guard let app = NSApp else { return }
-        let hasVisibleNormalWindow = app.windows.contains { window in
-            window.isVisible && !window.isMiniaturized && window.level == .normal && window.canBecomeMain
+        let hasVisibleWindow = Self.hasVisibleInteractiveWindow(
+            windows: app.windows,
+            activeCoordinatorCount: WindowActivationCoordinator.shared.activeWindowCount
+        )
+        let shouldActivate: Bool
+        if hasVisibleWindow {
+            shouldActivate = true
+        } else {
+            shouldActivate = app.delegate?.applicationShouldHandleReopen?(app, hasVisibleWindows: false) ?? false
         }
-        if !hasVisibleNormalWindow {
-            _ = app.delegate?.applicationShouldHandleReopen?(app, hasVisibleWindows: false)
+        if shouldActivate {
+            app.activate(ignoringOtherApps: true)
         }
-        app.activate(ignoringOtherApps: true)
     }
 
     // MARK: - SPUUserDriver
@@ -348,6 +432,9 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
     public func showUpdateNotFoundWithError(_ error: Error, acknowledgement: @escaping () -> Void) {
         cancellation = nil
         choice = nil
+        retryTerminationHandler = nil
+        canRetryTermination = false
+        isRelaunchPending = false
         autoInstallAfterManualClick = false
         pendingVersion = nil
         releaseNotesHTML = nil
@@ -369,7 +456,10 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
     public func showUpdaterError(_ error: Error, acknowledgement: @escaping () -> Void) {
         cancellation = nil
         choice = nil
+        retryTerminationHandler = nil
+        canRetryTermination = false
         autoInstallAfterManualClick = false
+        clearPendingRelaunchState()
         let message = error.localizedDescription
         phase = .failed(message)
         onEvent?(.error(message))
@@ -425,13 +515,16 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
         withApplicationTerminated terminated: Bool,
         retryTerminatingApplication: @escaping () -> Void
     ) {
-        retryTermination = terminated ? nil : retryTerminatingApplication
+        retryTerminationHandler = terminated ? nil : retryTerminatingApplication
+        canRetryTermination = !terminated
         phase = .installing
     }
 
     public func showUpdateInstalledAndRelaunched(_ relaunched: Bool, acknowledgement: @escaping () -> Void) {
         autoInstallAfterManualClick = false
-        retryTermination = nil
+        retryTerminationHandler = nil
+        canRetryTermination = false
+        isRelaunchPending = false
         pendingVersion = nil
         releaseNotesHTML = nil
         releaseNotesSummary = nil
@@ -443,10 +536,12 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
     public func dismissUpdateInstallation() {
         choice = nil
         cancellation = nil
-        retryTermination = nil
+        retryTerminationHandler = nil
+        canRetryTermination = false
         progress = nil
         blocker = nil
         autoInstallAfterManualClick = false
+        clearPendingRelaunchState()
         switch phase {
         case .current, .failed, .installed:
             break

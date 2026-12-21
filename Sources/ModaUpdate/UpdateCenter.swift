@@ -70,10 +70,17 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
     internal private(set) var isRelaunchPending = false
     internal private(set) var autoInstallAfterManualClick = false
     internal var reopenAfterUpdateExecutor: (() -> Void)?
+    private var operationLease: ModaUpdateOperationLease?
+    private var operationLockForLease: ModaUpdateOperationLock?
 
     public var defaultAutomaticChecks: Bool
     public var updateBlocker: (() -> String?)? = nil
     public var onEvent: ((UpdateEvent) -> Void)? = nil
+    /// Shared lock used by Moda Hub and Sparkle integrations. Configure the same lock file for
+    /// both paths so only one installer can own an update operation at a time.
+    public var operationLock: ModaUpdateOperationLock?
+    /// Unique operation owner included in lock metadata for diagnostics and history.
+    public var updateOwner: String
     /// When `true` (default), automatically reopens the app's main/settings window via
     /// `NSApplicationDelegate.applicationShouldHandleReopen(_:hasVisibleWindows:)` after a
     /// Sparkle update relaunch if no interactive window is already visible (critical for `.accessory` menu bar apps).
@@ -126,7 +133,8 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
         bundle: Bundle = .main,
         defaultAutomaticChecks: Bool = true,
         defaults: UserDefaults = .standard,
-        notificationCenter: NotificationCenter = .default
+        notificationCenter: NotificationCenter = .default,
+        operationLock: ModaUpdateOperationLock? = nil
     ) {
         ModaUpdateLocalization.register()
         self.bundle = bundle
@@ -134,6 +142,8 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
         self.defaults = defaults
         self.terminateObserverBox = TerminateObserverBox(notificationCenter: notificationCenter)
         self.automatic = defaultAutomaticChecks
+        self.operationLock = operationLock
+        self.updateOwner = "sparkle:\(bundle.bundleIdentifier ?? "unknown"):\(UUID().uuidString)"
         super.init()
         self.terminateObserverBox.observer = notificationCenter.addObserver(
             forName: NSApplication.willTerminateNotification,
@@ -184,6 +194,18 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
             onEvent?(.blocked(reason))
             return
         }
+        if operationLease == nil, let operationLock {
+            do {
+                let lease = try operationLock.acquire(owner: updateOwner)
+                operationLease = lease
+                operationLockForLease = operationLock
+            } catch {
+                let reason = ModaUpdateLocalization.localized("另一个更新操作正在进行")
+                blocker = reason
+                onEvent?(.blocked(reason))
+                return
+            }
+        }
         blocker = nil
         self.choice = nil
 
@@ -218,9 +240,11 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
     }
 
     public func cancel() {
+        guard phase != .installing else { return }
         let cancelAction = cancellation
         let reply = choice
         dismissUpdateInstallation()
+        releaseOperationLease()
         cancelAction?()
         reply?(.dismiss)
     }
@@ -430,6 +454,7 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
     public func showUpdateReleaseNotesFailedToDownloadWithError(_ error: Error) {}
 
     public func showUpdateNotFoundWithError(_ error: Error, acknowledgement: @escaping () -> Void) {
+        releaseOperationLease()
         cancellation = nil
         choice = nil
         retryTerminationHandler = nil
@@ -454,6 +479,7 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
     }
 
     public func showUpdaterError(_ error: Error, acknowledgement: @escaping () -> Void) {
+        releaseOperationLease()
         cancellation = nil
         choice = nil
         retryTerminationHandler = nil
@@ -521,6 +547,7 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
     }
 
     public func showUpdateInstalledAndRelaunched(_ relaunched: Bool, acknowledgement: @escaping () -> Void) {
+        releaseOperationLease()
         autoInstallAfterManualClick = false
         retryTerminationHandler = nil
         canRetryTermination = false
@@ -543,14 +570,27 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
         autoInstallAfterManualClick = false
         clearPendingRelaunchState()
         switch phase {
+        case .installing:
+            // Sparkle has already accepted the install request. This phase is deliberately
+            // non-cancellable, so keep its lock until Sparkle reports completion or failure.
+            return
         case .current, .failed, .installed:
+            releaseOperationLease()
             break
         default:
+            releaseOperationLease()
             pendingVersion = nil
             releaseNotesHTML = nil
             releaseNotesSummary = nil
             phase = .idle
         }
+    }
+
+    private func releaseOperationLease() {
+        guard let operationLease else { return }
+        try? operationLockForLease?.release(operationLease)
+        self.operationLease = nil
+        self.operationLockForLease = nil
     }
 
     internal func applyReleaseNotes(rawHTML: String?) {

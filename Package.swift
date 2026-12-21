@@ -24,6 +24,7 @@ let package = Package(
         .library(name: "ModaHotKey", targets: ["ModaHotKey"]),
         .library(name: "ModaPermissions", targets: ["ModaPermissions"]),
         .library(name: "ModaDiagnostics", targets: ["ModaDiagnostics"]),
+        .library(name: "ModaHub", targets: ["ModaHub"]),
     ],
     targets: [
         sparkle,
@@ -53,6 +54,10 @@ let package = Package(
             name: "ModaDiagnostics",
             dependencies: ["ModaDesign", "ModaAppCore"]
         ),
+        .target(
+            name: "ModaHub",
+            dependencies: ["ModaAppCore"]
+        ),
         .testTarget(
             name: "ModaDesignTests",
             dependencies: ["ModaDesign", "ModaAppCore"]
@@ -76,6 +81,13 @@ let package = Package(
         .testTarget(
             name: "ModaDiagnosticsTests",
             dependencies: ["ModaDiagnostics", "ModaAppCore", "ModaDesign", "ModaUpdate"]
+        ),
+        .testTarget(
+            name: "ModaHubTests",
+            dependencies: ["ModaHub", "ModaAppCore"],
+            resources: [
+                .process("Fixtures"),
+            ]
         ),
     ],
     swiftLanguageModes: [.v5]

@@ -1,0 +1,19 @@
+{
+  "entitlements": [],
+  "generatedAt": "2023-11-14T22:13:20Z",
+  "sequence": 1,
+  "products": [
+    {
+      "availability": "available",
+      "bundleId": "com.modainnovation.modabar",
+      "displayName": "modaBar",
+      "productId": "moda.bar",
+      "releaseChannel": "stable",
+      "schemaVersion": "1.0",
+      "summary": "A focused macOS utility",
+      "supportedArchitectures": ["arm64"]
+    }
+  ],
+  "releases": [],
+  "schemaVersion": "1.0"
+}

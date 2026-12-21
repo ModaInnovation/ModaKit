@@ -31,8 +31,10 @@ public enum ModaUpdateLocalization {
             "稍后": "Later",
             "更新内容": "What's New",
             "版本记录": "Release Notes",
+            "官网下载": "Download Page",
             "GitHub 仓库": "GitHub Repository",
             "请前往 GitHub 发布页查看此版本。": "Visit GitHub Releases to view this version.",
+            "更新配置缺失或无效：%@": "Update configuration is missing or invalid: %@",
         ]
     )
 

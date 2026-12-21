@@ -6,11 +6,17 @@ import SwiftUI
 private typealias ViewState<Value> = SwiftUI.State<Value>
 
 public struct ModaUpdateView: View {
+    internal struct ExternalLink: Equatable, Sendable {
+        let titleKey: String
+        let url: URL
+    }
+
     public let productSuffix: String
     public let brandPrefix: String
     public let appIcon: NSImage
-    public let repositoryURL: URL
-    public let releasesURL: URL
+    public let repositoryURL: URL?
+    public let releasesURL: URL?
+    public let downloadsURL: URL?
     @ObservedObject public var center: UpdateCenter
     public let autoStart: Bool
     public let locale: ModaLocale
@@ -21,8 +27,9 @@ public struct ModaUpdateView: View {
         productSuffix: String,
         brandPrefix: String = "moda",
         appIcon: NSImage? = nil,
-        repositoryURL: URL,
-        releasesURL: URL,
+        repositoryURL: URL? = nil,
+        releasesURL: URL? = nil,
+        downloadsURL: URL? = nil,
         center: UpdateCenter? = nil,
         autoStart: Bool = true,
         locale: ModaLocale = .shared
@@ -33,9 +40,32 @@ public struct ModaUpdateView: View {
         self.appIcon = appIcon ?? NSApplication.shared.applicationIconImage
         self.repositoryURL = repositoryURL
         self.releasesURL = releasesURL
+        self.downloadsURL = downloadsURL
         self.center = center ?? .shared
         self.autoStart = autoStart
         self.locale = locale
+    }
+
+    internal var externalLinks: [ExternalLink] {
+        var links: [ExternalLink] = []
+        if let releasesURL {
+            links.append(ExternalLink(titleKey: "版本记录", url: releasesURL))
+        }
+        if let downloadsURL {
+            links.append(ExternalLink(titleKey: "官网下载", url: downloadsURL))
+        }
+        if let repositoryURL {
+            links.append(ExternalLink(titleKey: "GitHub 仓库", url: repositoryURL))
+        }
+        return links
+    }
+
+    public var showsExternalLinks: Bool {
+        !externalLinks.isEmpty
+    }
+
+    internal var showsReleaseNotesLink: Bool {
+        releasesURL != nil
     }
 
     public var body: some View {
@@ -106,29 +136,25 @@ public struct ModaUpdateView: View {
                     .accessibilityLabel(ModaUpdateLocalization.localized("每天自动检测更新", in: locale))
                 }
 
-                ModaSettingsDivider()
+                if !externalLinks.isEmpty {
+                    ModaSettingsDivider()
 
-                HStack(spacing: 28) {
-                    Link(destination: releasesURL) {
-                        HStack(spacing: 4) {
-                            Text(ModaUpdateLocalization.localized("版本记录", in: locale))
-                            Image(systemName: "arrow.up.right")
-                                .font(.caption)
-                                .accessibilityHidden(true)
+                    HStack(spacing: 28) {
+                        ForEach(externalLinks, id: \.titleKey) { link in
+                            Link(destination: link.url) {
+                                HStack(spacing: 4) {
+                                    Text(ModaUpdateLocalization.localized(link.titleKey, in: locale))
+                                    Image(systemName: "arrow.up.right")
+                                        .font(.caption)
+                                        .accessibilityHidden(true)
+                                }
+                            }
                         }
                     }
-                    Link(destination: repositoryURL) {
-                        HStack(spacing: 4) {
-                            Text(ModaUpdateLocalization.localized("GitHub 仓库", in: locale))
-                            Image(systemName: "arrow.up.right")
-                                .font(.caption)
-                                .accessibilityHidden(true)
-                        }
-                    }
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(ModaTheme.textSecondary)
+                    .padding(.vertical, 14)
                 }
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(ModaTheme.textSecondary)
-                .padding(.vertical, 14)
             }
             .frame(maxWidth: .infinity)
         }
@@ -147,15 +173,17 @@ public struct ModaUpdateView: View {
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(ModaTheme.textPrimary)
                 Spacer(minLength: 0)
-                Link(destination: releasesURL) {
-                    HStack(spacing: 3) {
-                        Text(ModaUpdateLocalization.localized("版本记录", in: locale))
-                        Image(systemName: "arrow.up.right")
-                            .font(.system(size: 10, weight: .semibold))
-                            .accessibilityHidden(true)
+                if let releasesURL {
+                    Link(destination: releasesURL) {
+                        HStack(spacing: 3) {
+                            Text(ModaUpdateLocalization.localized("版本记录", in: locale))
+                            Image(systemName: "arrow.up.right")
+                                .font(.system(size: 10, weight: .semibold))
+                                .accessibilityHidden(true)
+                        }
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(ModaTheme.accentText)
                     }
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(ModaTheme.accentText)
                 }
             }
 

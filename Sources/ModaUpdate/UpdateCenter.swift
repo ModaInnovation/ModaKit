@@ -129,6 +129,13 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
         }
     }
 
+    public var errorMessage: String? {
+        if case .failed(let message) = phase {
+            return message
+        }
+        return nil
+    }
+
     public init(
         bundle: Bundle = .main,
         defaultAutomaticChecks: Bool = true,
@@ -159,15 +166,30 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
     public func start() {
         _ = handlePendingUpdateRelaunchIfNeeded()
         guard updater == nil, bundle.bundleURL.pathExtension == "app" else { return }
+        let configIssues = ModaUpdateConfigurationValidator.validateStartup(infoDictionary: bundle.infoDictionary)
+        if !configIssues.isEmpty {
+            let summary = configIssues.map(\.description).joined(separator: "; ")
+            let message = ModaUpdateLocalization.format("更新配置缺失或无效：%@", summary)
+            canCheck = false
+            if phase != .failed(message) {
+                phase = .failed(message)
+                onEvent?(.startFailed(message))
+            }
+            return
+        }
         let updater = SPUUpdater(hostBundle: bundle, applicationBundle: bundle, userDriver: self, delegate: self)
         do {
             try updater.start()
             self.updater = updater
+            if case .failed = phase {
+                phase = .idle
+            }
             updater.publisher(for: \.canCheckForUpdates).assign(to: &$canCheck)
             updater.publisher(for: \.automaticallyChecksForUpdates).assign(to: &$automatic)
             updater.publisher(for: \.lastUpdateCheckDate).assign(to: &$lastCheck)
             onEvent?(.started)
         } catch {
+            canCheck = false
             let message = error.localizedDescription
             phase = .failed(message)
             onEvent?(.startFailed(message))

@@ -171,8 +171,10 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
             let summary = configIssues.map(\.description).joined(separator: "; ")
             let message = ModaUpdateLocalization.format("更新配置缺失或无效：%@", summary)
             canCheck = false
-            phase = .failed(message)
-            onEvent?(.startFailed(message))
+            if phase != .failed(message) {
+                phase = .failed(message)
+                onEvent?(.startFailed(message))
+            }
             return
         }
         let updater = SPUUpdater(hostBundle: bundle, applicationBundle: bundle, userDriver: self, delegate: self)

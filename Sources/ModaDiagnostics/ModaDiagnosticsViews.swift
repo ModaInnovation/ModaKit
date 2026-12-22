@@ -81,6 +81,7 @@ public struct ModaDiagnosticsSection: View {
                             .font(.system(size: 13, weight: .medium))
                             .frame(width: 24, height: 24)
                     }
+                    .tint(ModaTheme.textSecondary)
                     .menuStyle(.borderlessButton)
                     .menuIndicator(.hidden)
                     .frame(width: 28, height: 28)
@@ -277,7 +278,6 @@ public struct ModaFeedbackView: View {
                             }
                             .pickerStyle(.menu)
                             .labelsHidden()
-                            .frame(width: 156)
                             .accessibilityLabel(ModaDiagnosticsLocalization.localized("类型", in: locale))
                         }
 

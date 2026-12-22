@@ -186,6 +186,8 @@ public struct ProductDescriptor: ModaSchemaVersioned, Codable, Equatable, Hashab
     public let bundleID: String
     public let displayName: String
     public let summary: String
+    /// Translations of `summary` keyed by language (`zh-Hans`). Absent in catalogs published before this field.
+    public let localizedSummaries: [String: String]?
     public let supportedArchitectures: [ProductArchitecture]
     public let availability: ProductAvailability
     public let unavailableReason: String?
@@ -202,6 +204,7 @@ public struct ProductDescriptor: ModaSchemaVersioned, Codable, Equatable, Hashab
         bundleID: String,
         displayName: String,
         summary: String = "",
+        localizedSummaries: [String: String]? = nil,
         supportedArchitectures: [ProductArchitecture] = [.arm64],
         availability: ProductAvailability = .available,
         unavailableReason: String? = nil,
@@ -215,6 +218,7 @@ public struct ProductDescriptor: ModaSchemaVersioned, Codable, Equatable, Hashab
         self.bundleID = bundleID
         self.displayName = displayName
         self.summary = summary
+        self.localizedSummaries = localizedSummaries
         self.supportedArchitectures = supportedArchitectures
         self.availability = availability
         self.unavailableReason = unavailableReason
@@ -225,7 +229,7 @@ public struct ProductDescriptor: ModaSchemaVersioned, Codable, Equatable, Hashab
     }
 
     private enum CodingKeys: String, CodingKey {
-        case schemaVersion, productID = "productId", bundleID = "bundleId", displayName, summary
+        case schemaVersion, productID = "productId", bundleID = "bundleId", displayName, summary, localizedSummaries
         case supportedArchitectures, availability, unavailableReason, iconURL, websiteURL
         case minimumMacOS, releaseChannel
     }

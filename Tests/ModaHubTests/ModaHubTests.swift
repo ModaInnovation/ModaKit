@@ -231,6 +231,24 @@ struct ModaHubTests {
         #expect(!ModaReleaseProtocol.compatibility(for: "2.0").isAccepted)
     }
 
+    @Test("Localized summaries round-trip and stay optional for catalogs signed before the field existed")
+    func localizedSummariesAreOptional() throws {
+        let decoder = ModaReleaseProtocol.makeDecoder()
+        let translated = ProductDescriptor(
+            productID: "moda.bar",
+            bundleID: "com.modainnovation.modabar",
+            displayName: "modaBar",
+            summary: "Menu bar manager for Mac",
+            localizedSummaries: ["zh-Hans": "菜单栏管理"]
+        )
+        let decoded = try decoder.decode(ProductDescriptor.self, from: ModaReleaseProtocol.makeEncoder().encode(translated))
+        #expect(decoded == translated)
+
+        let legacy = try ModaReleaseProtocol.makeEncoder().encode(makeProduct())
+        #expect(!String(decoding: legacy, as: UTF8.self).contains("localizedSummaries"))
+        #expect(try decoder.decode(ProductDescriptor.self, from: legacy).localizedSummaries == nil)
+    }
+
     @Test("Verifies signed indexes, rejects altered payloads, and accepts additive future minor versions")
     func signedIndexVerification() throws {
         let privateKey = Curve25519.Signing.PrivateKey()

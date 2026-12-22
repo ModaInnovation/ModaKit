@@ -26,7 +26,6 @@ public enum PostEventAccess: Sendable {
     public static func settingsURLs(for pane: AccessPane = .current) -> [URL] {
         [
             pane.settingsURL,
-            inputMonitoringSettingsURL,
             privacyRootSettingsURL,
         ]
     }
@@ -68,22 +67,17 @@ public enum PostEventAccess: Sendable {
         pane: AccessPane = .current,
         locale: ModaLocale = .shared
     ) -> String {
-        let path = pane.shortPath(in: locale)
+        let paneTitle = pane.title(in: locale)
         switch pane {
         case .protection:
             return locale.string(
-                "在「\(path)」中添加或允许 \(appName)，以便向原应用发送键盘事件；若仍受限，请一并检查「输入监控」。",
-                "Add or allow \(appName) in \(path) so it can send keyboard events to other apps. If it remains blocked, also check Input Monitoring."
+                "在「\(paneTitle)」中点「＋」添加 \(appName)，再选「覆盖系统保护」。",
+                "In \(paneTitle), click + to add \(appName), then choose Override System Protections."
             )
-        case .deviceControl:
+        case .deviceControl, .accessibility:
             return locale.string(
-                "在「\(path)」中允许 \(appName)，以便向原应用发送键盘事件；如未生效，请检查「输入监控」。",
-                "Allow \(appName) in \(path) to send keyboard events to other apps. If needed, also check Input Monitoring."
-            )
-        case .accessibility:
-            return locale.string(
-                "在「\(path)」中开启 \(appName)，以便向原应用发送键盘事件。",
-                "Enable \(appName) in \(path) to send keyboard events to other apps."
+                "在「\(paneTitle)」中允许 \(appName)。",
+                "Allow \(appName) in \(paneTitle)."
             )
         }
     }

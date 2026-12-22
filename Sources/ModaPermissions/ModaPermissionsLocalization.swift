@@ -7,8 +7,8 @@ public enum ModaPermissionsLocalization {
         english: [
             "辅助功能": "Accessibility",
             "设备控制和数据访问": "Device Control & Data Access",
-            "系统与 App 保护覆盖": "System & App Protection Overrides",
-            "屏幕与系统音频录制": "Screen & System Audio Recording",
+            "系统与 App 保护覆盖": "System & App Protection Override",
+            "录屏与系统录音": "Screen & System Audio Recording",
             "键盘事件发送": "Keyboard Event Posting",
             "输入监控": "Input Monitoring",
             "检测中…": "Checking…",

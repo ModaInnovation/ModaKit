@@ -44,7 +44,7 @@ public enum AccessPane: String, CaseIterable, Equatable, Hashable, Sendable {
     public func shortPath(in locale: ModaLocale = .shared) -> String {
         let paneTitle = title(in: locale)
         return locale.string(
-            "隐私与安全性 → \(paneTitle)",
+            "\(privacySettingsTitle) → \(paneTitle)",
             "Privacy & Security → \(paneTitle)"
         )
     }
@@ -52,9 +52,14 @@ public enum AccessPane: String, CaseIterable, Equatable, Hashable, Sendable {
     public func fullPath(in locale: ModaLocale = .shared) -> String {
         let paneTitle = title(in: locale)
         return locale.string(
-            "系统设置 → 隐私与安全性 → \(paneTitle)",
+            "系统设置 → \(privacySettingsTitle) → \(paneTitle)",
             "System Settings → Privacy & Security → \(paneTitle)"
         )
+    }
+
+    /// macOS 27.3 的简体中文设置项已改名为「隐私与安全」。
+    internal var privacySettingsTitle: String {
+        self == .protection ? "隐私与安全" : "隐私与安全性"
     }
 
     public var settingsURL: URL {
@@ -97,13 +102,13 @@ public enum AccessPane: String, CaseIterable, Equatable, Hashable, Sendable {
         result.append(
             locale.string(
                 "选择「覆盖系统保护」，逐项阅读并确认。",
-                "Choose Override System Protection, review each item, and confirm."
+                "Choose Override System Protections, review each item, and confirm."
             )
         )
         result.append(
             locale.string(
                 "点「允许系统与 App 保护覆盖」，按提示完成身份验证。",
-                "Click Allow System & App Protection Overrides and authenticate when prompted."
+                "Click Allow System & App Protection Override and authenticate when prompted."
             )
         )
         return result

@@ -50,10 +50,10 @@ struct ModaPermissionsTests {
         #expect(AccessPane.deviceControl.title(in: zh) == "设备控制和数据访问")
         #expect(AccessPane.deviceControl.title(in: en) == "Device Control & Data Access")
         #expect(AccessPane.protection.title(in: zh) == "系统与 App 保护覆盖")
-        #expect(AccessPane.protection.title(in: en) == "System & App Protection Overrides")
+        #expect(AccessPane.protection.title(in: en) == "System & App Protection Override")
 
-        #expect(AccessPane.protection.shortPath(in: zh) == "隐私与安全性 → 系统与 App 保护覆盖")
-        #expect(AccessPane.protection.fullPath(in: en) == "System Settings → Privacy & Security → System & App Protection Overrides")
+        #expect(AccessPane.protection.shortPath(in: zh) == "隐私与安全 → 系统与 App 保护覆盖")
+        #expect(AccessPane.protection.fullPath(in: en) == "System Settings → Privacy & Security → System & App Protection Override")
 
         for pane in AccessPane.allCases {
             #expect(pane.settingsURL.absoluteString == "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
@@ -131,30 +131,29 @@ struct ModaPermissionsTests {
 
         let zh = makeLocale(.chinese)
         let en = makeLocale(.english)
-        #expect(ScreenCaptureAccess.guidance(appName: "modaShot", locale: zh).contains("屏幕与系统音频录制"))
+        #expect(ScreenCaptureAccess.guidance(appName: "modaShot", locale: zh).contains("录屏与系统录音"))
         #expect(ScreenCaptureAccess.guidance(appName: "modaShot", locale: en).contains("Screen & System Audio Recording"))
     }
 
-    @Test("PostEventAccess tries accessibility, input monitoring, and privacy root fallback URLs")
+    @Test("PostEventAccess tries accessibility and privacy root fallback URLs")
     @MainActor
     func postEventAccessFallbackChain() {
         let urls = PostEventAccess.settingsURLs(for: .protection)
         #expect(urls == [
             PostEventAccess.accessibilitySettingsURL,
-            PostEventAccess.inputMonitoringSettingsURL,
             PostEventAccess.privacyRootSettingsURL,
         ])
 
-        // Falls back to Input Monitoring when first URL fails.
+        // Falls back to the Privacy root when first URL fails.
         var attempted: [URL] = []
         let openedSecond = PostEventAccess.openSettings(pane: .protection) { url in
             attempted.append(url)
-            return url == PostEventAccess.inputMonitoringSettingsURL
+            return url == PostEventAccess.privacyRootSettingsURL
         }
         #expect(openedSecond)
         #expect(attempted == [
             PostEventAccess.accessibilitySettingsURL,
-            PostEventAccess.inputMonitoringSettingsURL,
+            PostEventAccess.privacyRootSettingsURL,
         ])
 
         // Returns false safely if all URLs fail.
@@ -164,7 +163,7 @@ struct ModaPermissionsTests {
             return false
         }
         #expect(!allFailed)
-        #expect(allAttempted.count == 3)
+        #expect(allAttempted.count == 2)
 
         // requestOrOpenSettings opens fallback when request still denied.
         var openedAfterRequest: [URL] = []
@@ -180,7 +179,7 @@ struct ModaPermissionsTests {
         let zh = makeLocale(.chinese)
         let en = makeLocale(.english)
         #expect(PostEventAccess.guidance(appName: "modaPaste", pane: .protection, locale: zh).contains("系统与 App 保护覆盖"))
-        #expect(PostEventAccess.guidance(appName: "modaPaste", pane: .protection, locale: en).contains("Input Monitoring"))
+        #expect(PostEventAccess.guidance(appName: "modaPaste", pane: .protection, locale: en).contains("Override System Protections"))
     }
 
     @Test("ModaPermissionStatus maps Bool and AccessibilityAccess to localized labels")

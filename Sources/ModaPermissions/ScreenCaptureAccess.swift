@@ -40,12 +40,12 @@ public enum ScreenCaptureAccess: Sendable {
     }
 
     public static func paneTitle(in locale: ModaLocale = .shared) -> String {
-        ModaPermissionsLocalization.localized("屏幕与系统音频录制", in: locale)
+        ModaPermissionsLocalization.localized("录屏与系统录音", in: locale)
     }
 
     public static func shortPath(in locale: ModaLocale = .shared) -> String {
         let pane = paneTitle(in: locale)
-        return locale.string("隐私与安全性 → \(pane)", "Privacy & Security → \(pane)")
+        return locale.string("\(AccessPane.current.privacySettingsTitle) → \(pane)", "Privacy & Security → \(pane)")
     }
 
     public static func guidance(appName: String, locale: ModaLocale = .shared) -> String {

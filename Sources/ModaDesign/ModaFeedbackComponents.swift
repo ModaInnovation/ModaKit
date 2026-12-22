@@ -255,7 +255,7 @@ public struct ModaOnboardingFlow<StepContent: View>: View {
                 }
             }
             .padding(.horizontal, ModaSpacing.xl)
-            .padding(.top, 24)
+            .padding(.top, ModaSettingsLayout.titleBarHeight)
             .padding(.bottom, ModaSpacing.md)
 
             Rectangle()

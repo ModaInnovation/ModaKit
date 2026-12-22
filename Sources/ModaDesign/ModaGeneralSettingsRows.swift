@@ -36,7 +36,6 @@ public struct ModaAppearanceRow: View {
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            .frame(width: 210)
             .accessibilityLabel(locale.localized("外观"))
         }
     }
@@ -71,7 +70,6 @@ public struct ModaLanguageRow: View {
             }
             .pickerStyle(.menu)
             .labelsHidden()
-            .frame(width: 156)
             .accessibilityLabel(locale.localized("语言"))
         }
     }

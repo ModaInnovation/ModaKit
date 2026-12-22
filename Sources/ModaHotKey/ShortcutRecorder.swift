@@ -146,15 +146,13 @@ private struct RecorderControlContent: View {
                     )
                 }
 
-                if allowClear {
-                    let canClear = currentCombo != nil || isRecording
+                // Omit rather than hide the button so an empty recorder still ends flush right.
+                if allowClear, currentCombo != nil || isRecording {
                     CompactRecorderIconButton(
                         title: clearActionTitle,
                         symbol: "xmark.circle.fill",
                         action: onClear
                     )
-                    .disabled(!canClear)
-                    .opacity(canClear ? 1 : 0)
                 }
             }
             .background(RecorderAnchorView(box: anchorBox).allowsHitTesting(false))

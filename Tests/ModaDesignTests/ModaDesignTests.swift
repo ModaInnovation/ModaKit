@@ -587,4 +587,31 @@ struct ModaDesignTests {
         _ = KeyCap(text: "⇧", compact: true)
         _ = KeyCap(text: "⌥", compact: true, highlighted: true)
     }
+
+    @Test("Shared settings pickers end flush with the row's trailing edge")
+    @MainActor
+    func settingsPickersAlignToTrailingEdge() throws {
+        let suiteName = "ModaDesignRowTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let preference = ModaAppearancePreference(defaults: defaults, appliesToApplication: false)
+
+        for language in ["zh-Hans", "en-US"] {
+            let locale = ModaLocale(defaults: defaults, preferredLanguages: { [language] })
+            let rows = VStack(spacing: 0) {
+                ModaAppearanceRow(preference: preference, locale: locale)
+                ModaLanguageRow(locale: locale)
+            }
+            let host = NSHostingView(rootView: rows.frame(width: 500))
+            host.frame = CGRect(x: 0, y: 0, width: 500, height: host.fittingSize.height)
+            host.layoutSubtreeIfNeeded()
+
+            // Some macOS versions also host the leading labels as subviews, so keep the trailing half.
+            let controls = host.subviews.filter { $0.frame.maxX > 250 }
+            #expect(controls.count == 2)
+            for control in controls {
+                #expect(abs(control.frame.maxX - 500) < 4, "\(type(of: control)) ends at \(control.frame.maxX)")
+            }
+        }
+    }
 }

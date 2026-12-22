@@ -429,31 +429,31 @@ public struct ModaSettingsContainer<ID: Hashable, Content: View>: View {
                 .frame(width: 0.75)
 
             VStack(alignment: .leading, spacing: 0) {
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: 0) {
+                    // Fixed title height keeps the title aligned with the sidebar brand on every
+                    // page, whether or not the page has a subtitle.
                     Text(pageTitle)
                         .font(ModaTypography.pageTitle)
+                        .frame(height: ModaSettingsLayout.headingHeight)
                         .accessibilityAddTraits(.isHeader)
                     if let pageSubtitle, !pageSubtitle.isEmpty {
                         Text(pageSubtitle)
                             .font(ModaTypography.caption)
                             .foregroundStyle(ModaTheme.textSecondary)
+                            .padding(.top, -6)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .frame(minHeight: ModaSettingsLayout.headingHeight, alignment: .leading)
                 .padding(.top, ModaSettingsLayout.titleBarHeight)
                 .padding(.bottom, 10)
 
                 ScrollViewReader { proxy in
                     ScrollView {
                         VStack(alignment: .leading, spacing: ModaSpacing.lg) {
-                            Color.clear
-                                .frame(height: 0)
-                                .id(Self.scrollTopAnchorID)
-                                .accessibilityHidden(true)
                             content()
                         }
                         .frame(maxWidth: .infinity, alignment: .topLeading)
+                        .id(Self.scrollTopAnchorID)
                         .padding(.bottom, 20)
                     }
                     .scrollBounceBehavior(.basedOnSize)

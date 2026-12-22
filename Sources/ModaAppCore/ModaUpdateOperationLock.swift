@@ -93,6 +93,9 @@ public final class ModaUpdateOperationLock: @unchecked Sendable {
         guard self.lease == lease, descriptor >= 0 else {
             throw ModaUpdateOperationLockError.invalidLease
         }
+        // Unlock explicitly: a child being spawned can briefly share this descriptor, and then
+        // close() alone would leave the lock held.
+        _ = flock(descriptor, LOCK_UN)
         close(descriptor)
         descriptor = -1
         self.lease = nil

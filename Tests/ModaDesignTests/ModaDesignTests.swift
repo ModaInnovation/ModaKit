@@ -606,9 +606,10 @@ struct ModaDesignTests {
             host.frame = CGRect(x: 0, y: 0, width: 500, height: host.fittingSize.height)
             host.layoutSubtreeIfNeeded()
 
-            // Both controls are hosted as direct children; the row itself draws text and layout only.
-            #expect(host.subviews.count == 2)
-            for control in host.subviews {
+            // Some macOS versions also host the leading labels as subviews, so keep the trailing half.
+            let controls = host.subviews.filter { $0.frame.maxX > 250 }
+            #expect(controls.count == 2)
+            for control in controls {
                 #expect(abs(control.frame.maxX - 500) < 4, "\(type(of: control)) ends at \(control.frame.maxX)")
             }
         }

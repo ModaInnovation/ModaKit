@@ -314,6 +314,8 @@ public struct ModaSettingsSidebar<ID: Hashable>: View {
                 blendingMode: .behindWindow,
                 state: .followsWindowActiveState
             )
+            // 系统侧栏材质偏暖灰，叠一层冷调底色，和右侧工作区保持同一色系。
+            .overlay(ModaTheme.sidebarTint)
         }
     }
 
@@ -606,7 +608,7 @@ public struct ModaSettingRow<Control: View>: View {
         }
         .padding(.vertical, 6)
         .frame(minHeight: ModaSettingsLayout.rowMinHeight)
-        .toggleStyle(.switch)
+        .toggleStyle(.modaSwitch)
         .controlSize(.regular)
     }
 }

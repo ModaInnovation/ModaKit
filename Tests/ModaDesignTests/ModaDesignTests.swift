@@ -115,6 +115,15 @@ struct ModaDesignTests {
         return (max(l1, l2) + 0.05) / (min(l1, l2) + 0.05)
     }
 
+    @Test("Segmented picker arrow keys stop at both ends")
+    func segmentedPickerNeighbor() {
+        let options = ["a", "b", "c"]
+        #expect(ModaSegmentedPicker<String>.neighbor(of: "a", in: options, delta: 1) == "b")
+        #expect(ModaSegmentedPicker<String>.neighbor(of: "c", in: options, delta: 1) == nil)
+        #expect(ModaSegmentedPicker<String>.neighbor(of: "a", in: options, delta: -1) == nil)
+        #expect(ModaSegmentedPicker<String>.neighbor(of: "x", in: options, delta: 1) == nil)
+    }
+
     @Test("Sidebar selected text, accent text, and prominent buttons meet WCAG AA contrast in Light, Dark, and High Contrast")
     func wcagContrastForSidebarAndAccents() throws {
         let darkSidebarTypical: (r: CGFloat, g: CGFloat, b: CGFloat) = (0x30 / 255.0, 0x32 / 255.0, 0x3A / 255.0)
@@ -494,6 +503,8 @@ struct ModaDesignTests {
         _ = ModaSettingRow("Icon Row", "gear", detail: "Detail") { Text("Value") }
         _ = ModaSettingsDivider()
         _ = ModaSettingsDivider(hasIcon: true)
+        _ = ModaSegmentedPicker("Sort", selection: .constant(1), options: [1, 2]) { "\($0)" }.body
+        _ = ModaMenuPicker("Language", selection: .constant(1), options: [1, 2]) { "\($0)" }.body
         _ = ModaVisualEffectView(material: .sidebar, blendingMode: .behindWindow)
         _ = ModaInlineBanner(tone: .warning, message: "Permission needed", title: "Action Required", actionTitle: "Open", onAction: {}, onDismiss: {})
         _ = ModaEmptyState(symbol: "tray", title: "No Items", message: "Copied items will appear here.", actionTitle: "Learn More", onAction: {})
@@ -606,11 +617,15 @@ struct ModaDesignTests {
             host.frame = CGRect(x: 0, y: 0, width: 500, height: host.fittingSize.height)
             host.layoutSubtreeIfNeeded()
 
-            // Some macOS versions also host the leading labels as subviews, so keep the trailing half.
-            let controls = host.subviews.filter { $0.frame.maxX > 250 }
-            #expect(controls.count == 2)
-            for control in controls {
-                #expect(abs(control.frame.maxX - 500) < 4, "\(type(of: control)) ends at \(control.frame.maxX)")
+            // The controls are drawn by SwiftUI, so measure the rendered pixels instead of looking for AppKit views.
+            let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+            let scale = Double(bitmap.pixelsWide) / 500
+            for row in 0..<2 {
+                let lines = (row * bitmap.pixelsHigh / 2)..<((row + 1) * bitmap.pixelsHigh / 2)
+                let trailing = (0..<bitmap.pixelsWide).last { x in lines.contains { (bitmap.colorAt(x: x, y: $0)?.alphaComponent ?? 0) > 0.02 } }
+                let edge = Double(try #require(trailing) + 1) / scale
+                #expect(abs(edge - 500) < 2, "\(language) row \(row) ends at \(edge)")
             }
         }
     }

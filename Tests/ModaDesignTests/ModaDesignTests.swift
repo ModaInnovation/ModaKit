@@ -115,6 +115,17 @@ struct ModaDesignTests {
         return (max(l1, l2) + 0.05) / (min(l1, l2) + 0.05)
     }
 
+    @Test("Menu picker hugs short labels and truncates long ones")
+    @MainActor
+    func menuPickerWidth() {
+        func width(_ text: String) -> CGFloat {
+            NSHostingView(rootView: ModaMenuPicker("Name", selection: .constant(text), options: [text]) { $0 }).fittingSize.width
+        }
+        #expect(width("PNG") < 80)
+        let long = width(String(repeating: "Very long template name ", count: 6))
+        #expect(long > 180 && long < 230)
+    }
+
     @Test("Segmented picker arrow keys stop at both ends")
     func segmentedPickerNeighbor() {
         let options = ["a", "b", "c"]

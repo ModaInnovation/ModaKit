@@ -114,12 +114,18 @@ public struct ModaMenuPicker<Value: Hashable>: View {
     public let title: String
     @Binding public var selection: Value
     public let options: [Value]
+    /// 选项名过长时从中间截断，不撑破所在的行。
+    public let maxLabelWidth: CGFloat
     public let label: (Value) -> String
 
-    public init(_ title: String, selection: Binding<Value>, options: [Value], label: @escaping (Value) -> String) {
+    public init(
+        _ title: String, selection: Binding<Value>, options: [Value], maxLabelWidth: CGFloat = 180,
+        label: @escaping (Value) -> String
+    ) {
         self.title = title
         self._selection = selection
         self.options = options
+        self.maxLabelWidth = maxLabelWidth
         self.label = label
     }
 
@@ -132,7 +138,7 @@ public struct ModaMenuPicker<Value: Hashable>: View {
             .labelsHidden()
         } label: {
             HStack(spacing: 6) {
-                Text(label(selection))
+                CappedWidth(limit: maxLabelWidth) { Text(label(selection)).lineLimit(1).truncationMode(.middle) }
                 Image(systemName: "chevron.up.chevron.down")
                     .font(.system(size: 9, weight: .semibold))
                     .foregroundStyle(ModaTheme.accentText)
@@ -144,6 +150,21 @@ public struct ModaMenuPicker<Value: Hashable>: View {
         .fixedSize()
         .accessibilityLabel(title)
         .accessibilityValue(label(selection))
+    }
+}
+
+/// 内容按自身宽度显示，超过上限才压缩。`frame(maxWidth:)` 会占满可用空间，做不到这一点。
+struct CappedWidth: Layout {
+    let limit: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let content = subviews.first else { return .zero }
+        let ideal = content.sizeThatFits(.unspecified)
+        return ideal.width <= limit ? ideal : content.sizeThatFits(ProposedViewSize(width: limit, height: ideal.height))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews.first?.place(at: bounds.origin, proposal: ProposedViewSize(bounds.size))
     }
 }
 

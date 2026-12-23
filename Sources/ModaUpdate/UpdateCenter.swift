@@ -163,6 +163,25 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
         }
     }
 
+    internal var configuredUserAgentString: String? {
+        updater?.userAgentString
+    }
+
+    internal var configuredSendsSystemProfile: Bool? {
+        updater?.sendsSystemProfile
+    }
+
+    internal func makeUpdater() -> SPUUpdater {
+        let updater = SPUUpdater(
+            hostBundle: bundle,
+            applicationBundle: bundle,
+            userDriver: self,
+            delegate: self
+        )
+        updater.userAgentString = ModaUpdateUserAgent.makeSparkleUserAgent(bundle: bundle)
+        return updater
+    }
+
     public func start() {
         _ = handlePendingUpdateRelaunchIfNeeded()
         guard updater == nil, bundle.bundleURL.pathExtension == "app" else { return }
@@ -177,7 +196,7 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
             }
             return
         }
-        let updater = SPUUpdater(hostBundle: bundle, applicationBundle: bundle, userDriver: self, delegate: self)
+        let updater = makeUpdater()
         do {
             try updater.start()
             self.updater = updater

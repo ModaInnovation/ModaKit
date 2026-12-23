@@ -473,4 +473,26 @@ struct ModaAppCoreTests {
         // Sorted domain order makes cross-module lookup deterministic.
         #expect(zh.localized("共享键") == "From Domain A")
     }
+
+    @Test("ModaClientUserAgent builds low-entropy client UAs without importing ModaUpdate or Sparkle")
+    func clientUserAgentReuseFromAppCore() {
+        let os = OperatingSystemVersion(majorVersion: 26, minorVersion: 2, patchVersion: 1)
+        let suffix = ModaClientUserAgent.environmentSuffix(
+            osVersion: os,
+            architecture: "arm64",
+            language: "zh-Hans-CN"
+        )
+        #expect(suffix == "(macOS/26.2; arm64; zh-CN)")
+
+        let hubUA = ModaClientUserAgent.makeClientUserAgent(
+            name: "Moda Hub",
+            version: "1.2.0",
+            osVersion: os,
+            architecture: "arm64",
+            language: "zh-Hans-CN"
+        )
+        #expect(hubUA == "ModaHub/1.2.0 (macOS/26.2; arm64; zh-CN)")
+        #expect(!hubUA.contains("26.2.1"))
+        #expect(!hubUA.contains("Sparkle/"))
+    }
 }

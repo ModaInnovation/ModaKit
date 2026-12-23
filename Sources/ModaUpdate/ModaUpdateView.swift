@@ -68,6 +68,13 @@ public struct ModaUpdateView: View {
         releasesURL != nil
     }
 
+    public static let automaticChecksDisclosureKey =
+        "自动检查更新时会附带应用版本、macOS 主次版本、芯片架构与界面语言（不含个人或硬件信息），关闭后停止联网。"
+
+    internal var automaticChecksDisclosure: String {
+        ModaUpdateLocalization.localized(Self.automaticChecksDisclosureKey, in: locale)
+    }
+
     public var body: some View {
         ModaSettingsCard(paddingHorizontal: 18, paddingVertical: 8) {
             VStack(spacing: 0) {
@@ -127,7 +134,11 @@ public struct ModaUpdateView: View {
 
                 ModaSettingsDivider()
 
-                ModaSettingRow(ModaUpdateLocalization.localized("每天自动检测更新", in: locale), "arrow.triangle.2.circlepath") {
+                ModaSettingRow(
+                    ModaUpdateLocalization.localized("每天自动检测更新", in: locale),
+                    "arrow.triangle.2.circlepath",
+                    detail: automaticChecksDisclosure
+                ) {
                     Toggle(
                         ModaUpdateLocalization.localized("每天自动检测更新", in: locale),
                         isOn: Binding(get: { center.automatic }, set: center.setAutomatic)

@@ -5,7 +5,7 @@ private typealias ViewState<Value> = SwiftUI.State<Value>
 // 系统的分段控件、开关和下拉框不使用品牌色，窗口不在前台时还会全部变灰，看不出选中了什么。
 // 这里的控件始终使用品牌色，并通过 accessibilityRepresentation 保留原生控件的读屏语义。
 
-/// 品牌色分段选择器，用于 2 到 4 个互斥选项。
+/// 品牌色分段选择器，用于 2 到 4 个互斥选项。`.controlSize(.large)` 用于工具条，`.small` 用于检查器。
 public struct ModaSegmentedPicker<Value: Hashable>: View {
     public let title: String
     @Binding public var selection: Value
@@ -14,8 +14,17 @@ public struct ModaSegmentedPicker<Value: Hashable>: View {
     public let accessibilityLabel: (Value) -> String
 
     @Environment(\.isEnabled) private var enabled
+    @Environment(\.controlSize) private var controlSize
     @Environment(\.accessibilityReduceMotion) private var reducedMotion
     @ViewState private var hovered: Value?
+
+    private var metrics: (font: CGFloat, height: CGFloat, padding: CGFloat) {
+        switch controlSize {
+        case .mini, .small: (11.5, 19, 8)
+        case .large, .extraLarge: (13, 26, 12)
+        default: (12.5, 22, 11)
+        }
+    }
 
     public init(
         _ title: String,
@@ -64,10 +73,10 @@ public struct ModaSegmentedPicker<Value: Hashable>: View {
                         .fontWeight(selected ? .semibold : .medium)
                         .foregroundStyle(selected ? ModaTheme.selectedText : hovered == option ? ModaTheme.textPrimary : ModaTheme.textSecondary)
                 }
-                .font(.system(size: 12.5))
+                .font(.system(size: metrics.font))
                 .lineLimit(1)
-                .padding(.horizontal, 11)
-                .frame(height: 22)
+                .padding(.horizontal, metrics.padding)
+                .frame(height: metrics.height)
                 .background {
                     if selected {
                         shape.fill(ModaTheme.surfaceElevated)
@@ -145,16 +154,18 @@ public struct ModaSwitchStyle: ToggleStyle {
     private struct SwitchBody: View {
         let configuration: Configuration
         @Environment(\.isEnabled) private var enabled
+        @Environment(\.controlSize) private var controlSize
         @Environment(\.labelsVisibility) private var labelsVisibility
         @Environment(\.accessibilityReduceMotion) private var reducedMotion
 
         var body: some View {
+            let height: CGFloat = controlSize == .small || controlSize == .mini ? 17 : 21
             HStack(spacing: ModaSpacing.sm) {
                 if labelsVisibility != .hidden { configuration.label }
                 Button { configuration.isOn.toggle() } label: {
                     Capsule()
                         .fill(configuration.isOn ? ModaTheme.accentFill : ModaTheme.switchOff)
-                        .frame(width: 36, height: 21)
+                        .frame(width: (height * 12 / 7).rounded(), height: height)
                         .overlay(alignment: configuration.isOn ? .trailing : .leading) {
                             Circle().fill(.white).shadow(color: .black.opacity(0.22), radius: 1, y: 0.5).padding(2)
                         }

@@ -25,6 +25,21 @@ public enum ModaClientUserAgent {
         "\(version.majorVersion).\(version.minorVersion)"
     }
 
+    public static func languageCode(for language: ModaLanguage) -> String {
+        switch language {
+        case .chinese:
+            return "zh-CN"
+        case .english:
+            return "en"
+        case .system:
+            return languageCode(for: language.resolved())
+        }
+    }
+
+    public static func resolvedLanguageCode(locale: ModaLocale = .shared) -> String {
+        languageCode(for: locale.language)
+    }
+
     /// Normalizes a locale or language tag to match `website/client-dims.js`.
     /// Checks `hk` before `hant`/`tw` so `zh-Hant-HK` resolves to `zh-HK`.
     public static func normalizedLanguageCode(_ identifier: String?) -> String? {
@@ -33,12 +48,20 @@ public enum ModaClientUserAgent {
               raw != "*" else {
             return nil
         }
-        let parts = raw
+        let withoutICU = raw
+            .split(separator: "@", maxSplits: 1, omittingEmptySubsequences: false)
+            .first
+            .map(String.init) ?? ""
+        guard !withoutICU.isEmpty else {
+            return nil
+        }
+        let parts = withoutICU
             .lowercased()
             .replacingOccurrences(of: "_", with: "-")
-            .split(separator: "-")
+            .split(separator: "-", omittingEmptySubsequences: false)
             .map(String.init)
-        guard let primary = parts.first,
+        guard parts.allSatisfy({ !$0.isEmpty }),
+              let primary = parts.first,
               primary.utf8.count == 2,
               primary.utf8.allSatisfy({ $0 >= 0x61 && $0 <= 0x7A }) else {
             return nil
@@ -70,16 +93,6 @@ public enum ModaClientUserAgent {
         return nil
     }
 
-    public static func resolvedLanguageCode(
-        bundle: Bundle = .main,
-        preferredLanguages: [String] = Locale.preferredLanguages
-    ) -> String? {
-        resolvedLanguageCode(
-            preferredLocalizations: bundle.preferredLocalizations,
-            preferredLanguages: preferredLanguages
-        )
-    }
-
     public static func normalizedArchitecture(_ raw: String?) -> String? {
         guard let value = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
               !value.isEmpty else {
@@ -97,25 +110,24 @@ public enum ModaClientUserAgent {
 
     public static func sanitizeProductName(_ raw: String?, fallback: String = defaultAppName) -> String {
         guard let raw else { return fallback }
-        let cleaned = filterTokenScalars(raw)
-        return cleaned.isEmpty ? fallback : cleaned
+        let prefix = raw.unicodeScalars.prefix(while: { !isControlOrNewlineScalar($0) })
+        let cleaned = filterTokenScalars(String(prefix))
+        guard cleaned.unicodeScalars.contains(where: isASCIIAlphanumeric) else {
+            return fallback
+        }
+        return cleaned
     }
 
     public static func sanitizeVersion(_ raw: String?, fallback: String = defaultVersion) -> String {
-        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+        guard let trimmed = raw?.trimmingCharacters(in: CharacterSet(charactersIn: " ")),
               !trimmed.isEmpty else {
             return fallback
         }
-        let leading = trimmed.prefix { scalar in
-            !scalar.isWhitespace
-                && !scalar.isNewline
-                && scalar != "/"
-                && scalar != "("
-                && scalar != ")"
-                && scalar != ";"
+        let leading = trimmed.unicodeScalars.prefix(while: isTokenScalar)
+        guard leading.contains(where: isASCIIDigit) else {
+            return fallback
         }
-        let cleaned = filterTokenScalars(String(leading))
-        return cleaned.isEmpty ? fallback : cleaned
+        return String(leading)
     }
 
     public static func resolvedAppName(
@@ -151,8 +163,7 @@ public enum ModaClientUserAgent {
         osVersion: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion,
         architecture: String = currentArchitecture,
         language: String? = nil,
-        bundle: Bundle = .main,
-        preferredLanguages: [String] = Locale.preferredLanguages
+        locale: ModaLocale = .shared
     ) -> String {
         var components = ["macOS/\(macOSMajorMinor(osVersion))"]
         if let normalizedArch = normalizedArchitecture(architecture) {
@@ -160,7 +171,7 @@ public enum ModaClientUserAgent {
         }
         let resolvedLanguage = language != nil
             ? normalizedLanguageCode(language)
-            : resolvedLanguageCode(bundle: bundle, preferredLanguages: preferredLanguages)
+            : resolvedLanguageCode(locale: locale)
         if let resolvedLanguage {
             components.append(resolvedLanguage)
         }
@@ -173,8 +184,7 @@ public enum ModaClientUserAgent {
         osVersion: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion,
         architecture: String = currentArchitecture,
         language: String? = nil,
-        bundle: Bundle = .main,
-        preferredLanguages: [String] = Locale.preferredLanguages
+        locale: ModaLocale = .shared
     ) -> String {
         let safeName = sanitizeProductName(name)
         let safeVersion = sanitizeVersion(version)
@@ -182,8 +192,7 @@ public enum ModaClientUserAgent {
             osVersion: osVersion,
             architecture: architecture,
             language: language,
-            bundle: bundle,
-            preferredLanguages: preferredLanguages
+            locale: locale
         )
         return "\(safeName)/\(safeVersion) \(suffix)"
     }
@@ -194,11 +203,13 @@ public enum ModaClientUserAgent {
         osVersion: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion,
         architecture: String = currentArchitecture,
         language: String? = nil,
-        preferredLanguages: [String] = Locale.preferredLanguages
+        locale: ModaLocale = .shared
     ) -> String {
         let info = bundle.infoDictionary
-        let name = nameOverride.map { sanitizeProductName($0) }
-            ?? resolvedAppName(infoDictionary: info)
+        let sanitizedOverride = nameOverride.map { sanitizeProductName($0, fallback: "") }
+        let name = (sanitizedOverride?.isEmpty == false)
+            ? sanitizedOverride!
+            : resolvedAppName(infoDictionary: info)
         let version = resolvedShortVersion(infoDictionary: info)
         return makeClientUserAgent(
             name: name,
@@ -206,25 +217,42 @@ public enum ModaClientUserAgent {
             osVersion: osVersion,
             architecture: architecture,
             language: language,
-            bundle: bundle,
-            preferredLanguages: preferredLanguages
+            locale: locale
         )
+    }
+
+    private static func isASCIIDigit(_ scalar: UnicodeScalar) -> Bool {
+        scalar.value >= 0x30 && scalar.value <= 0x39
+    }
+
+    private static func isASCIIAlphanumeric(_ scalar: UnicodeScalar) -> Bool {
+        let code = scalar.value
+        return (code >= 0x30 && code <= 0x39) // 0-9
+            || (code >= 0x41 && code <= 0x5A) // A-Z
+            || (code >= 0x61 && code <= 0x7A) // a-z
+    }
+
+    private static func isTokenScalar(_ scalar: UnicodeScalar) -> Bool {
+        let code = scalar.value
+        return isASCIIAlphanumeric(scalar)
+            || code == 0x2E // .
+            || code == 0x5F // _
+            || code == 0x2D // -
+    }
+
+    private static func isControlOrNewlineScalar(_ scalar: UnicodeScalar) -> Bool {
+        let code = scalar.value
+        return code <= 0x1F
+            || (code >= 0x7F && code <= 0x9F)
+            || code == 0x2028
+            || code == 0x2029
     }
 
     private static func filterTokenScalars(_ value: String) -> String {
         var result = String.UnicodeScalarView()
         result.reserveCapacity(value.unicodeScalars.count)
-        for scalar in value.unicodeScalars {
-            let code = scalar.value
-            let isAllowed = (code >= 0x30 && code <= 0x39) // 0-9
-                || (code >= 0x41 && code <= 0x5A) // A-Z
-                || (code >= 0x61 && code <= 0x7A) // a-z
-                || code == 0x2E // .
-                || code == 0x5F // _
-                || code == 0x2D // -
-            if isAllowed {
-                result.append(scalar)
-            }
+        for scalar in value.unicodeScalars where isTokenScalar(scalar) {
+            result.append(scalar)
         }
         return String(result)
     }

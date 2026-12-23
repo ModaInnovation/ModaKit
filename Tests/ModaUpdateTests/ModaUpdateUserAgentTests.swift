@@ -5,11 +5,15 @@ import Sparkle
 import Testing
 @testable import ModaUpdate
 
-private func makeLocale(_ language: ModaLanguage) -> ModaLocale {
+private func makeLocale(
+    _ language: ModaLanguage,
+    preferredLanguages: [String] = ["en-US"]
+) -> (suiteName: String, defaults: UserDefaults, locale: ModaLocale) {
     let suiteName = "ModaUpdateUserAgentTests.locale.\(UUID().uuidString)"
     let defaults = UserDefaults(suiteName: suiteName)!
     defaults.set(language.rawValue, forKey: ModaLocale.defaultsKey)
-    return ModaLocale(defaults: defaults, preferredLanguages: { ["en-US"] })
+    let locale = ModaLocale(defaults: defaults, preferredLanguages: { preferredLanguages })
+    return (suiteName, defaults, locale)
 }
 
 private func makeTempBundle(info: [String: Any], createExecutable: Bool = false) throws -> (root: URL, bundle: Bundle) {
@@ -127,7 +131,7 @@ struct ModaUpdateUserAgentTests {
         #expect(ModaClientUserAgent.environmentSuffix(osVersion: os, architecture: "unknown", language: "en") == "(macOS/15.4; en)")
     }
 
-    @Test("Normalizes language codes to match website/client-dims.js and skips invalid localizations")
+    @Test("Normalizes language codes to match website/client-dims.js, strips ICU suffixes, and rejects malformed separators")
     func languageNormalizationAndFallback() {
         let cases: [(String?, String?)] = [
             ("zh-Hans", "zh-CN"),
@@ -135,22 +139,31 @@ struct ModaUpdateUserAgentTests {
             ("zh-Hans-SG", "zh-CN"),
             ("zh-CN", "zh-CN"),
             ("zh_CN", "zh-CN"),
+            ("zh_CN@calendar=gregorian", "zh-CN"),
             ("zh-Hant", "zh-TW"),
             ("zh-Hant-TW", "zh-TW"),
             ("zh-TW", "zh-TW"),
             ("zh_TW", "zh-TW"),
             ("zh-HK", "zh-HK"),
             ("zh-Hant-HK", "zh-HK"),
+            ("zh-Hant-HK@rg=hkzzzz", "zh-HK"),
             ("zh_HK", "zh-HK"),
             ("zh", "zh"),
             ("en-US", "en"),
             ("en_GB", "en"),
+            ("en_US@currency=USD", "en"),
             ("en", "en"),
             ("ja-JP", "ja"),
+            ("ja-JP@calendar=japanese", "ja"),
             ("ko-KR", "ko"),
             ("de-DE", "de"),
             ("fr-FR", "fr"),
             ("es-419", "es"),
+            ("@calendar=gregorian", nil),
+            ("-en", nil),
+            ("_zh-CN", nil),
+            ("en-", nil),
+            ("zh--CN", nil),
             ("Base", nil),
             ("*", nil),
             ("", nil),
@@ -168,11 +181,98 @@ struct ModaUpdateUserAgentTests {
         #expect(resolved == "ja")
     }
 
-    @Test("Sanitizes app name and version and falls back to Sparkle 2.0 when version missing")
-    func sanitizationAndSparkleVersionFallback() throws {
+    @Test("Uses ModaLocale resolved interface language even on bundles without .lproj resources")
+    func modaLocaleOverridesBundlePreferredLocalizations() throws {
+        let (root, bundle) = try makeTempBundle(info: [
+            "CFBundleIdentifier": "com.modainnovation.test.nolproj",
+            "CFBundleDevelopmentRegion": "en",
+            "CFBundleDisplayName": "modaShot",
+            "CFBundleShortVersionString": "0.21.0",
+        ])
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let (suiteName, defaults, locale) = makeLocale(
+            .system,
+            preferredLanguages: ["zh-Hans-CN", "en-US"]
+        )
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let os = OperatingSystemVersion(majorVersion: 15, minorVersion: 4, patchVersion: 0)
+        #expect(ModaClientUserAgent.resolvedLanguageCode(locale: locale) == "zh-CN")
+        #expect(ModaUpdateUserAgent.resolvedLanguageCode(locale: locale) == "zh-CN")
+
+        let sparkleUA = ModaUpdateUserAgent.makeSparkleUserAgent(
+            bundle: bundle,
+            sparkleBundle: bundle,
+            osVersion: os,
+            architecture: "arm64",
+            locale: locale
+        )
+        #expect(sparkleUA.hasSuffix("; zh-CN)"))
+        #expect(!sparkleUA.hasSuffix("; en)"))
+
+        let clientUA = ModaClientUserAgent.makeClientUserAgent(
+            bundle: bundle,
+            osVersion: os,
+            architecture: "arm64",
+            locale: locale
+        )
+        #expect(clientUA.hasSuffix("; zh-CN)"))
+
+        locale.preference = .english
+        #expect(ModaClientUserAgent.resolvedLanguageCode(locale: locale) == "en")
+        #expect(ModaUpdateUserAgent.makeSparkleUserAgent(
+            bundle: bundle,
+            sparkleBundle: bundle,
+            osVersion: os,
+            architecture: "arm64",
+            locale: locale
+        ).hasSuffix("; en)"))
+
+        locale.preference = .chinese
+        #expect(ModaClientUserAgent.resolvedLanguageCode(locale: locale) == "zh-CN")
+        #expect(ModaUpdateUserAgent.makeSparkleUserAgent(
+            bundle: bundle,
+            sparkleBundle: bundle,
+            osVersion: os,
+            architecture: "arm64",
+            locale: locale
+        ).hasSuffix("; zh-CN)"))
+    }
+
+    @Test("Truncates invalid version/name chars without leaking build metadata or header injection")
+    func sanitizationTruncatesAndFallsBack() throws {
+        // M1: version truncation and digit requirement
+        #expect(ModaClientUserAgent.sanitizeVersion("1.2.3 (456)") == "1.2.3")
+        #expect(ModaClientUserAgent.sanitizeVersion("1.2.3+456") == "1.2.3")
+        #expect(ModaClientUserAgent.sanitizeVersion("1.2.3+build.99") == "1.2.3")
+        #expect(ModaClientUserAgent.sanitizeVersion("1.2.3\r\nX-Injected: 1") == "1.2.3")
+        #expect(ModaClientUserAgent.sanitizeVersion("\r\n1.2.3") == "0.0.0")
+        #expect(ModaClientUserAgent.sanitizeVersion("...") == "0.0.0")
+        #expect(ModaClientUserAgent.sanitizeVersion("---") == "0.0.0")
+        #expect(ModaClientUserAgent.sanitizeVersion("abc") == "0.0.0")
+        #expect(ModaClientUserAgent.sanitizeVersion("+456") == "0.0.0")
+
+        // M1: product name control/newline truncation and alphanumeric requirement
         #expect(ModaClientUserAgent.sanitizeProductName("Moda Hub") == "ModaHub")
         #expect(ModaClientUserAgent.sanitizeProductName("Moda / Bar (Beta)") == "ModaBarBeta")
-        #expect(ModaClientUserAgent.sanitizeVersion("1.2.3 (456)") == "1.2.3")
+        #expect(ModaClientUserAgent.sanitizeProductName("Moda\r\nX-Injected: 1") == "Moda")
+        #expect(ModaClientUserAgent.sanitizeProductName("Moda\nEvil") == "Moda")
+        #expect(ModaClientUserAgent.sanitizeProductName("\r\nX-Injected: 1") == "ModaApp")
+        #expect(ModaClientUserAgent.sanitizeProductName("...") == "ModaApp")
+        #expect(ModaClientUserAgent.sanitizeProductName("---") == "ModaApp")
+        #expect(ModaClientUserAgent.sanitizeProductName("_._") == "ModaApp")
+
+        let os = OperatingSystemVersion(majorVersion: 15, minorVersion: 4, patchVersion: 1)
+        let injectedUA = ModaUpdateUserAgent.makeSparkleUserAgent(
+            appName: "Moda\r\nX-Injected: 1",
+            shortVersion: "1.2.3+456",
+            sparkleVersion: "2.11.0",
+            osVersion: os,
+            architecture: "arm64",
+            language: "zh-CN"
+        )
+        #expect(injectedUA == "Moda/1.2.3 Sparkle/2.11.0 (macOS/15.4; arm64; zh-CN)")
 
         #expect(ModaClientUserAgent.resolvedAppName(infoDictionary: [
             "CFBundleDisplayName": "Moda Shot",
@@ -195,7 +295,6 @@ struct ModaUpdateUserAgentTests {
         defer { try? FileManager.default.removeItem(at: root) }
         #expect(ModaUpdateUserAgent.resolvedSparkleShortVersion(bundle: emptyBundle) == "2.0")
 
-        let os = OperatingSystemVersion(majorVersion: 15, minorVersion: 4, patchVersion: 1)
         let bundleUA = ModaUpdateUserAgent.makeSparkleUserAgent(
             bundle: emptyBundle,
             sparkleBundle: emptyBundle,
@@ -206,7 +305,7 @@ struct ModaUpdateUserAgentTests {
         #expect(bundleUA == "ModaApp/0.0.0 Sparkle/2.0 (macOS/15.4; arm64; en)")
     }
 
-    @Test("ModaHub reuses environment suffix and client UA helper without Sparkle token")
+    @Test("ModaHub reuses environment suffix and client UA helper with safe nameOverride fallback")
     func modaHubReuseFormat() throws {
         let os = OperatingSystemVersion(majorVersion: 26, minorVersion: 2, patchVersion: 0)
         let suffix = ModaUpdateUserAgent.environmentSuffix(
@@ -234,14 +333,43 @@ struct ModaUpdateUserAgentTests {
         #expect(forwardedHubUA == directHubUA)
         #expect(try matchesRegex(#"^(?:ModaHub/)|CFNetwork/"#, in: directHubUA))
         #expect(try !matchesRegex(#"Sparkle/"#, in: directHubUA))
+
+        // L2: invalid/empty nameOverride falls back to bundle display/bundle name
+        let (root, bundle) = try makeTempBundle(info: [
+            "CFBundleIdentifier": "com.modainnovation.test.huboverride",
+            "CFBundleDisplayName": "modaShot",
+            "CFBundleShortVersionString": "0.20.0",
+        ])
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        for badOverride in ["", "   ", "...", "\r\nEvil"] {
+            let ua = ModaClientUserAgent.makeClientUserAgent(
+                bundle: bundle,
+                nameOverride: badOverride,
+                osVersion: os,
+                architecture: "arm64",
+                language: "en"
+            )
+            #expect(ua == "modaShot/0.20.0 (macOS/26.2; arm64; en)", "Override: \(badOverride)")
+        }
+
+        let validOverrideUA = ModaClientUserAgent.makeClientUserAgent(
+            bundle: bundle,
+            nameOverride: "Moda Hub",
+            osVersion: os,
+            architecture: "arm64",
+            language: "en"
+        )
+        #expect(validOverrideUA == "ModaHub/0.20.0 (macOS/26.2; arm64; en)")
     }
 
-    @Test("UpdateCenter applies low-entropy userAgentString and keeps system profiling disabled")
+    @Test("UpdateCenter applies low-entropy UA, refreshes live on ModaLocale changes, and keeps profiling disabled")
     @MainActor
     func updateCenterAppliesUserAgentAndPreservesPrivacyBaseline() throws {
         let publicKey = Curve25519.Signing.PrivateKey().publicKey.rawRepresentation.base64EncodedString()
         let info: [String: Any] = [
             "CFBundleIdentifier": "com.modainnovation.modashot.uatest",
+            "CFBundleDevelopmentRegion": "en",
             "CFBundleDisplayName": "modaShot",
             "CFBundleShortVersionString": "0.20.0",
             "CFBundleVersion": "20",
@@ -270,16 +398,37 @@ struct ModaUpdateUserAgentTests {
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
-        let center = UpdateCenter(bundle: bundle, defaults: defaults)
-        let expectedUA = ModaUpdateUserAgent.makeSparkleUserAgent(bundle: bundle)
+        let (localeSuiteName, localeDefaults, locale) = makeLocale(
+            .system,
+            preferredLanguages: ["zh-Hans-CN", "en-US"]
+        )
+        defer { localeDefaults.removePersistentDomain(forName: localeSuiteName) }
+
+        let center = UpdateCenter(bundle: bundle, defaults: defaults, locale: locale)
+        let expectedInitialUA = ModaUpdateUserAgent.makeSparkleUserAgent(bundle: bundle, locale: locale)
+        #expect(expectedInitialUA.hasSuffix("; zh-CN)"))
+
         let previewUpdater = center.makeUpdater()
-        #expect(previewUpdater.userAgentString == expectedUA)
+        #expect(previewUpdater.userAgentString == expectedInitialUA)
         #expect(!previewUpdater.sendsSystemProfile)
 
         center.start()
-        #expect(center.configuredUserAgentString == expectedUA)
+        #expect(center.configuredUserAgentString == expectedInitialUA)
         #expect(center.configuredSendsSystemProfile == false)
-        #expect(try firstRegexCapture(#"/(\d{1,4}\.\d{1,4}\.\d{1,4}) Sparkle/"#, in: expectedUA) == "0.20.0")
+        #expect(try firstRegexCapture(#"/(\d{1,4}\.\d{1,4}\.\d{1,4}) Sparkle/"#, in: expectedInitialUA) == "0.20.0")
+
+        // Live refresh when ModaLocale changes at runtime
+        locale.preference = .english
+        let expectedEnglishUA = ModaUpdateUserAgent.makeSparkleUserAgent(bundle: bundle, locale: locale)
+        #expect(expectedEnglishUA.hasSuffix("; en)"))
+        #expect(center.configuredUserAgentString == expectedEnglishUA)
+        #expect(center.configuredSendsSystemProfile == false)
+
+        locale.preference = .chinese
+        let expectedChineseUA = ModaUpdateUserAgent.makeSparkleUserAgent(bundle: bundle, locale: locale)
+        #expect(expectedChineseUA.hasSuffix("; zh-CN)"))
+        #expect(center.configuredUserAgentString == expectedChineseUA)
+        #expect(center.configuredSendsSystemProfile == false)
 
         var permissionResponse: SUUpdatePermissionResponse?
         center.show(SPUUpdatePermissionRequest(systemProfile: [])) { permissionResponse = $0 }
@@ -289,12 +438,14 @@ struct ModaUpdateUserAgentTests {
     @Test("ModaUpdateView renders concise bilingual automatic update check disclosure")
     @MainActor
     func sharedUpdateViewDisclosureLocalization() {
-        let zh = makeLocale(.chinese)
-        let en = makeLocale(.english)
+        let (zhSuite, zhDefaults, zh) = makeLocale(.chinese)
+        defer { zhDefaults.removePersistentDomain(forName: zhSuite) }
+        let (enSuite, enDefaults, en) = makeLocale(.english)
+        defer { enDefaults.removePersistentDomain(forName: enSuite) }
         let center = UpdateCenter(bundle: .main)
 
-        let expectedZh = "自动检查更新时会附带应用版本、macOS 主次版本、芯片架构与界面语言（不含个人或硬件信息），关闭后停止联网。"
-        let expectedEn = "Automatic update checks include the app version, macOS major.minor version, architecture, and interface language (no personal or hardware details). Turn off to stop update requests."
+        let expectedZh = "自动检测更新时会附带应用版本、macOS 主次版本、芯片架构与界面语言（不含个人或硬件信息）；关闭后不再自动联网检测。"
+        let expectedEn = "Automatic update checks include the app version, macOS major.minor version, architecture, and interface language (no personal or hardware details). Turn off to stop automatic update requests."
 
         let zhView = ModaUpdateView(productSuffix: "Shot", center: center, autoStart: false, locale: zh)
         let enView = ModaUpdateView(productSuffix: "Shot", center: center, autoStart: false, locale: en)

@@ -26,19 +26,21 @@ public enum ModaUpdateUserAgent {
         ModaClientUserAgent.normalizedLanguageCode(identifier)
     }
 
+    public static func resolvedLanguageCode(locale: ModaLocale = .shared) -> String {
+        ModaClientUserAgent.resolvedLanguageCode(locale: locale)
+    }
+
     public static func environmentSuffix(
         osVersion: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion,
         architecture: String = ModaClientUserAgent.currentArchitecture,
         language: String? = nil,
-        bundle: Bundle = .main,
-        preferredLanguages: [String] = Locale.preferredLanguages
+        locale: ModaLocale = .shared
     ) -> String {
         ModaClientUserAgent.environmentSuffix(
             osVersion: osVersion,
             architecture: architecture,
             language: language,
-            bundle: bundle,
-            preferredLanguages: preferredLanguages
+            locale: locale
         )
     }
 
@@ -48,8 +50,7 @@ public enum ModaUpdateUserAgent {
         osVersion: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion,
         architecture: String = ModaClientUserAgent.currentArchitecture,
         language: String? = nil,
-        bundle: Bundle = .main,
-        preferredLanguages: [String] = Locale.preferredLanguages
+        locale: ModaLocale = .shared
     ) -> String {
         ModaClientUserAgent.makeClientUserAgent(
             name: name,
@@ -57,8 +58,25 @@ public enum ModaUpdateUserAgent {
             osVersion: osVersion,
             architecture: architecture,
             language: language,
+            locale: locale
+        )
+    }
+
+    public static func makeClientUserAgent(
+        bundle: Bundle = .main,
+        nameOverride: String? = nil,
+        osVersion: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion,
+        architecture: String = ModaClientUserAgent.currentArchitecture,
+        language: String? = nil,
+        locale: ModaLocale = .shared
+    ) -> String {
+        ModaClientUserAgent.makeClientUserAgent(
             bundle: bundle,
-            preferredLanguages: preferredLanguages
+            nameOverride: nameOverride,
+            osVersion: osVersion,
+            architecture: architecture,
+            language: language,
+            locale: locale
         )
     }
 
@@ -69,8 +87,7 @@ public enum ModaUpdateUserAgent {
         osVersion: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion,
         architecture: String = ModaClientUserAgent.currentArchitecture,
         language: String? = nil,
-        bundle: Bundle = .main,
-        preferredLanguages: [String] = Locale.preferredLanguages
+        locale: ModaLocale = .shared
     ) -> String {
         let safeAppName = ModaClientUserAgent.sanitizeProductName(appName)
         let safeShortVersion = ModaClientUserAgent.sanitizeVersion(shortVersion)
@@ -82,8 +99,7 @@ public enum ModaUpdateUserAgent {
             osVersion: osVersion,
             architecture: architecture,
             language: language,
-            bundle: bundle,
-            preferredLanguages: preferredLanguages
+            locale: locale
         )
         return "\(safeAppName)/\(safeShortVersion) Sparkle/\(safeSparkleVersion) \(suffix)"
     }
@@ -94,7 +110,7 @@ public enum ModaUpdateUserAgent {
         osVersion: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion,
         architecture: String = ModaClientUserAgent.currentArchitecture,
         language: String? = nil,
-        preferredLanguages: [String] = Locale.preferredLanguages
+        locale: ModaLocale = .shared
     ) -> String {
         let info = bundle.infoDictionary
         let appName = ModaClientUserAgent.resolvedAppName(infoDictionary: info)
@@ -108,8 +124,7 @@ public enum ModaUpdateUserAgent {
             osVersion: osVersion,
             architecture: architecture,
             language: language,
-            bundle: bundle,
-            preferredLanguages: preferredLanguages
+            locale: locale
         )
     }
 }

@@ -475,24 +475,71 @@ struct ModaAppCoreTests {
     }
 
     @Test("ModaClientUserAgent builds low-entropy client UAs without importing ModaUpdate or Sparkle")
-    func clientUserAgentReuseFromAppCore() {
+    func clientUserAgentReuseFromAppCore() throws {
+        let suiteName = "ModaAppCoreTests.ua.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let locale = ModaLocale(defaults: defaults, preferredLanguages: { ["zh-Hans-CN", "en-US"] })
         let os = OperatingSystemVersion(majorVersion: 26, minorVersion: 2, patchVersion: 1)
+
+        #expect(ModaClientUserAgent.resolvedLanguageCode(locale: locale) == "zh-CN")
         let suffix = ModaClientUserAgent.environmentSuffix(
             osVersion: os,
             architecture: "arm64",
-            language: "zh-Hans-CN"
+            locale: locale
         )
         #expect(suffix == "(macOS/26.2; arm64; zh-CN)")
 
         let hubUA = ModaClientUserAgent.makeClientUserAgent(
             name: "Moda Hub",
-            version: "1.2.0",
+            version: "1.2.0+456",
             osVersion: os,
             architecture: "arm64",
-            language: "zh-Hans-CN"
+            locale: locale
         )
         #expect(hubUA == "ModaHub/1.2.0 (macOS/26.2; arm64; zh-CN)")
         #expect(!hubUA.contains("26.2.1"))
+        #expect(!hubUA.contains("456"))
         #expect(!hubUA.contains("Sparkle/"))
+
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ModaAppCoreUA-\(UUID().uuidString)", isDirectory: true)
+        let appURL = root.appendingPathComponent("HubApp.app", isDirectory: true)
+        let contentsURL = appURL.appendingPathComponent("Contents", isDirectory: true)
+        try FileManager.default.createDirectory(at: contentsURL, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let plist: [String: Any] = [
+            "CFBundleIdentifier": "com.modainnovation.modahub.test",
+            "CFBundleDevelopmentRegion": "en",
+            "CFBundleDisplayName": "ModaHub",
+            "CFBundleShortVersionString": "1.2.0",
+        ]
+        let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+        try data.write(to: contentsURL.appendingPathComponent("Info.plist"))
+        let bundle = try #require(Bundle(url: appURL))
+
+        #expect(
+            ModaClientUserAgent.makeClientUserAgent(
+                bundle: bundle,
+                nameOverride: "...",
+                osVersion: os,
+                architecture: "arm64",
+                locale: locale
+            ) == "ModaHub/1.2.0 (macOS/26.2; arm64; zh-CN)"
+        )
+
+        locale.preference = .english
+        #expect(ModaClientUserAgent.resolvedLanguageCode(locale: locale) == "en")
+        #expect(
+            ModaClientUserAgent.makeClientUserAgent(
+                bundle: bundle,
+                nameOverride: "",
+                osVersion: os,
+                architecture: "arm64",
+                locale: locale
+            ) == "ModaHub/1.2.0 (macOS/26.2; arm64; en)"
+        )
     }
 }

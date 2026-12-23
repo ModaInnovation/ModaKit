@@ -10,6 +10,8 @@ public struct ModaSegmentedPicker<Value: Hashable>: View {
     public let title: String
     @Binding public var selection: Value
     public let options: [Value]
+    /// 放在胶囊形工具条里时设为 true，和周围形状一致。
+    public let capsule: Bool
     public let label: (Value) -> String
     public let accessibilityLabel: (Value) -> String
 
@@ -30,12 +32,14 @@ public struct ModaSegmentedPicker<Value: Hashable>: View {
         _ title: String,
         selection: Binding<Value>,
         options: [Value],
+        capsule: Bool = false,
         label: @escaping (Value) -> String,
         accessibilityLabel: ((Value) -> String)? = nil
     ) {
         self.title = title
         self._selection = selection
         self.options = options
+        self.capsule = capsule
         self.label = label
         self.accessibilityLabel = accessibilityLabel ?? label
     }
@@ -47,7 +51,7 @@ public struct ModaSegmentedPicker<Value: Hashable>: View {
             }
         }
         .padding(2)
-        .background(ModaTheme.surfaceWell, in: RoundedRectangle(cornerRadius: ModaRadius.control, style: .continuous))
+        .background(ModaTheme.surfaceWell, in: RoundedRectangle(cornerRadius: capsule ? metrics.height : ModaRadius.control, style: .continuous))
         .opacity(enabled ? 1 : 0.45)
         .fixedSize()
         .focusable(enabled)
@@ -64,7 +68,7 @@ public struct ModaSegmentedPicker<Value: Hashable>: View {
 
     private func segment(_ option: Value) -> some View {
         let selected = option == selection
-        let shape = RoundedRectangle(cornerRadius: ModaRadius.control - 2, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: capsule ? metrics.height : ModaRadius.control - 2, style: .continuous)
         return Button { selection = option } label: {
             // 隐藏的粗体撑住宽度，切换选中项时控件不会抖动。
             Text(label(option)).fontWeight(.semibold).hidden()

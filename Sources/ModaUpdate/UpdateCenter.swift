@@ -41,7 +41,7 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
     internal static let pendingUpdateRelaunchVersionKey = "ModaKit.UpdateCenter.pendingRelaunchVersion"
     public static let defaultUpdateRelaunchTTL: TimeInterval = 120
 
-    private final class TerminateObserverBox {
+    private final class NotificationObserverBox {
         let notificationCenter: NotificationCenter
         var observer: NSObjectProtocol?
 
@@ -58,7 +58,9 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
 
     private let bundle: Bundle
     private let defaults: UserDefaults
-    private let terminateObserverBox: TerminateObserverBox
+    private let locale: ModaLocale
+    private let terminateObserverBox: NotificationObserverBox
+    private let localeObserverBox: NotificationObserverBox
     private var updater: SPUUpdater?
     private var cancellation: (() -> Void)?
     private var choice: ((SPUUserUpdateChoice) -> Void)?
@@ -141,13 +143,16 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
         defaultAutomaticChecks: Bool = true,
         defaults: UserDefaults = .standard,
         notificationCenter: NotificationCenter = .default,
-        operationLock: ModaUpdateOperationLock? = nil
+        operationLock: ModaUpdateOperationLock? = nil,
+        locale: ModaLocale = .shared
     ) {
         ModaUpdateLocalization.register()
         self.bundle = bundle
         self.defaultAutomaticChecks = defaultAutomaticChecks
         self.defaults = defaults
-        self.terminateObserverBox = TerminateObserverBox(notificationCenter: notificationCenter)
+        self.locale = locale
+        self.terminateObserverBox = NotificationObserverBox(notificationCenter: notificationCenter)
+        self.localeObserverBox = NotificationObserverBox(notificationCenter: .default)
         self.automatic = defaultAutomaticChecks
         self.operationLock = operationLock
         self.updateOwner = "sparkle:\(bundle.bundleIdentifier ?? "unknown"):\(UUID().uuidString)"
@@ -161,6 +166,50 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
                 self?.commitPendingRelaunchOnTerminate()
             }
         }
+        self.localeObserverBox.observer = NotificationCenter.default.addObserver(
+            forName: ModaLocale.changedNotification,
+            object: locale,
+            queue: nil
+        ) { [weak self] _ in
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    self?.refreshUserAgent()
+                }
+            } else {
+                Task { @MainActor [weak self] in
+                    self?.refreshUserAgent()
+                }
+            }
+        }
+    }
+
+    internal var configuredUserAgentString: String? {
+        updater?.userAgentString
+    }
+
+    internal var configuredSendsSystemProfile: Bool? {
+        updater?.sendsSystemProfile
+    }
+
+    internal func refreshUserAgent() {
+        updater?.userAgentString = ModaUpdateUserAgent.makeSparkleUserAgent(
+            bundle: bundle,
+            locale: locale
+        )
+    }
+
+    internal func makeUpdater() -> SPUUpdater {
+        let updater = SPUUpdater(
+            hostBundle: bundle,
+            applicationBundle: bundle,
+            userDriver: self,
+            delegate: self
+        )
+        updater.userAgentString = ModaUpdateUserAgent.makeSparkleUserAgent(
+            bundle: bundle,
+            locale: locale
+        )
+        return updater
     }
 
     public func start() {
@@ -177,7 +226,7 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
             }
             return
         }
-        let updater = SPUUpdater(hostBundle: bundle, applicationBundle: bundle, userDriver: self, delegate: self)
+        let updater = makeUpdater()
         do {
             try updater.start()
             self.updater = updater

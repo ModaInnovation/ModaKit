@@ -162,6 +162,8 @@ public struct ModaSwitchStyle: ToggleStyle {
                 }
                 .buttonStyle(.plain)
             }
+            // 先合成再变淡，否则停用时滑块和底色会混在一起看不清。
+            .compositingGroup()
             .opacity(enabled ? 1 : 0.45)
             .animation(ModaMotion.animation(ModaMotion.quick, reducedMotion: reducedMotion), value: configuration.isOn)
             .accessibilityRepresentation {

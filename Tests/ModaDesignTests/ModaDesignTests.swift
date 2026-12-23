@@ -617,11 +617,15 @@ struct ModaDesignTests {
             host.frame = CGRect(x: 0, y: 0, width: 500, height: host.fittingSize.height)
             host.layoutSubtreeIfNeeded()
 
-            // Some macOS versions also host the leading labels as subviews, so keep the trailing half.
-            let controls = host.subviews.filter { $0.frame.maxX > 250 }
-            #expect(controls.count == 2)
-            for control in controls {
-                #expect(abs(control.frame.maxX - 500) < 4, "\(type(of: control)) ends at \(control.frame.maxX)")
+            // The controls are drawn by SwiftUI, so measure the rendered pixels instead of looking for AppKit views.
+            let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+            let scale = Double(bitmap.pixelsWide) / 500
+            for row in 0..<2 {
+                let lines = (row * bitmap.pixelsHigh / 2)..<((row + 1) * bitmap.pixelsHigh / 2)
+                let trailing = (0..<bitmap.pixelsWide).last { x in lines.contains { (bitmap.colorAt(x: x, y: $0)?.alphaComponent ?? 0) > 0.02 } }
+                let edge = Double(try #require(trailing) + 1) / scale
+                #expect(abs(edge - 500) < 2, "\(language) row \(row) ends at \(edge)")
             }
         }
     }

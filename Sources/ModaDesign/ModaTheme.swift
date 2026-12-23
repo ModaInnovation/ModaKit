@@ -201,7 +201,7 @@ public enum ModaTheme {
 
     public static let nsWell = dynamicNSColor(
         name: "ModaTheme.well",
-        light: NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.045),
+        light: srgb(0x2B3470, alpha: 0.06),
         dark: NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.06),
         lightHighContrast: NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.09),
         darkHighContrast: NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.12)

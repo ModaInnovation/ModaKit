@@ -215,6 +215,23 @@ public enum ModaTheme {
         darkHighContrast: NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.07)
     )
 
+    /// 叠在系统侧栏材质上的冷调底色，保留少量通透感。
+    public static let nsSidebarTint = dynamicNSColor(
+        name: "ModaTheme.sidebarTint",
+        light: srgb(0xECEEF6, alpha: 0.82),
+        dark: srgb(0x202129, alpha: 0.72),
+        lightHighContrast: srgb(0xE4E7F1),
+        darkHighContrast: srgb(0x17181D)
+    )
+
+    public static let nsSwitchOff = dynamicNSColor(
+        name: "ModaTheme.switchOff",
+        light: srgb(0xC5C9D6),
+        dark: srgb(0x4B4F5C),
+        lightHighContrast: srgb(0x7F8597),
+        darkHighContrast: srgb(0x7D8395)
+    )
+
     public static let nsSelectedFill = dynamicNSColor(
         name: "ModaTheme.selectedFill",
         light: srgb(0x515ADD, alpha: 0.12),
@@ -293,6 +310,8 @@ public enum ModaTheme {
     public static let accentText = Color(nsColor: nsAccentText)
     public static let selectedText = Color(nsColor: nsSelectedText)
     public static let accentSubtle = selectedFill
+    public static let sidebarTint = Color(nsColor: nsSidebarTint)
+    public static let switchOff = Color(nsColor: nsSwitchOff)
 
     // MARK: - Brand Font & Resources
 

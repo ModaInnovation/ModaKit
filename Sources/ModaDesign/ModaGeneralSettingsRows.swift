@@ -27,16 +27,13 @@ public struct ModaAppearanceRow: View {
         )
 
         ModaSettingRow(locale.localized("外观"), symbol, detail: detail) {
-            Picker(locale.localized("外观"), selection: selection) {
-                ForEach(ModaAppearanceMode.allCases) { mode in
-                    Text(mode.shortTitle(in: locale))
-                        .tag(mode)
-                        .accessibilityLabel(mode.title(in: locale))
-                }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .accessibilityLabel(locale.localized("外观"))
+            ModaSegmentedPicker(
+                locale.localized("外观"),
+                selection: selection,
+                options: ModaAppearanceMode.allCases,
+                label: { $0.shortTitle(in: locale) },
+                accessibilityLabel: { $0.title(in: locale) }
+            )
         }
     }
 }
@@ -63,14 +60,17 @@ public struct ModaLanguageRow: View {
         )
 
         ModaSettingRow(locale.localized("语言"), symbol, detail: detail) {
-            Picker(locale.localized("语言"), selection: selection) {
-                Text(locale.localized("跟随系统")).tag(ModaLanguage.system)
-                Text(verbatim: "简体中文").tag(ModaLanguage.chinese)
-                Text(verbatim: "English").tag(ModaLanguage.english)
+            ModaMenuPicker(
+                locale.localized("语言"),
+                selection: selection,
+                options: [ModaLanguage.system, .chinese, .english]
+            ) { language in
+                switch language {
+                case .system: locale.localized("跟随系统")
+                case .chinese: "简体中文"
+                case .english: "English"
+                }
             }
-            .pickerStyle(.menu)
-            .labelsHidden()
-            .accessibilityLabel(locale.localized("语言"))
         }
     }
 }

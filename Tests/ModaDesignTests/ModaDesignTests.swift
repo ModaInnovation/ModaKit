@@ -115,6 +115,15 @@ struct ModaDesignTests {
         return (max(l1, l2) + 0.05) / (min(l1, l2) + 0.05)
     }
 
+    @Test("Segmented picker arrow keys stop at both ends")
+    func segmentedPickerNeighbor() {
+        let options = ["a", "b", "c"]
+        #expect(ModaSegmentedPicker<String>.neighbor(of: "a", in: options, delta: 1) == "b")
+        #expect(ModaSegmentedPicker<String>.neighbor(of: "c", in: options, delta: 1) == nil)
+        #expect(ModaSegmentedPicker<String>.neighbor(of: "a", in: options, delta: -1) == nil)
+        #expect(ModaSegmentedPicker<String>.neighbor(of: "x", in: options, delta: 1) == nil)
+    }
+
     @Test("Sidebar selected text, accent text, and prominent buttons meet WCAG AA contrast in Light, Dark, and High Contrast")
     func wcagContrastForSidebarAndAccents() throws {
         let darkSidebarTypical: (r: CGFloat, g: CGFloat, b: CGFloat) = (0x30 / 255.0, 0x32 / 255.0, 0x3A / 255.0)
@@ -494,6 +503,8 @@ struct ModaDesignTests {
         _ = ModaSettingRow("Icon Row", "gear", detail: "Detail") { Text("Value") }
         _ = ModaSettingsDivider()
         _ = ModaSettingsDivider(hasIcon: true)
+        _ = ModaSegmentedPicker("Sort", selection: .constant(1), options: [1, 2]) { "\($0)" }.body
+        _ = ModaMenuPicker("Language", selection: .constant(1), options: [1, 2]) { "\($0)" }.body
         _ = ModaVisualEffectView(material: .sidebar, blendingMode: .behindWindow)
         _ = ModaInlineBanner(tone: .warning, message: "Permission needed", title: "Action Required", actionTitle: "Open", onAction: {}, onDismiss: {})
         _ = ModaEmptyState(symbol: "tray", title: "No Items", message: "Copied items will appear here.", actionTitle: "Learn More", onAction: {})

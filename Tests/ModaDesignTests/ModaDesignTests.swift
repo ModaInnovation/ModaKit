@@ -135,6 +135,34 @@ struct ModaDesignTests {
         #expect(ModaSegmentedPicker<String>.neighbor(of: "x", in: options, delta: 1) == nil)
     }
 
+    /// 点击选项后不能抢走键盘焦点，否则系统会在控件外画一圈方框。
+    @Test @MainActor func clickingSegmentedPickerSelectsWithoutTakingFocus() throws {
+        final class KeyWindow: NSWindow {
+            override var isKeyWindow: Bool { true }
+            override var canBecomeKey: Bool { true }
+        }
+        _ = NSApplication.shared
+        var selection = 1
+        let picker = ModaSegmentedPicker("Metric", selection: Binding(get: { selection }, set: { selection = $0 }), options: [1, 2]) { "Option \($0)" }
+        let host = NSHostingView(rootView: picker)
+        let window = KeyWindow(contentRect: CGRect(origin: .zero, size: host.fittingSize), styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.orderFrontRegardless()
+        defer { window.close() }
+        window.makeFirstResponder(nil)
+        host.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date() + 0.2)
+        let point = CGPoint(x: host.bounds.width * 0.75, y: host.bounds.midY)
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            window.sendEvent(try #require(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                                            windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)))
+            RunLoop.main.run(until: Date() + 0.1)
+        }
+        #expect(selection == 2)
+        #expect(window.firstResponder === window)
+    }
+
     @Test("Sidebar selected text, accent text, and prominent buttons meet WCAG AA contrast in Light, Dark, and High Contrast")
     func wcagContrastForSidebarAndAccents() throws {
         let darkSidebarTypical: (r: CGFloat, g: CGFloat, b: CGFloat) = (0x30 / 255.0, 0x32 / 255.0, 0x3A / 255.0)

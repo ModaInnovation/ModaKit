@@ -54,7 +54,9 @@ public struct ModaSegmentedPicker<Value: Hashable>: View {
         .background(ModaTheme.surfaceWell, in: RoundedRectangle(cornerRadius: capsule ? metrics.height : ModaRadius.control, style: .continuous))
         .opacity(enabled ? 1 : 0.45)
         .fixedSize()
-        .focusable(enabled)
+        // 和系统按钮一致：只有用键盘切换时才拿焦点，鼠标点击不会留下焦点框。
+        .contentShape(.focusEffect, RoundedRectangle(cornerRadius: capsule ? metrics.height : ModaRadius.control, style: .continuous))
+        .focusable(enabled, interactions: .activate)
         .onKeyPress(.leftArrow) { move(by: -1) }
         .onKeyPress(.rightArrow) { move(by: 1) }
         .animation(ModaMotion.animation(ModaMotion.quick, reducedMotion: reducedMotion), value: selection)

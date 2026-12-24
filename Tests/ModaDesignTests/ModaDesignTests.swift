@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import ObjectiveC
 import ServiceManagement
 import SwiftUI
 import Testing
@@ -124,6 +125,194 @@ struct ModaDesignTests {
         #expect(width("PNG") < 80)
         let long = width(String(repeating: "Very long template name ", count: 6))
         #expect(long > 180 && long < 230)
+    }
+
+    @MainActor
+    private final class MenuCaptureBox {
+        var items: [(title: String, state: NSControl.StateValue, isEnabled: Bool)] = []
+        var matched: (target: AnyObject, action: Selector, item: NSMenuItem)?
+    }
+
+    @MainActor
+    private func inspectMenuPickerItems<V: View>(
+        for view: V,
+        appearanceName: NSAppearance.Name = .aqua,
+        size: CGSize = CGSize(width: 460, height: 60),
+        clickPoint: CGPoint = CGPoint(x: 420, y: 30),
+        selectTitle: String? = nil
+    ) throws -> [(title: String, state: NSControl.StateValue, isEnabled: Bool)] {
+        _ = NSApplication.shared
+        let box = MenuCaptureBox()
+
+        @MainActor
+        func recordMenu(_ menu: NSMenu) {
+            menu.delegate?.menuNeedsUpdate?(menu)
+            box.items = menu.items
+                .filter { !$0.isSeparatorItem }
+                .map { ($0.title, $0.state, $0.isEnabled) }
+            if let selectTitle,
+               let item = menu.items.first(where: { $0.title == selectTitle }),
+               let target = item.target,
+               let action = item.action {
+                box.matched = (target, action, item)
+            }
+        }
+
+        var cleanup: (() -> Void)?
+        if let implClass: AnyClass = NSClassFromString("NSCocoaMenuImpl") {
+            let selector = NSSelectorFromString(
+                "popUpMenu:atLocation:width:view:selectedItemIndexProvider:font:positioningRect:flags:options:"
+            )
+            if let method = class_getInstanceMethod(implClass, selector),
+               method_getNumberOfArguments(method) == 11,
+               let encoding = method_getTypeEncoding(method),
+               String(cString: encoding).hasPrefix("v") {
+                let originalIMP = method_getImplementation(method)
+                let block: @convention(block) (
+                    AnyObject, NSMenu, CGPoint, CGFloat, NSView?, AnyObject?, NSFont?, CGRect, UInt64, AnyObject?
+                ) -> Void = { _, menu, _, _, _, _, _, _, _, _ in
+                    MainActor.assumeIsolated {
+                        recordMenu(menu)
+                    }
+                }
+                let replacementIMP = imp_implementationWithBlock(block)
+                method_setImplementation(method, replacementIMP)
+                cleanup = {
+                    method_setImplementation(method, originalIMP)
+                    imp_removeBlock(replacementIMP)
+                }
+            }
+        }
+        if cleanup == nil {
+            let observer = NotificationCenter.default.addObserver(
+                forName: NSMenu.didBeginTrackingNotification,
+                object: nil,
+                queue: .main
+            ) { note in
+                MainActor.assumeIsolated {
+                    guard let menu = note.object as? NSMenu else { return }
+                    recordMenu(menu)
+                    if let escape = NSEvent.keyEvent(
+                        with: .keyDown,
+                        location: .zero,
+                        modifierFlags: [],
+                        timestamp: ProcessInfo.processInfo.systemUptime,
+                        windowNumber: 0,
+                        context: nil,
+                        characters: "\u{1B}",
+                        charactersIgnoringModifiers: "\u{1B}",
+                        isARepeat: false,
+                        keyCode: 53
+                    ) {
+                        NSApp.postEvent(escape, atStart: true)
+                    }
+                }
+            }
+            cleanup = { NotificationCenter.default.removeObserver(observer) }
+        }
+        defer { cleanup?() }
+
+        let window = NSWindow(
+            contentRect: CGRect(origin: CGPoint(x: -4000, y: -4000), size: size),
+            styleMask: .borderless,
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.appearance = NSAppearance(named: appearanceName)
+        let host = NSHostingView(rootView: view.frame(width: size.width, height: size.height))
+        host.sizingOptions = []
+        window.contentView = host
+        window.orderBack(nil)
+        defer {
+            window.orderOut(nil)
+            window.contentView = nil
+        }
+        window.displayIfNeeded()
+        host.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date() + 0.05)
+
+        let timestamp = ProcessInfo.processInfo.systemUptime
+        let down = try #require(NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: clickPoint,
+            modifierFlags: [],
+            timestamp: timestamp,
+            windowNumber: window.windowNumber,
+            context: nil,
+            eventNumber: 1,
+            clickCount: 1,
+            pressure: 1
+        ))
+        let up = try #require(NSEvent.mouseEvent(
+            with: .leftMouseUp,
+            location: clickPoint,
+            modifierFlags: [],
+            timestamp: timestamp + 0.01,
+            windowNumber: window.windowNumber,
+            context: nil,
+            eventNumber: 2,
+            clickCount: 1,
+            pressure: 0
+        ))
+        window.sendEvent(down)
+        window.sendEvent(up)
+        RunLoop.main.run(until: Date() + 0.1)
+
+        if let matched = box.matched {
+            _ = matched.target.perform(matched.action, with: matched.item)
+            RunLoop.main.run(until: Date() + 0.05)
+        }
+        return box.items
+    }
+
+    @Test("ModaMenuPicker renders readable menu item titles inside ModaSettingRow and ModaSwitchStyle")
+    @MainActor
+    func menuPickerItemsVisibleInsideSettingRow() throws {
+        // Chinese labels across both Light and Dark appearances, plus selection callback verification.
+        for appearanceName in [NSAppearance.Name.aqua, .darkAqua] {
+            var selection = 8
+            let binding = Binding(get: { selection }, set: { selection = $0 })
+            let items = try inspectMenuPickerItems(
+                for: ModaSettingRow("每行图标数") {
+                    ModaMenuPicker("每行图标数", selection: binding, options: [4, 8, 12]) { "每行 \($0) 个" }
+                },
+                appearanceName: appearanceName,
+                selectTitle: "每行 12 个"
+            )
+            #expect(items.map(\.title) == ["每行 4 个", "每行 8 个", "每行 12 个"])
+            #expect(items.allSatisfy { $0.isEnabled })
+            #expect(items.map(\.state) == [.off, .on, .off])
+            #expect(selection == 12)
+        }
+
+        // English labels via ModaLanguageRow (wraps ModaMenuPicker inside ModaSettingRow).
+        let suiteName = "ModaMenuPickerLanguageTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let locale = ModaLocale(defaults: defaults, preferredLanguages: { ["en-US"] })
+        let languageItems = try inspectMenuPickerItems(
+            for: ModaLanguageRow(locale: locale),
+            appearanceName: .aqua
+        )
+        #expect(languageItems.map(\.title) == ["Follow System", "简体中文", "English"])
+        #expect(languageItems.allSatisfy { $0.isEnabled })
+        #expect(languageItems.map(\.state) == [.on, .off, .off])
+
+        // Long-title truncation remains intact under .toggleStyle(.modaSwitch), and popup keeps full title.
+        let longTitle = String(repeating: "Very long template name ", count: 6)
+        let longWidth = NSHostingView(
+            rootView: ModaMenuPicker("Template", selection: .constant(longTitle), options: [longTitle]) { $0 }
+                .toggleStyle(.modaSwitch)
+        ).fittingSize.width
+        #expect(longWidth > 180 && longWidth < 230)
+        let longItems = try inspectMenuPickerItems(
+            for: ModaSettingRow("Template") {
+                ModaMenuPicker("Template", selection: .constant(longTitle), options: [longTitle]) { $0 }
+            },
+            appearanceName: .aqua
+        )
+        #expect(longItems.map(\.title) == [longTitle])
     }
 
     @Test("Segmented picker arrow keys stop at both ends")

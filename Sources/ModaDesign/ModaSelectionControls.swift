@@ -138,6 +138,9 @@ public struct ModaMenuPicker<Value: Hashable>: View {
             }
             .pickerStyle(.inline)
             .labelsHidden()
+            // `ModaSettingRow` sets `.toggleStyle(.modaSwitch)`; reset to `.automatic`
+            // so SwiftUI renders native menu items with visible titles instead of blank switches.
+            .toggleStyle(.automatic)
         } label: {
             HStack(spacing: 6) {
                 CappedWidth(limit: maxLabelWidth) { Text(label(selection)).lineLimit(1).truncationMode(.middle) }

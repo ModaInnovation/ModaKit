@@ -10,6 +10,7 @@ public enum ModaDeepLinkError: Error, Equatable, Sendable {
 
 public struct ModaDeepLink: Equatable, Hashable, Sendable {
     public static let maxURLLength = 4096
+    private static let maxDecodeDepth = 16
     private static let allowedLoopbackHosts: Set<String> = ["localhost", "127.0.0.1", "::1", "[::1]"]
     private static let unreserved = CharacterSet(
         charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
@@ -28,7 +29,7 @@ public struct ModaDeepLink: Equatable, Hashable, Sendable {
         scheme: ModaAppScheme, action: String, pathSegments: [String] = [], queryItems: [URLQueryItem] = []
     ) throws {
         try Self.validateAction(action)
-        for seg in pathSegments { try Self.validatePathSegment(seg) }
+        for seg in pathSegments { try Self.validatePathSegment(decoded: seg) }
         for item in queryItems {
             try Self.validateQueryName(item.name)
             if let value = item.value { try Self.validateQueryValue(value) }
@@ -56,6 +57,10 @@ public struct ModaDeepLink: Equatable, Hashable, Sendable {
         }
         guard let rawScheme = components.scheme?.lowercased(), !rawScheme.isEmpty else { throw ModaDeepLinkError.invalidURL }
         guard let scheme = ModaAppScheme(rawValue: rawScheme) else { throw ModaDeepLinkError.unsupportedScheme(rawScheme) }
+        guard let authority = rawAuthority(in: rawString), !authority.isEmpty,
+              !authority.contains(":"), !authority.contains("@") else {
+            throw ModaDeepLinkError.unsafeComponent(rawString)
+        }
         let action = components.percentEncodedHost ?? ""
         try validateAction(action)
         let segments = try parsePathSegments(components.percentEncodedPath)
@@ -92,7 +97,7 @@ public struct ModaDeepLink: Equatable, Hashable, Sendable {
         return try rawPath.dropFirst().split(separator: "/", omittingEmptySubsequences: false).map { part in
             let raw = String(part)
             guard !raw.isEmpty, let once = raw.removingPercentEncoding else { throw ModaDeepLinkError.unsafeComponent(raw) }
-            try validatePathSegment(raw)
+            try validatePathSegment(decoded: once, raw: raw)
             return once
         }
     }
@@ -124,17 +129,20 @@ public struct ModaDeepLink: Equatable, Hashable, Sendable {
         }
     }
 
-    private static func validatePathSegment(_ value: String) throws {
-        for layer in decodedLayers(of: value) {
-            if layer.isEmpty || layer.count > 128 || containsControlBytes(layer) || layer.contains("/")
-                || layer.contains("\\") || layer.contains(":") || layer == "." || layer.contains("..") {
-                throw ModaDeepLinkError.unsafeComponent(value)
+    private static func validatePathSegment(decoded: String, raw: String? = nil) throws {
+        guard !decoded.isEmpty, decoded.count <= 128 else {
+            throw ModaDeepLinkError.unsafeComponent(raw ?? decoded)
+        }
+        for layer in [decoded] + (try decodedLayers(of: raw ?? decoded)) {
+            if containsControlBytes(layer) || layer.contains("/") || layer.contains("\\")
+                || layer.contains(":") || layer == "." || layer.contains("..") {
+                throw ModaDeepLinkError.unsafeComponent(raw ?? decoded)
             }
         }
     }
 
     private static func validateQueryValue(_ value: String) throws {
-        for layer in decodedLayers(of: value) {
+        for layer in try decodedLayers(of: value) {
             if containsControlBytes(layer) || layer.contains("\\") || hasTraversalSegment(layer) {
                 throw ModaDeepLinkError.unsafeComponent(value)
             }
@@ -143,6 +151,7 @@ public struct ModaDeepLink: Equatable, Hashable, Sendable {
             if let range = trimmed.range(of: schemePrefixPattern, options: .regularExpression) {
                 let nestedScheme = String(trimmed[range].dropLast()).lowercased()
                 guard (nestedScheme == "http" || nestedScheme == "https"),
+                      let authority = rawAuthority(in: trimmed), hasValidOptionalPort(authority),
                       let nested = URLComponents(string: trimmed),
                       nested.user == nil, nested.password == nil,
                       let rawHost = nested.host?.lowercased(), allowedLoopbackHosts.contains(rawHost),
@@ -153,13 +162,37 @@ public struct ModaDeepLink: Equatable, Hashable, Sendable {
         }
     }
 
-    private static func decodedLayers(of raw: String) -> [String] {
+    private static func decodedLayers(of raw: String) throws -> [String] {
         var layers = [raw], current = raw
-        for _ in 0..<3 {
-            guard current.contains("%"), let next = current.removingPercentEncoding, next != current else { break }
+        for _ in 0..<maxDecodeDepth {
+            guard current.contains("%"), let next = current.removingPercentEncoding, next != current else { return layers }
             layers.append(next); current = next
         }
+        if current.contains("%"), let next = current.removingPercentEncoding, next != current {
+            throw ModaDeepLinkError.unsafeComponent(raw)
+        }
         return layers
+    }
+
+    private static func rawAuthority(in urlString: String) -> Substring? {
+        guard let sep = urlString.range(of: "://") else { return nil }
+        let rest = urlString[sep.upperBound...]
+        let end = rest.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? rest.endIndex
+        return rest[..<end]
+    }
+
+    private static func hasValidOptionalPort(_ authority: Substring) -> Bool {
+        if authority.hasPrefix("[") {
+            guard let close = authority.firstIndex(of: "]") else { return false }
+            let after = authority[authority.index(after: close)...]
+            if after.isEmpty { return true }
+            guard after.hasPrefix(":") else { return false }
+            let port = after.dropFirst()
+            return !port.isEmpty && port.utf8.allSatisfy { (0x30...0x39).contains($0) }
+        }
+        guard let colon = authority.firstIndex(of: ":") else { return true }
+        let port = authority[authority.index(after: colon)...]
+        return !port.isEmpty && port.utf8.allSatisfy { (0x30...0x39).contains($0) }
     }
 
     private static func hasTraversalSegment(_ text: String) -> Bool {

@@ -41,22 +41,65 @@ struct ModaIconAndControlsTests {
         (fg.r * fg.a + bg.r * (1 - fg.a), fg.g * fg.a + bg.g * (1 - fg.a), fg.b * fg.a + bg.b * (1 - fg.a))
     }
 
-    private func hasVisiblePixels(_ image: NSImage, size: Int = 32) -> Bool {
+    private func renderBitmap(_ image: NSImage, size: Int = 32) -> NSBitmapImageRep? {
         guard let rep = NSBitmapImageRep(
             bitmapDataPlanes: nil, pixelsWide: size, pixelsHigh: size,
             bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
             colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
-        ) else { return false }
+        ) else { return nil }
         NSGraphicsContext.saveGraphicsState()
         defer { NSGraphicsContext.restoreGraphicsState() }
         NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
         image.draw(in: NSRect(x: 0, y: 0, width: size, height: size))
+        return rep
+    }
+
+    private func hasVisiblePixels(_ image: NSImage, size: Int = 32) -> Bool {
+        guard let rep = renderBitmap(image, size: size) else { return false }
         for y in 0..<size {
             for x in 0..<size {
                 if (rep.colorAt(x: x, y: y)?.alphaComponent ?? 0) > 0.05 { return true }
             }
         }
         return false
+    }
+
+    private func rowXSpan(_ rep: NSBitmapImageRep, y: Int) -> Int {
+        let xs = (0..<rep.pixelsWide).filter { (rep.colorAt(x: $0, y: y)?.alphaComponent ?? 0) > 0.2 }
+        guard let lo = xs.first, let hi = xs.last else { return 0 }
+        return hi - lo
+    }
+
+    @Test("Icon orientation, bell interior clarity, and settings gear symmetry")
+    @MainActor
+    func iconGeometryRegressions() throws {
+        // NSBitmapImageRep row 0 is the top edge: chevronDown is wide at y=9 (row 36) and narrow apex at y=15 (row 60).
+        let downRep = try #require(renderBitmap(ModaIconRenderer.nsImage(for: .chevronDown, size: 96, strokeWidth: 2), size: 96))
+        let upRep = try #require(renderBitmap(ModaIconRenderer.nsImage(for: .chevronUp, size: 96, strokeWidth: 2), size: 96))
+        #expect(rowXSpan(downRep, y: 36) > rowXSpan(downRep, y: 60) * 2)
+        #expect(rowXSpan(upRep, y: 60) > rowXSpan(upRep, y: 36) * 2)
+
+        // Bell interior at (12, 10) must be clear (no horizontal crossbar), apex (12, 4) and rim (12, 17) opaque.
+        let bellRep = try #require(renderBitmap(ModaIconRenderer.nsImage(for: .bell, size: 96, strokeWidth: 2), size: 96))
+        #expect((bellRep.colorAt(x: 48, y: 40)?.alphaComponent ?? 1) < 0.05)
+        #expect((bellRep.colorAt(x: 48, y: 16)?.alphaComponent ?? 0) > 0.5)
+        #expect((bellRep.colorAt(x: 48, y: 68)?.alphaComponent ?? 0) > 0.5)
+
+        // Settings gear bounding box is centered at (12, 12) and rendered pixels are balanced left/right & top/bottom.
+        let gearBox = ModaIconName.settings.cgPath.boundingBoxOfPath
+        #expect(abs(gearBox.midX - 12) < 0.05 && abs(gearBox.midY - 12) < 0.05)
+        #expect(abs(gearBox.width - gearBox.height) < 0.05)
+        let gearRep = try #require(renderBitmap(ModaIconRenderer.nsImage(for: .settings, size: 96, strokeWidth: 2), size: 96))
+        var left = 0, right = 0, top = 0, bottom = 0
+        for y in 0..<96 {
+            for x in 0..<96 {
+                guard (gearRep.colorAt(x: x, y: y)?.alphaComponent ?? 0) > 0.1 else { continue }
+                if x < 48 { left += 1 } else { right += 1 }
+                if y < 48 { top += 1 } else { bottom += 1 }
+            }
+        }
+        #expect(abs(left - right) <= max(left, right) / 20)
+        #expect(abs(top - bottom) <= max(top, bottom) / 20)
     }
 
     @Test("Every ModaIconName has non-empty 24x24 Lucide path and renders template and tinted NSImages")
@@ -93,7 +136,11 @@ struct ModaIconAndControlsTests {
 
         let en = ModaLocale(defaults: defaults, preferredLanguages: { ["en-US"] })
         let zh = ModaLocale(defaults: defaults, preferredLanguages: { ["zh-Hans"] })
-        #expect(ModaSearchField(text: .constant(""), locale: en).placeholder == "Search...")
+        let dynamicField = ModaSearchField(text: .constant(""), locale: en)
+        #expect(dynamicField.placeholder == "Search…")
+        en.preference = .chinese
+        #expect(dynamicField.placeholder == "搜索…")
+        en.preference = .english
         #expect(ModaSearchField(text: .constant(""), locale: zh).placeholder == "搜索…")
         #expect(ModaSearchField(text: .constant(""), placeholder: "Filter apps", locale: en).placeholder == "Filter apps")
 
@@ -152,26 +199,60 @@ struct ModaIconAndControlsTests {
         #expect(ModaSlider.value(forFraction: 0.75, in: 0...10, step: 2.5) == 7.5)
         #expect(ModaSlider.value(forFraction: 2.0, in: 0...10, step: nil) == 10)
         #expect(ModaSlider.value(forFraction: -1.0, in: 0...10, step: nil) == 0)
+        #expect(ModaSlider.validStep(0) == nil)
+        #expect(ModaSlider.validStep(-2) == nil)
+        #expect(ModaSlider.validStep(.nan) == nil)
+        #expect(ModaSlider.validStep(.infinity) == nil)
+        #expect(ModaSlider.clampedValue(5.3, in: 0...10, step: 0) == 5.3)
+        #expect(ModaSlider.clampedValue(5.3, in: 0...10, step: -1) == 5.3)
+        #expect(ModaSlider.clampedValue(5.3, in: 0...10, step: .nan) == 5.3)
+        #expect(ModaSlider.adjustedValue(from: 99, direction: 1, in: 0...10, step: -5) == 10)
+        #expect(ModaSlider.adjustedValue(from: -50, direction: 1, in: 0...10, step: 2) == 2)
+        #expect(ModaSlider.defaultFormatValue(.nan) == "0")
+        #expect(ModaSlider.defaultFormatValue(.infinity) == "0")
+        #expect(ModaSlider.defaultFormatValue(-.infinity) == "0")
+        #expect(ModaSlider.defaultFormatValue(-0.0) == "0")
+        #expect(ModaSlider.defaultFormatValue(42.0) == "42")
+        #expect(ModaSlider.defaultFormatValue(3.14159) == "3.14")
+        #expect(!ModaSlider.defaultFormatValue(Double(Int.max)).isEmpty)
+        #expect(!ModaSlider.defaultFormatValue(1e30).isEmpty)
+
+        let suite = "ModaSliderLocale.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let en = ModaLocale(defaults: defaults, preferredLanguages: { ["en-US"] }, observeSystemLocaleChanges: false)
+        let zh = ModaLocale(defaults: defaults, preferredLanguages: { ["zh-Hans"] }, observeSystemLocaleChanges: false)
+        #expect(ModaSlider(value: .constant(0.5), locale: en).accessibilityLabelText == "Slider")
+        #expect(ModaSlider(value: .constant(0.5), locale: zh).accessibilityLabelText == "滑块")
 
         let host = NSHostingView(rootView: ModaSlider(value: .constant(50), in: 0...100, step: 10, accessibilityLabel: "Volume").frame(width: 180))
         #expect(host.fittingSize.height <= 24)
+        let zeroWidthHost = NSHostingView(rootView: ModaSlider(value: .constant(0.5)).frame(width: 0))
+        zeroWidthHost.layoutSubtreeIfNeeded()
         let disabledHost = NSHostingView(rootView: ModaSlider(value: .constant(0.3)).disabled(true).frame(width: 180))
         #expect(disabledHost.fittingSize.height <= 24)
     }
 
-    @Test("ModaBadge tones meet WCAG AA contrast over card surface in Light and Dark modes")
+    @Test("ModaBadge tones meet WCAG AA contrast over card and canvas in Light and Dark modes and cache NSColors")
     @MainActor
     func badgeContrastAndLayout() throws {
         for appearance in [NSAppearance.Name.aqua, .darkAqua] {
-            let card = try resolvedSRGB(ModaTheme.nsCard, in: appearance)
-            let cardRGB = (card.r, card.g, card.b)
-            for tone in ModaBadgeTone.allCases {
-                let fg = try resolvedSRGB(tone.nsForeground, in: appearance)
-                let bg = try resolvedSRGB(tone.nsBackground, in: appearance)
-                let compositedBG = composite(bg, over: cardRGB)
-                let ratio = contrastRatio((fg.r, fg.g, fg.b), compositedBG)
-                #expect(ratio >= 4.5, "\(tone.rawValue) in \(appearance.rawValue) contrast \(ratio) < 4.5")
+            for surfaceColor in [ModaTheme.nsCard, ModaTheme.nsCanvas] {
+                let surface = try resolvedSRGB(surfaceColor, in: appearance)
+                let surfaceRGB = (surface.r, surface.g, surface.b)
+                for tone in ModaBadgeTone.allCases {
+                    let fg = try resolvedSRGB(tone.nsForeground, in: appearance)
+                    let bg = try resolvedSRGB(tone.nsBackground, in: appearance)
+                    let compositedBG = composite(bg, over: surfaceRGB)
+                    let ratio = contrastRatio((fg.r, fg.g, fg.b), compositedBG)
+                    #expect(ratio >= 4.5, "\(tone.rawValue) in \(appearance.rawValue) contrast \(ratio) < 4.5")
+                }
             }
+        }
+        for tone in ModaBadgeTone.allCases {
+            #expect(tone.nsForeground === tone.nsForeground)
+            #expect(tone.nsBackground === tone.nsBackground)
+            #expect(tone.nsBorder === tone.nsBorder)
         }
         let host = NSHostingView(rootView: ModaBadge("Ready", tone: .success, icon: .checkCircle))
         #expect(host.fittingSize.height <= 24)
@@ -219,24 +300,48 @@ struct ModaIconAndControlsTests {
             setActivationPolicy: { policies.append($0) },
             activateApplication: {}
         )
-        var didClose = false
-        let controller = ModaOnboardingWindowController(
-            title: "Welcome",
-            activationCoordinator: coordinator,
-            onWillClose: { didClose = true }
-        ) {
-            first
-        }
-        let window = controller.window!
-        #expect(window.titlebarAppearsTransparent)
-        #expect(!window.isOpaque)
-        #expect(window.minSize.width == ModaOnboardingLayout.minSize.width)
-        #expect(window.minSize.height == ModaOnboardingLayout.minSize.height)
+        var closeCount = 0
+        weak var weakController: ModaOnboardingWindowController?
+        autoreleasepool {
+            let controller = ModaOnboardingWindowController(
+                title: "Welcome",
+                activationCoordinator: coordinator,
+                onWillClose: { closeCount += 1 }
+            ) {
+                first
+            }
+            weakController = controller
+            let window = controller.window!
+            #expect(window.titlebarAppearsTransparent)
+            #expect(!window.isOpaque)
+            #expect(window.minSize.width == ModaOnboardingLayout.minSize.width)
+            #expect(window.minSize.height == ModaOnboardingLayout.minSize.height)
 
-        controller.present()
-        #expect(coordinator.currentPolicy == .regular)
-        controller.dismiss()
-        #expect(coordinator.currentPolicy == .accessory)
-        #expect(didClose)
+            // Present -> dismiss -> reopen -> dismiss cycle.
+            controller.present()
+            #expect(coordinator.currentPolicy == .regular)
+            controller.dismiss()
+            #expect(coordinator.currentPolicy == .accessory)
+            #expect(closeCount == 1)
+
+            controller.present()
+            #expect(coordinator.currentPolicy == .regular)
+            controller.dismiss()
+            #expect(coordinator.currentPolicy == .accessory)
+            #expect(closeCount == 2)
+        }
+        #expect(weakController == nil)
+
+        // Legacy ModaOnboardingFlow renders ModaOnboardingStep(icon:) cleanly.
+        let flowHost = NSHostingView(
+            rootView: ModaOnboardingFlow(
+                productSuffix: "Shot",
+                steps: [iconStep],
+                currentStep: .constant(0),
+                locale: en,
+                onComplete: {}
+            ) { _ in Text("Flow body") }
+        )
+        #expect(flowHost.fittingSize.height > 0)
     }
 }

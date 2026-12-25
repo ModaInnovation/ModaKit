@@ -25,10 +25,15 @@ public enum ModaIconName: String, CaseIterable, Hashable, Sendable {
         case .chevronUp: p.poly([(18, 15), (12, 9), (6, 15)])
         case .settings:
             p.circ(12, 12, 3)
-            p.poly((0..<16).map { i in
-                let a = CGFloat(i) * .pi / 8 - .pi / 2, r: CGFloat = (i % 4 == 0 || i % 4 == 3) ? 9.2 : 6.8
-                return (12 + cos(a) * r, 12 + sin(a) * r)
-            }, close: true)
+            var pts: [(CGFloat, CGFloat)] = []
+            for k in 0..<8 {
+                let c = CGFloat(k) * .pi / 4
+                let vw: CGFloat = .pi / 16, tw: CGFloat = .pi / 20
+                for (a, r) in [(c - vw, CGFloat(7.0)), (c - tw, 9.5), (c + tw, 9.5), (c + vw, 7.0)] {
+                    pts.append((12 + cos(a) * r, 12 + sin(a) * r))
+                }
+            }
+            p.poly(pts, close: true)
         case .trash:
             p.line(3, 6, 21, 6); p.poly([(8, 6), (8, 4), (16, 4), (16, 6)])
             p.poly([(19, 6), (19, 19), (17.5, 20.5), (6.5, 20.5), (5, 19), (5, 6)])
@@ -95,7 +100,7 @@ public enum ModaIconName: String, CaseIterable, Hashable, Sendable {
             p.line(21, 19.5, 16, 19.5); p.line(12, 19.5, 3, 19.5); p.line(16, 17.5, 16, 21.5)
         case .bell:
             p.move(to: CGPoint(x: 6, y: 10)); p.arcDeg(12, 10, 6, 180, 360)
-            p.poly([(18, 10), (18, 14.5), (20.5, 17), (3.5, 17), (6, 14.5), (6, 10)], close: true)
+            p.poly([(18, 14.5), (20.5, 17), (3.5, 17), (6, 14.5)], close: true, move: false)
             p.arcDeg(12, 19, 2, 15, 165, move: true)
         case .power: p.line(12, 3, 12, 11); p.arcDeg(12, 13, 7.5, -45, 225, move: true)
         case .cpu:

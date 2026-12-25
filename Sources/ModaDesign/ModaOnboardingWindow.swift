@@ -49,7 +49,7 @@ public struct ModaOnboardingWindow<StepContent: View>: View {
                     .accessibilityElement(children: .ignore).accessibilityLabel("\(clampedIndex + 1) / \(steps.count)")
                 }
             }
-            .padding(.horizontal, ModaSpacing.xl).padding(.top, 26).padding(.bottom, ModaSpacing.md)
+            .padding(.horizontal, ModaSpacing.xl).padding(.top, ModaSettingsLayout.titleBarHeight).padding(.bottom, ModaSpacing.md)
 
             Rectangle().fill(ModaTheme.separator).frame(height: 0.75)
 
@@ -87,7 +87,11 @@ public struct ModaOnboardingWindow<StepContent: View>: View {
             }
             .padding(.horizontal, ModaSpacing.xl).padding(.vertical, 12)
         }
-        .background { ModaVisualEffectView(material: .underWindowBackground, blendingMode: .behindWindow, state: .active).overlay(ModaTheme.surfaceWindow.opacity(0.72)) }
+        .background {
+            ModaVisualEffectView(material: .underWindowBackground, blendingMode: .behindWindow, state: .active, cornerRadius: ModaRadius.panel)
+                .overlay(ModaTheme.surfaceWindow.opacity(0.72))
+        }
+        .clipShape(shape)
         .overlay(shape.strokeBorder(ModaTheme.separator, lineWidth: 0.75).allowsHitTesting(false))
         .foregroundStyle(ModaTheme.textPrimary).tint(ModaTheme.accentFill)
     }

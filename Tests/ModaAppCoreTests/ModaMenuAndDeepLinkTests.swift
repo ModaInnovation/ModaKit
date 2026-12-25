@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import os
 import Testing
 @testable import ModaAppCore
 
@@ -17,6 +18,8 @@ struct ModaMenuAndDeepLinkTests {
         var events: [String] = []
 
         var disabledFired = false
+        var dynamicAllowed = false
+        var dynamicFired = 0
         let builtEN: ModaBuiltMainMenu = {
             let builder = ModaAppMenuBuilder(
                 appName: "ModaShot",
@@ -29,6 +32,7 @@ struct ModaMenuAndDeepLinkTests {
                 appMenuExtras: [
                     .item("Diagnostics", keyEquivalent: "d", modifiers: [.command, .shift]) { events.append("diag") },
                     .item("Disabled Action", isEnabled: false) { disabledFired = true },
+                    .item("Dynamic Action", action: { dynamicFired += 1 }, isEnabledProvider: { dynamicAllowed }),
                 ],
                 customSubmenus: [
                     ModaMenuSpec(title: "Capture", items: [
@@ -82,6 +86,36 @@ struct ModaMenuAndDeepLinkTests {
         #expect(!validator.validateMenuItem(disabledItem))
         builtEN.appMenu.performActionForItem(at: builtEN.appMenu.indexOfItem(withTitle: "Disabled Action"))
         #expect(!disabledFired)
+        disabledItem.isEnabled = true
+        #expect(validator.validateMenuItem(disabledItem))
+
+        // Dynamic enablement provider reads current state at validation time.
+        let dynamicItem = builtEN.appMenu.item(withTitle: "Dynamic Action")!
+        let dynamicValidator = dynamicItem.target as! NSMenuItemValidation
+        #expect(!dynamicValidator.validateMenuItem(dynamicItem))
+        builtEN.appMenu.performActionForItem(at: builtEN.appMenu.indexOfItem(withTitle: "Dynamic Action"))
+        #expect(dynamicFired == 0)
+        dynamicAllowed = true
+        #expect(dynamicValidator.validateMenuItem(dynamicItem))
+        builtEN.appMenu.performActionForItem(at: builtEN.appMenu.indexOfItem(withTitle: "Dynamic Action"))
+        #expect(dynamicFired == 1)
+
+        // Closure target deallocates once the menu is released.
+        weak var weakTarget: AnyObject?
+        autoreleasepool {
+            let tempMenu = ModaAppMenuBuilder(appName: "Temp", locale: en, onAbout: {}).buildMenuSet()
+            weakTarget = tempMenu.appMenu.items.first?.target
+            #expect(weakTarget != nil)
+        }
+        #expect(weakTarget == nil)
+
+        // install(on:) sets mainMenu, windowsMenu, and helpMenu cleanly.
+        let prevMain = NSApp.mainMenu, prevWin = NSApp.windowsMenu, prevHelp = NSApp.helpMenu
+        defer { NSApp.mainMenu = prevMain; NSApp.windowsMenu = prevWin; NSApp.helpMenu = prevHelp }
+        let installed = ModaAppMenuBuilder(appName: "ModaHub", locale: en).install(on: NSApp)
+        #expect(NSApp.mainMenu === installed.mainMenu)
+        #expect(NSApp.windowsMenu === installed.windowMenu)
+        #expect(NSApp.helpMenu === installed.helpMenu)
 
         // Disabled Settings item when no closure provided
         let noSettings = ModaAppMenuBuilder(appName: "ModaBar", locale: en).buildMenuSet()
@@ -148,6 +182,11 @@ struct ModaMenuAndDeepLinkTests {
             queryItems: [URLQueryItem(name: "note", value: "100% ok")]
         )
         #expect(try ModaDeepLink.parse(literalPercent.url).queryValue(for: "note") == "100% ok")
+
+        // 21-char CJK path segment (> 128 wire bytes once percent-encoded, <= 128 decoded chars) round-trips.
+        let cjkSegment = String(repeating: "剪", count: 21)
+        let cjkLink = try ModaDeepLink(scheme: .modapaste, action: "open", pathSegments: [cjkSegment])
+        #expect(try ModaDeepLink.parse(cjkLink.url).pathSegments == [cjkSegment])
     }
 
     @Test("ModaDeepLink rejects unknown schemes, traversal, NUL/control bytes, backslashes, and scheme injection")
@@ -163,11 +202,15 @@ struct ModaMenuAndDeepLinkTests {
             "modashot://open%2Fbar",
             "modashot://user@open/x",
             "modashot://open:8080/x",
+            "modashot://open:",
+            "modashot://open:/path",
             "modashot://open#frag",
             "modashot://open//double",
             "modashot://open/../secret",
             "modashot://open/%2e%2e/secret",
             "modashot://open/%252e%252e/secret",
+            "modashot://open/%2525252e%2525252e/secret",
+            "modashot://open/" + String(repeating: "a", count: ModaDeepLink.maxURLLength),
             "modashot://open/a%00b",
             "modashot://open/a\\b",
             "modashot://open/a%5Cb",
@@ -176,11 +219,14 @@ struct ModaMenuAndDeepLinkTests {
             "modashot://open?path=../etc/passwd",
             "modashot://open?path=%2e%2e%2fetc",
             "modashot://open?path=%252e%252e%252fetc",
+            "modashot://open?path=%2525252e%2525252e%2525252fetc",
             "modashot://open?bad=a\\b",
             "modashot://open?bad=a%00b",
             "modashot://open?bad=a%0Ab",
             "modashot://open?redirect=https://evil.com/phish",
             "modashot://open?redirect=http://127.0.0.1.evil.com/",
+            "modashot://open?redirect=http://localhost:/ok",
+            "modashot://open?redirect=http://[::1]:/ok",
             "modashot://open?redirect=http://[localhost]:8080/",
             "modashot://open?redirect=http://169.254.169.254/latest",
             "modashot://open?redirect=//evil.com/path",
@@ -210,6 +256,19 @@ struct ModaMenuAndDeepLinkTests {
         }
         #expect(throws: ModaDeepLinkError.self) {
             _ = try ModaDeepLink(scheme: .modaclean, action: "bad.action")
+        }
+        // > 4096 bytes rejected via init too
+        #expect(throws: ModaDeepLinkError.self) {
+            _ = try ModaDeepLink(scheme: .modaclean, action: "open", queryItems: [URLQueryItem(name: "q", value: String(repeating: "x", count: ModaDeepLink.maxURLLength))])
+        }
+        // 20x percent-encoded 'a' (~41 bytes, well under 4096) exceeds maxDecodeDepth and is rejected.
+        var nested20 = "a"
+        let alnum = CharacterSet.alphanumerics
+        nested20 = nested20.addingPercentEncoding(withAllowedCharacters: CharacterSet())!
+        for _ in 0..<19 { nested20 = nested20.addingPercentEncoding(withAllowedCharacters: alnum)! }
+        #expect(nested20.utf8.count < ModaDeepLink.maxURLLength)
+        #expect(throws: ModaDeepLinkError.self) {
+            _ = try ModaDeepLink.parse("modashot://open?q=\(nested20)")
         }
     }
 
@@ -267,6 +326,49 @@ struct ModaMenuAndDeepLinkTests {
         let cancelledFD = await waiter.value
         #expect(cancelledFD == nil)
         #expect(!reopenedOnCancel)
+
+        // Pre-cancelled claimInstanceAsync suppresses onReopenFailure and does not acquire/leak lock.
+        AppLaunch.releaseAllLocks()
+        let freeURL = dir.appendingPathComponent("precancel.lock")
+        var precancelFailure = false
+        let precancelTask = Task { @MainActor in
+            withUnsafeCurrentTask { $0?.cancel() }
+            return await AppLaunch.interactive.claimInstanceAsync(
+                at: freeURL,
+                bundleIdentifier: "com.modainnovation.test.precancel",
+                defaults: defaults,
+                runningCopiesProvider: { _ in [] },
+                reopenCopy: { _, onFail in onFail?(NSError(domain: "Test", code: 1)) },
+                retryTimeout: 1.0,
+                retryInterval: 0.02,
+                onReopenFailure: { _ in precancelFailure = true }
+            )
+        }
+        #expect(!(await precancelTask.value))
+        #expect(!precancelFailure)
+        #expect(AppLaunch.heldLockCount == 0)
+
+        // Non-finite or non-positive retryTimeout returns immediately without hanging or trapping.
+        let busyURL = dir.appendingPathComponent("busy.lock")
+        let busyFD = try #require(AppLaunch.interactive.acquireLock(at: busyURL) {})
+        defer { AppLaunch.releaseLock(busyFD) }
+        for badTimeout in [Double.nan, .infinity, -1.0] {
+            let start = ProcessInfo.processInfo.systemUptime
+            let syncFD = AppLaunch.background.acquireLock(at: busyURL, retryTimeout: badTimeout, retryInterval: .nan, reopen: {})
+            let asyncFD = await AppLaunch.background.acquireLockAsync(at: busyURL, retryTimeout: badTimeout, retryInterval: .infinity, reopen: {})
+            #expect(syncFD == nil && asyncFD == nil)
+            #expect(ProcessInfo.processInfo.systemUptime - start < 0.25)
+        }
+
+        // Public sync claimInstance accepts explicit retryTimeout while keeping 3.0s default.
+        let syncID = "com.modainnovation.test.sync.\(UUID().uuidString)"
+        defer {
+            if let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first {
+                try? FileManager.default.removeItem(at: caches.appendingPathComponent(syncID, isDirectory: true))
+            }
+        }
+        #expect(AppLaunch.interactive.claimInstance(bundleIdentifier: syncID, defaults: defaults, retryTimeout: 0.1))
+        AppLaunch.releaseAllLocks()
     }
 
     @Test("ModaLocale observes system locale changes, ignores when pinned, cleans up on deinit, and is thread-safe")
@@ -318,6 +420,32 @@ struct ModaMenuAndDeepLinkTests {
         // Posting after deinit must not crash.
         center.post(name: NSLocale.currentLocaleDidChangeNotification, object: nil)
 
+        // Atomic (preference, language) observation consistency check.
+        let atomicDefaultsSuite = "ModaLocaleAtomic.\(UUID().uuidString)"
+        let atomicDefaults = UserDefaults(suiteName: atomicDefaultsSuite)!
+        defer { atomicDefaults.removePersistentDomain(forName: atomicDefaultsSuite) }
+        let atomicLocale = ModaLocale(
+            defaults: atomicDefaults,
+            preferredLanguages: { ["zh-Hans"] },
+            notificationCenter: center,
+            observeSystemLocaleChanges: false
+        )
+        var observedSnap: (ModaLanguage, ModaLanguage)?
+        let atomicToken = center.addObserver(forName: ModaLocale.changedNotification, object: atomicLocale, queue: nil) { _ in
+            observedSnap = atomicLocale.snapshot
+        }
+        defer { center.removeObserver(atomicToken) }
+        let tracked = OSAllocatedUnfairLock(initialState: false)
+        withObservationTracking {
+            _ = atomicLocale.preference
+            _ = atomicLocale.language
+        } onChange: {
+            tracked.withLock { $0 = true }
+        }
+        atomicLocale.preference = .english
+        #expect(tracked.withLock { $0 })
+        #expect(observedSnap?.0 == .english && observedSnap?.1 == .english)
+
         // Concurrent read/write/refresh stress test.
         let stressLocale = ModaLocale(
             defaults: defaults,
@@ -334,12 +462,16 @@ struct ModaMenuAndDeepLinkTests {
                         case 1: stressLocale.preference = .chinese
                         default: stressLocale.preference = .system
                         }
-                        _ = stressLocale.language
+                        let snap = stressLocale.snapshot
+                        if snap.preference != .system {
+                            #expect(snap.language == snap.preference)
+                        }
                         _ = stressLocale.refresh()
                     }
                 }
             }
         }
+        #expect(defaults.string(forKey: ModaLocale.defaultsKey) == stressLocale.preference.rawValue)
     }
 }
 

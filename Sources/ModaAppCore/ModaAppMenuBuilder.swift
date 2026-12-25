@@ -1,41 +1,52 @@
 import AppKit
 import ObjectiveC
 
-private var modaMenuClosureTargetKey: UInt8 = 0
+private enum ModaMenuAssociatedKeys {
+    static let target: StaticString = "ModaKit.ModaMenuClosureTarget"
+}
 
 @MainActor
 private final class ModaMenuClosureTarget: NSObject, NSMenuItemValidation {
     let action: @MainActor () -> Void
-    let isEnabled: Bool
-    init(isEnabled: Bool = true, _ action: @escaping @MainActor () -> Void) {
-        self.isEnabled = isEnabled; self.action = action
+    let isEnabledProvider: (@MainActor () -> Bool)?
+    init(isEnabledProvider: (@MainActor () -> Bool)? = nil, _ action: @escaping @MainActor () -> Void) {
+        self.isEnabledProvider = isEnabledProvider; self.action = action
     }
-    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool { isEnabled }
-    @objc func invoke(_ sender: Any?) { guard isEnabled else { return }; action() }
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool { isEnabledProvider?() ?? menuItem.isEnabled }
+    @objc func invoke(_ sender: Any?) {
+        if let item = sender as? NSMenuItem { guard validateMenuItem(item) else { return } }
+        else if let isEnabledProvider, !isEnabledProvider() { return }
+        action()
+    }
 }
 
 public struct ModaMenuItemSpec {
     public let title: String, keyEquivalent: String, modifiers: NSEvent.ModifierFlags
     public let icon: NSImage?, isEnabled: Bool, isSeparator: Bool
+    public let isEnabledProvider: (@MainActor () -> Bool)?
     public let submenu: ModaMenuSpec?, action: (@MainActor () -> Void)?
 
     public static let separator = ModaMenuItemSpec(
         title: "", keyEquivalent: "", modifiers: [], icon: nil,
-        isEnabled: false, isSeparator: true, submenu: nil, action: nil
+        isEnabled: false, isSeparator: true, isEnabledProvider: nil, submenu: nil, action: nil
     )
     public static func item(
         _ title: String, keyEquivalent: String = "", modifiers: NSEvent.ModifierFlags = [.command],
-        icon: NSImage? = nil, isEnabled: Bool = true, action: (@MainActor () -> Void)? = nil
+        icon: NSImage? = nil, isEnabled: Bool = true,
+        action: (@MainActor () -> Void)? = nil,
+        isEnabledProvider: (@MainActor () -> Bool)? = nil
     ) -> ModaMenuItemSpec {
         ModaMenuItemSpec(
             title: title, keyEquivalent: keyEquivalent, modifiers: modifiers,
-            icon: icon, isEnabled: isEnabled, isSeparator: false, submenu: nil, action: action
+            icon: icon, isEnabled: isEnabled, isSeparator: false,
+            isEnabledProvider: isEnabledProvider, submenu: nil, action: action
         )
     }
     public static func submenu(_ spec: ModaMenuSpec, icon: NSImage? = nil) -> ModaMenuItemSpec {
         ModaMenuItemSpec(
             title: spec.title, keyEquivalent: "", modifiers: [],
-            icon: icon, isEnabled: true, isSeparator: false, submenu: spec, action: nil
+            icon: icon, isEnabled: true, isSeparator: false,
+            isEnabledProvider: nil, submenu: spec, action: nil
         )
     }
 }
@@ -144,7 +155,8 @@ public struct ModaAppMenuBuilder {
     private func makeItem(_ spec: ModaMenuItemSpec) -> NSMenuItem {
         if spec.isSeparator { return .separator() }
         let item = menuItem(spec.title, key: spec.keyEquivalent, mods: spec.modifiers,
-                            isEnabled: spec.isEnabled, closure: spec.submenu == nil ? spec.action : nil)
+                            isEnabled: spec.isEnabled, isEnabledProvider: spec.isEnabledProvider,
+                            closure: spec.submenu == nil ? spec.action : nil)
         item.image = spec.icon
         if let submenu = spec.submenu { item.submenu = makeMenu(submenu) }
         return item
@@ -152,15 +164,16 @@ public struct ModaAppMenuBuilder {
 
     private func menuItem(
         _ title: String, key: String = "", mods: NSEvent.ModifierFlags = [.command],
-        selector: Selector? = nil, isEnabled: Bool = true, closure: (@MainActor () -> Void)? = nil
+        selector: Selector? = nil, isEnabled: Bool = true,
+        isEnabledProvider: (@MainActor () -> Bool)? = nil, closure: (@MainActor () -> Void)? = nil
     ) -> NSMenuItem {
         let item = NSMenuItem(title: title, action: selector, keyEquivalent: key)
         item.keyEquivalentModifierMask = key.isEmpty ? [] : mods
         item.isEnabled = isEnabled
         if let closure {
-            let target = ModaMenuClosureTarget(isEnabled: isEnabled, closure)
+            let target = ModaMenuClosureTarget(isEnabledProvider: isEnabledProvider, closure)
             item.target = target; item.action = #selector(ModaMenuClosureTarget.invoke(_:))
-            objc_setAssociatedObject(item, &modaMenuClosureTargetKey, target, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+            objc_setAssociatedObject(item, ModaMenuAssociatedKeys.target.utf8Start, target, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
         }
         return item
     }

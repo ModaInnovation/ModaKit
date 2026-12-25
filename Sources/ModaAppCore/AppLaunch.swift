@@ -61,6 +61,7 @@ public enum AppLaunch: Equatable, Sendable {
     public func claimInstance(
         bundleIdentifier: String? = Bundle.main.bundleIdentifier,
         defaults: UserDefaults = .standard,
+        retryTimeout: TimeInterval = defaultRelaunchLockRetryTimeout,
         onReopenFailure: ((Error) -> Void)? = nil
     ) -> Bool {
         guard let (id, lockURL) = Self.lockFileURL(bundleIdentifier: bundleIdentifier) else { return true }
@@ -70,7 +71,7 @@ public enum AppLaunch: Equatable, Sendable {
             defaults: defaults,
             runningCopiesProvider: { Self.runningCopies(bundleIdentifier: $0) },
             reopenCopy: { self.reopenRunningCopy(bundleIdentifier: $0, onFailure: $1) },
-            retryTimeout: Self.defaultSyncMainThreadRetryTimeout,
+            retryTimeout: retryTimeout,
             retryInterval: Self.defaultRelaunchLockRetryInterval,
             onReopenFailure: onReopenFailure
         )
@@ -109,6 +110,7 @@ public enum AppLaunch: Equatable, Sendable {
         retryTimeout: TimeInterval, retryInterval: TimeInterval,
         onReopenFailure: ((Error) -> Void)?
     ) async -> Bool {
+        guard !Task.isCancelled else { return false }
         if let fd = tryOpenExclusiveLock(at: lockURL) {
             _ = Self.consumePendingRelaunch(defaults: defaults); recordHeldLock(fd); return true
         }
@@ -122,14 +124,14 @@ public enum AppLaunch: Equatable, Sendable {
             return false
         }
         var deferredError: Error?
-        if self == .interactive { reopenCopy(id) { deferredError = $0 } }
+        if self == .interactive, !Task.isCancelled { reopenCopy(id) { deferredError = $0 } }
         let peerNotFound = Self.isProcessNotFoundError(deferredError)
-        if peerNotFound || runningCopiesProvider(id).isEmpty,
+        if !Task.isCancelled, (peerNotFound || runningCopiesProvider(id).isEmpty),
            let fd = await retryOpenExclusiveLockAsync(
                at: lockURL, retryTimeout: retryTimeout, retryInterval: retryInterval,
                shouldContinue: { peerNotFound || runningCopiesProvider(id).isEmpty }
            ) { recordHeldLock(fd); return true }
-        if let deferredError { onReopenFailure?(deferredError) }
+        if let deferredError, !Task.isCancelled { onReopenFailure?(deferredError) }
         return false
     }
 
@@ -248,14 +250,14 @@ public enum AppLaunch: Equatable, Sendable {
             return fd
         }
 
-        if retryTimeout > 0 {
+        if retryTimeout.isFinite && retryTimeout > 0 {
+            let maxStep = Self.sanitizedRetryInterval(retryInterval)
             let deadline = ProcessInfo.processInfo.systemUptime + retryTimeout
-            let maxStep = max(0.005, retryInterval)
             var currentStep = min(0.01, maxStep)
             while shouldContinueRetrying?() ?? true {
                 let remaining = deadline - ProcessInfo.processInfo.systemUptime
-                if remaining <= 0 { break }
-                Thread.sleep(forTimeInterval: min(currentStep, remaining))
+                guard remaining.isFinite && remaining > 0 else { break }
+                Thread.sleep(forTimeInterval: min(min(currentStep, remaining), 1.0))
                 if let fd = tryOpenExclusiveLock(at: url) {
                     return fd
                 }
@@ -272,8 +274,9 @@ public enum AppLaunch: Equatable, Sendable {
         retryInterval: TimeInterval = defaultRelaunchLockRetryInterval,
         shouldContinueRetrying: (@Sendable () -> Bool)? = nil, reopen: () -> Void
     ) async -> Int32? {
+        guard !Task.isCancelled else { return nil }
         if let fd = tryOpenExclusiveLock(at: url) { return fd }
-        if retryTimeout > 0, let fd = await retryOpenExclusiveLockAsync(
+        if retryTimeout.isFinite && retryTimeout > 0, let fd = await retryOpenExclusiveLockAsync(
             at: url, retryTimeout: retryTimeout, retryInterval: retryInterval,
             shouldContinue: { shouldContinueRetrying?() ?? true }
         ) { return fd }
@@ -281,13 +284,21 @@ public enum AppLaunch: Equatable, Sendable {
         return nil
     }
 
+    private static func sanitizedRetryInterval(_ interval: TimeInterval) -> TimeInterval {
+        (interval.isFinite && interval > 0) ? max(0.005, min(interval, 1.0)) : defaultRelaunchLockRetryInterval
+    }
+
     private func retryOpenExclusiveLockAsync(at url: URL, retryTimeout: TimeInterval, retryInterval: TimeInterval, shouldContinue: () -> Bool) async -> Int32? {
-        let deadline = ProcessInfo.processInfo.systemUptime + retryTimeout, maxStep = max(0.005, retryInterval)
+        guard retryTimeout.isFinite && retryTimeout > 0 else { return nil }
+        let maxStep = Self.sanitizedRetryInterval(retryInterval)
+        let deadline = ProcessInfo.processInfo.systemUptime + retryTimeout
         var step = min(0.01, maxStep)
         while !Task.isCancelled && shouldContinue() {
             let remaining = deadline - ProcessInfo.processInfo.systemUptime
-            if remaining <= 0 { break }
-            do { try await Task.sleep(nanoseconds: UInt64(max(0, min(step, remaining)) * 1_000_000_000)) } catch { return nil }
+            guard remaining.isFinite && remaining > 0 else { break }
+            let sleepSeconds = min(max(0, min(step, remaining)), 1.0)
+            do { try await Task.sleep(nanoseconds: UInt64(sleepSeconds * 1_000_000_000)) } catch { return nil }
+            guard !Task.isCancelled else { return nil }
             if let fd = tryOpenExclusiveLock(at: url) { return fd }
             step = min(step * 1.5, maxStep)
         }

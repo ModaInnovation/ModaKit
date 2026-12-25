@@ -272,7 +272,12 @@ public struct ModaOnboardingFlow<StepContent: View>: View {
                 if steps.indices.contains(clampedIndex) {
                     let step = steps[clampedIndex]
                     HStack(alignment: .top, spacing: ModaSpacing.sm) {
-                        if let symbol = step.symbol, !symbol.isEmpty {
+                        if let icon = step.icon {
+                            ModaIcon(icon, size: 16, strokeWidth: 2, color: ModaTheme.accentText)
+                                .frame(width: 30, height: 30)
+                                .background(ModaTheme.accentSubtle, in: RoundedRectangle(cornerRadius: ModaRadius.control, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: ModaRadius.control, style: .continuous).strokeBorder(ModaTheme.selectedBorder, lineWidth: 0.75))
+                        } else if let symbol = step.symbol, !symbol.isEmpty {
                             Image(systemName: symbol)
                                 .font(.system(size: 18, weight: .semibold))
                                 .foregroundStyle(ModaTheme.accentText)

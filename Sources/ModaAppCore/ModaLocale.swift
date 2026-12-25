@@ -38,7 +38,18 @@ public final class ModaLocale: @unchecked Sendable {
     @ObservationIgnored private let preferredLanguages: () -> [String]
     @ObservationIgnored private let notificationCenter: NotificationCenter
     @ObservationIgnored private let state: OSAllocatedUnfairLock<LocaleState>
+    @ObservationIgnored private let writeLock = NSRecursiveLock()
     @ObservationIgnored private var localeObserver: NSObjectProtocol?
+
+    internal var snapshot: (preference: ModaLanguage, language: ModaLanguage) {
+        state.withLock { ($0.preference, $0.language) }
+    }
+
+    private func readPreferredLanguages() -> [String] {
+        writeLock.lock()
+        defer { writeLock.unlock() }
+        return preferredLanguages()
+    }
 
     public var preference: ModaLanguage {
         get {
@@ -46,18 +57,35 @@ public final class ModaLocale: @unchecked Sendable {
             return state.withLock { $0.preference }
         }
         set {
-            guard state.withLock({ $0.preference != newValue }) else { return }
-            var changed = false
+            var languageChanged = false
+            writeLock.lock()
+            let current = state.withLock { $0 }
+            guard current.preference != newValue else {
+                writeLock.unlock()
+                return
+            }
+            let nextLanguage = newValue.resolved(preferences: readPreferredLanguages())
+            defaults.set(newValue.rawValue, forKey: Self.defaultsKey)
             withMutation(keyPath: \.preference) {
-                changed = state.withLock { current in
-                    guard current.preference != newValue else { return false }
-                    current.preference = newValue
-                    return true
+                if current.language != nextLanguage {
+                    languageChanged = true
+                    withMutation(keyPath: \.language) {
+                        state.withLock {
+                            $0.preference = newValue
+                            $0.language = nextLanguage
+                        }
+                    }
+                } else {
+                    state.withLock {
+                        $0.preference = newValue
+                        $0.language = nextLanguage
+                    }
                 }
             }
-            guard changed else { return }
-            defaults.set(newValue.rawValue, forKey: Self.defaultsKey)
-            _ = refresh()
+            writeLock.unlock()
+            if languageChanged {
+                notificationCenter.post(name: Self.changedNotification, object: self)
+            }
         }
     }
 
@@ -105,18 +133,17 @@ public final class ModaLocale: @unchecked Sendable {
 
     @discardableResult
     public func refresh() -> Bool {
-        let pref = state.withLock { $0.preference }
-        let next = pref.resolved(preferences: preferredLanguages())
-        guard state.withLock({ $0.preference == pref && $0.language != next }) else { return false }
-        var changed = false
-        withMutation(keyPath: \.language) {
-            changed = state.withLock { current in
-                guard current.preference == pref, current.language != next else { return false }
-                current.language = next
-                return true
-            }
+        writeLock.lock()
+        let current = state.withLock { $0 }
+        let next = current.preference.resolved(preferences: readPreferredLanguages())
+        guard current.language != next else {
+            writeLock.unlock()
+            return false
         }
-        guard changed else { return false }
+        withMutation(keyPath: \.language) {
+            state.withLock { $0.language = next }
+        }
+        writeLock.unlock()
         notificationCenter.post(name: Self.changedNotification, object: self)
         return true
     }

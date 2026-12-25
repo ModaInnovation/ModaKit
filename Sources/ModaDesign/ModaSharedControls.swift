@@ -4,7 +4,7 @@ import SwiftUI
 
 public struct ModaSearchField: View {
     @Binding public var text: String
-    public let placeholder: String
+    private let customPlaceholder: String?
     public let locale: ModaLocale
     public let onSubmit: (() -> Void)?
     public let onClear: (() -> Void)?
@@ -12,8 +12,12 @@ public struct ModaSearchField: View {
     @Environment(\.controlSize) private var controlSize
     @FocusState private var isFocused: Bool
 
+    public var placeholder: String {
+        customPlaceholder ?? ModaDesignLocalization.localized("搜索…", in: locale)
+    }
+
     public init(text: Binding<String>, placeholder: String? = nil, locale: ModaLocale = .shared, onSubmit: (() -> Void)? = nil, onClear: (() -> Void)? = nil) {
-        self._text = text; self.placeholder = placeholder ?? ModaDesignLocalization.localized("搜索…", in: locale)
+        self._text = text; self.customPlaceholder = placeholder
         self.locale = locale; self.onSubmit = onSubmit; self.onClear = onClear
     }
 
@@ -48,13 +52,45 @@ public struct ModaSearchField: View {
         .padding(.horizontal, ModaSpacing.sm)
         .frame(height: isSmall ? 24 : 28)
         .background(ModaTheme.surfaceElevated, in: shape)
-        .overlay(shape.strokeBorder(isFocused ? ModaTheme.accent : ModaTheme.separator, lineWidth: isFocused ? 1.25 : 0.75))
-        .overlay { if isFocused { shape.inset(by: -1.5).strokeBorder(ModaTheme.selectedBorder, lineWidth: 1.5).allowsHitTesting(false) } }
+        .contentShape(shape)
+        .onTapGesture { if enabled { isFocused = true } }
+        .overlay(
+            shape.strokeBorder(isFocused ? ModaTheme.accent : ModaTheme.separator, lineWidth: isFocused ? 1.25 : 0.75)
+                .allowsHitTesting(false)
+        )
+        .overlay {
+            if isFocused {
+                shape.inset(by: -1.5).strokeBorder(ModaTheme.selectedBorder, lineWidth: 1.5).allowsHitTesting(false)
+            }
+        }
+        .compositingGroup()
         .opacity(enabled ? 1 : 0.45)
     }
 }
 
 public enum ModaCheckboxState: Equatable, Sendable { case off, on, indeterminate }
+
+private struct ModaCheckboxButtonStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var enabled
+    @Environment(\.accessibilityReduceMotion) private var reducedMotion
+    @SwiftUI.State private var hovered = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .padding(.vertical, 2)
+            .padding(.horizontal, 2)
+            .background(
+                configuration.isPressed ? ModaTheme.surfaceWell : hovered ? ModaTheme.surfaceWell.opacity(0.6) : .clear,
+                in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+            )
+            .contentShape(Rectangle())
+            .compositingGroup()
+            .opacity(enabled ? 1 : 0.45)
+            .onHover { hovered = $0 }
+            .animation(ModaMotion.animation(ModaMotion.hover, reducedMotion: reducedMotion), value: configuration.isPressed)
+            .animation(ModaMotion.animation(ModaMotion.hover, reducedMotion: reducedMotion), value: hovered)
+    }
+}
 
 public struct ModaCheckbox<Label: View>: View {
     @Binding public var isOn: Bool
@@ -73,29 +109,37 @@ public struct ModaCheckbox<Label: View>: View {
 
     public var visualState: ModaCheckboxState { isIndeterminate ? .indeterminate : (isOn ? .on : .off) }
     public var iconName: ModaIconName? { switch visualState { case .on: .check; case .indeterminate: .minus; case .off: nil } }
-    private var valueKey: String { switch visualState { case .on: "已选中"; case .indeterminate: "部分选中"; case .off: "未选中" } }
     private var boxSize: CGFloat { (controlSize == .mini || controlSize == .small) ? 14 : 16 }
 
     public var body: some View {
         let filled = visualState != .off
         let shape = RoundedRectangle(cornerRadius: 4.5, style: .continuous)
-        let row = HStack(spacing: ModaSpacing.sm) {
-            ZStack {
-                shape.fill(filled ? ModaTheme.accentFill : ModaTheme.surfaceElevated)
-                shape.strokeBorder(filled ? ModaTheme.accentFill : ModaTheme.separator, lineWidth: 0.75)
-                if let iconName { ModaIcon(iconName, size: boxSize - 5, strokeWidth: 2.6, color: .white) }
+        Button { isOn.toggle() } label: {
+            HStack(spacing: ModaSpacing.sm) {
+                ZStack {
+                    shape.fill(filled ? ModaTheme.accentFill : ModaTheme.surfaceElevated)
+                    shape.strokeBorder(filled ? ModaTheme.accentFill : ModaTheme.separator, lineWidth: 0.75)
+                    if let iconName { ModaIcon(iconName, size: boxSize - 5, strokeWidth: 2.6, color: .white) }
+                }
+                .frame(width: boxSize, height: boxSize)
+                if Label.self != EmptyView.self { label().font(ModaTypography.body).foregroundStyle(ModaTheme.textPrimary) }
             }
-            .frame(width: boxSize, height: boxSize)
-            if Label.self != EmptyView.self { label().font(ModaTypography.body).foregroundStyle(ModaTheme.textPrimary) }
         }
-        .contentShape(Rectangle())
-        .onTapGesture { if enabled { isOn.toggle() } }
-        .compositingGroup().opacity(enabled ? 1 : 0.45)
+        .buttonStyle(ModaCheckboxButtonStyle())
+        .disabled(!enabled)
         .animation(ModaMotion.animation(ModaMotion.quick, reducedMotion: reducedMotion), value: visualState)
-        .accessibilityElement(children: .combine).accessibilityAddTraits(.isButton)
-        .accessibilityValue(ModaDesignLocalization.localized(valueKey, in: locale))
-        .accessibilityAction { if enabled { isOn.toggle() } }
-        if let accessibilityLabelText { row.accessibilityLabel(accessibilityLabelText) } else { row }
+        .accessibilityRepresentation {
+            let toggle = Toggle(isOn: $isOn) {
+                if let accessibilityLabelText { Text(accessibilityLabelText) } else { label() }
+            }
+            .toggleStyle(.checkbox)
+            .disabled(!enabled)
+            if isIndeterminate {
+                toggle.accessibilityValue(ModaDesignLocalization.localized("部分选中", in: locale))
+            } else {
+                toggle
+            }
+        }
     }
 }
 
@@ -115,35 +159,75 @@ public struct ModaSlider: View {
     @Binding public var value: Double
     public let bounds: ClosedRange<Double>
     public let step: Double?
-    public let accessibilityLabelText: String
+    private let customAccessibilityLabel: String?
+    public let locale: ModaLocale
     public let valueFormatter: (Double) -> String
     public let onEditingChanged: ((Bool) -> Void)?
     @Environment(\.isEnabled) private var enabled
     @Environment(\.controlSize) private var controlSize
     @SwiftUI.State private var isDragging = false
 
-    public init(value: Binding<Double>, in bounds: ClosedRange<Double> = 0...1, step: Double? = nil, accessibilityLabel: String = "Slider", valueFormatter: ((Double) -> String)? = nil, onEditingChanged: ((Bool) -> Void)? = nil) {
-        self._value = value; self.bounds = bounds; self.step = step; self.accessibilityLabelText = accessibilityLabel
-        self.valueFormatter = valueFormatter ?? { $0.rounded() == $0 ? String(Int($0)) : String(format: "%.2f", $0) }
+    public var accessibilityLabelText: String {
+        customAccessibilityLabel ?? ModaDesignLocalization.localized("滑块", in: locale)
+    }
+
+    public init(
+        value: Binding<Double>, in bounds: ClosedRange<Double> = 0...1, step: Double? = nil,
+        accessibilityLabel: String? = nil, locale: ModaLocale = .shared,
+        valueFormatter: ((Double) -> String)? = nil, onEditingChanged: ((Bool) -> Void)? = nil
+    ) {
+        self._value = value; self.bounds = bounds; self.step = step
+        self.customAccessibilityLabel = accessibilityLabel; self.locale = locale
+        self.valueFormatter = valueFormatter ?? Self.defaultFormatValue
         self.onEditingChanged = onEditingChanged
     }
 
+    public static func defaultFormatValue(_ value: Double) -> String {
+        guard value.isFinite else { return "0" }
+        let v = value == 0 ? 0 : value
+        if v.rounded() == v {
+            return abs(v) <= 9_007_199_254_740_992 ? String(Int(v)) : String(format: "%.6g", v)
+        }
+        return abs(v) < 1e15 ? String(format: "%.2f", v) : String(format: "%.6g", v)
+    }
+
+    public static func validStep(_ step: Double?) -> Double? {
+        guard let step, step.isFinite, step > 0 else { return nil }
+        return step
+    }
+
     public static func clampedValue(_ raw: Double, in bounds: ClosedRange<Double>, step: Double?) -> Double {
-        guard raw.isFinite else { return bounds.lowerBound }
+        guard raw.isFinite, bounds.lowerBound.isFinite else { return bounds.lowerBound.isFinite ? bounds.lowerBound : 0 }
         let clamped = min(max(raw, bounds.lowerBound), bounds.upperBound)
-        guard let step, step.isFinite, step > 0 else { return clamped }
-        return min(max(bounds.lowerBound + ((clamped - bounds.lowerBound) / step).rounded() * step, bounds.lowerBound), bounds.upperBound)
+        guard let step = validStep(step) else { return clamped }
+        let offset = clamped - bounds.lowerBound
+        guard offset.isFinite else { return clamped }
+        let snapped = bounds.lowerBound + (offset / step).rounded() * step
+        guard snapped.isFinite else { return clamped }
+        return min(max(snapped, bounds.lowerBound), bounds.upperBound)
     }
 
     public static func fraction(for value: Double, in bounds: ClosedRange<Double>) -> Double {
         let span = bounds.upperBound - bounds.lowerBound
-        guard span > 0, value.isFinite else { return 0 }
-        return min(max((value - bounds.lowerBound) / span, 0), 1)
+        guard span.isFinite, span > 0, value.isFinite else { return 0 }
+        let ratio = (value - bounds.lowerBound) / span
+        return ratio.isFinite ? min(max(ratio, 0), 1) : 0
     }
 
     public static func value(forFraction fraction: Double, in bounds: ClosedRange<Double>, step: Double?) -> Double {
+        let span = bounds.upperBound - bounds.lowerBound
+        guard span.isFinite, span > 0 else { return bounds.lowerBound.isFinite ? bounds.lowerBound : 0 }
         let f = fraction.isFinite ? min(max(fraction, 0), 1) : 0
-        return clampedValue(bounds.lowerBound + f * (bounds.upperBound - bounds.lowerBound), in: bounds, step: step)
+        return clampedValue(bounds.lowerBound + f * span, in: bounds, step: step)
+    }
+
+    public static func adjustedValue(from current: Double, direction: Double, in bounds: ClosedRange<Double>, step: Double?) -> Double {
+        let span = bounds.upperBound - bounds.lowerBound
+        guard span.isFinite, span > 0 else { return bounds.lowerBound.isFinite ? bounds.lowerBound : 0 }
+        let stepSize = validStep(step)
+        let base = clampedValue(current, in: bounds, step: stepSize)
+        let delta = (stepSize ?? (span / 20)) * direction
+        return delta.isFinite ? clampedValue(base + delta, in: bounds, step: stepSize) : base
     }
 
     private var isSmall: Bool { controlSize == .small || controlSize == .mini }
@@ -178,7 +262,7 @@ public struct ModaSlider: View {
 
     private func adjust(_ dir: Double) -> KeyPress.Result {
         guard enabled else { return .ignored }
-        value = Self.clampedValue(value + (step ?? ((bounds.upperBound - bounds.lowerBound) / 20)) * dir, in: bounds, step: step)
+        value = Self.adjustedValue(from: value, direction: dir, in: bounds, step: step)
         return .handled
     }
 }
@@ -191,18 +275,35 @@ public enum ModaBadgeTone: String, CaseIterable, Equatable, Hashable, Sendable {
     private static func toneColor(_ name: String, light: UInt32, dark: UInt32, lightAlpha: CGFloat = 1, darkAlpha: CGFloat = 1, lightHC: UInt32? = nil, darkHC: UInt32? = nil) -> NSColor {
         ModaTheme.dynamicNSColor(name: "ModaBadge.\(name)", light: rgba(light, lightAlpha), dark: rgba(dark, darkAlpha), lightHighContrast: lightHC.map { rgba($0) }, darkHighContrast: darkHC.map { rgba($0) })
     }
-    private var palette: (fg: NSColor, bg: NSColor, border: NSColor) {
+    private static let cachedAccentBG = toneColor("accent.bg", light: 0x515ADD, dark: 0x6E78FF, lightAlpha: 0.09, darkAlpha: 0.16)
+    private static let cachedSuccessFG = toneColor("success.fg", light: 0x0A6847, dark: 0x3CD08F, lightHC: 0x064D34, darkHC: 0x66E6AE)
+    private static let cachedSuccessBG = toneColor("success.bg", light: 0x0A6847, dark: 0x3CD08F, lightAlpha: 0.08, darkAlpha: 0.14)
+    private static let cachedSuccessBorder = toneColor("success.border", light: 0x0A6847, dark: 0x3CD08F, lightAlpha: 0.28, darkAlpha: 0.34)
+    private static let cachedWarningFG = toneColor("warning.fg", light: 0x9A4E06, dark: 0xF5A623, lightHC: 0x7A3C00, darkHC: 0xFFC14D)
+    private static let cachedWarningBG = toneColor("warning.bg", light: 0xB25C0A, dark: 0xF5A623, lightAlpha: 0.08, darkAlpha: 0.14)
+    private static let cachedWarningBorder = toneColor("warning.border", light: 0xB25C0A, dark: 0xF5A623, lightAlpha: 0.28, darkAlpha: 0.34)
+    private static let cachedDangerFG = toneColor("danger.fg", light: 0xB32424, dark: 0xFF8080, lightHC: 0x8F1515, darkHC: 0xFFA3A3)
+    private static let cachedDangerBG = toneColor("danger.bg", light: 0xB32424, dark: 0xFF6B6B, lightAlpha: 0.08, darkAlpha: 0.14)
+    private static let cachedDangerBorder = toneColor("danger.border", light: 0xB32424, dark: 0xFF6B6B, lightAlpha: 0.28, darkAlpha: 0.34)
+
+    public var nsForeground: NSColor {
         switch self {
-        case .neutral: (ModaTheme.nsQuiet, ModaTheme.nsWell, ModaTheme.nsLine)
-        case .accent: (ModaTheme.nsAccentText, Self.toneColor("accent.bg", light: 0x515ADD, dark: 0x6E78FF, lightAlpha: 0.09, darkAlpha: 0.16), ModaTheme.nsSelectedBorder)
-        case .success: (ModaTheme.nsSuccess, Self.toneColor("success.bg", light: 0x0D7A54, dark: 0x3CD08F, lightAlpha: 0.08, darkAlpha: 0.14), Self.toneColor("success.border", light: 0x0D7A54, dark: 0x3CD08F, lightAlpha: 0.28, darkAlpha: 0.34))
-        case .warning: (Self.toneColor("warning.fg", light: 0x9A4E06, dark: 0xF5A623, lightHC: 0x7A3C00, darkHC: 0xFFC14D), Self.toneColor("warning.bg", light: 0xB25C0A, dark: 0xF5A623, lightAlpha: 0.08, darkAlpha: 0.14), Self.toneColor("warning.border", light: 0xB25C0A, dark: 0xF5A623, lightAlpha: 0.28, darkAlpha: 0.34))
-        case .danger: (Self.toneColor("danger.fg", light: 0xC73333, dark: 0xFF8080, lightHC: 0xA11A1A, darkHC: 0xFFA3A3), Self.toneColor("danger.bg", light: 0xC73333, dark: 0xFF6B6B, lightAlpha: 0.08, darkAlpha: 0.14), Self.toneColor("danger.border", light: 0xC73333, dark: 0xFF6B6B, lightAlpha: 0.28, darkAlpha: 0.34))
+        case .neutral: ModaTheme.nsQuiet; case .accent: ModaTheme.nsAccentText
+        case .success: Self.cachedSuccessFG; case .warning: Self.cachedWarningFG; case .danger: Self.cachedDangerFG
         }
     }
-    public var nsForeground: NSColor { palette.fg }
-    public var nsBackground: NSColor { palette.bg }
-    public var nsBorder: NSColor { palette.border }
+    public var nsBackground: NSColor {
+        switch self {
+        case .neutral: ModaTheme.nsWell; case .accent: Self.cachedAccentBG
+        case .success: Self.cachedSuccessBG; case .warning: Self.cachedWarningBG; case .danger: Self.cachedDangerBG
+        }
+    }
+    public var nsBorder: NSColor {
+        switch self {
+        case .neutral: ModaTheme.nsLine; case .accent: ModaTheme.nsSelectedBorder
+        case .success: Self.cachedSuccessBorder; case .warning: Self.cachedWarningBorder; case .danger: Self.cachedDangerBorder
+        }
+    }
     public var foregroundColor: Color { Color(nsColor: nsForeground) }
     public var backgroundColor: Color { Color(nsColor: nsBackground) }
     public var borderColor: Color { Color(nsColor: nsBorder) }

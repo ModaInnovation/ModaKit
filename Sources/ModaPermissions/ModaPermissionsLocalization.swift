@@ -11,6 +11,8 @@ public enum ModaPermissionsLocalization {
             "录屏与系统录音": "Screen & System Audio Recording",
             "键盘事件发送": "Keyboard Event Posting",
             "输入监控": "Input Monitoring",
+            "通知": "Notifications",
+            "完全磁盘访问权限": "Full Disk Access",
             "检测中…": "Checking…",
             "需要授权": "Access needed",
             "仅部分 App": "Selected apps",

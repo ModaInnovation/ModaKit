@@ -194,6 +194,7 @@ struct ModaDiagnosticsTests {
         #expect(errorsAndWarnings.map { $0.fields["seq"] } == ["30", "35"])
 
         // File rotation respects maxBackups = 2
+        center.flush()
         let fm = FileManager.default
         #expect(fm.fileExists(atPath: dir.appendingPathComponent("modakit-test.log").path))
         #expect(fm.fileExists(atPath: dir.appendingPathComponent("modakit-test.log.1").path))
@@ -234,6 +235,7 @@ struct ModaDiagnosticsTests {
         for i in 0..<20 {
             zeroCenter.info(category: "rot", event: "step", fields: ["seq": String(i), "pad": String(repeating: "a", count: 80)])
         }
+        zeroCenter.flush()
         #expect(fm.fileExists(atPath: zeroBackupDir.appendingPathComponent("zero.log").path))
         #expect(!fm.fileExists(atPath: zeroBackupDir.appendingPathComponent("zero.log.1").path))
 
@@ -936,6 +938,78 @@ struct ModaDiagnosticsTests {
             #expect(truncated.utf8.count <= maxBytes)
             #expect(!truncated.contains("\u{FFFD}"), "Broken UTF-8 replacement character at maxBytes=\(maxBytes)")
             #expect(singleLine.hasSuffix(truncated))
+        }
+    }
+
+    @Test("DiagnosticCenter writes asynchronously off MainActor without stalling record or recentEntries")
+    @MainActor
+    func diagnosticCenterWritesOffMainActor() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let gate = DispatchSemaphore(value: 0)
+        final class ThreadFlag: @unchecked Sendable { var ranOnMainThread = true }
+        let flag = ThreadFlag()
+        let center = DiagnosticCenter(directoryURL: dir, fileName: "async.log", homeDirectory: "/Users/Jane Doe")
+        center.setBeforeDiskWriteHook { flag.ranOnMainThread = Thread.isMainThread; _ = gate.wait(timeout: .now() + 2.0) }
+
+        let elapsed = ContinuousClock().measure {
+            center.info(category: "perf", event: "non_blocking", fields: ["seq": "1"])
+            #expect(center.recentEntries().count == 1)
+        }
+        #expect(elapsed < .milliseconds(100), "MainActor stalled waiting on disk write: \(elapsed)")
+        gate.signal()
+        await center.flushAsync()
+        #expect(!flag.ranOnMainThread)
+        #expect((await center.recentLogsAsync()).contains("non_blocking"))
+    }
+
+    @Test("DiagnosticCenter and DiagnosticBundleExporter scrub AI, cloud, Stripe, .env, and PEM secrets")
+    func scrubsExpandedSecretCategoriesInLogsAndExport() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let home = "/Users/Jane Doe"
+        let openAI = ["sk", "svcacct", "XyZ9876543210AbCdEf1234567890MnOp"].joined(separator: "-")
+        let anthropic = ["sk", "ant", "api03", "AbCdEf1234567890GhIjKlMnOpQrStUv"].joined(separator: "-")
+        let openRouter = ["sk", "or", "v1", String(repeating: "a1b2c3d4", count: 4)].joined(separator: "-")
+        let gemini = ["AIza", "SyAbCdEfGhIjKlMnOpQrStUvWxYz0123456"].joined()
+        let hf = ["hf", "AbCdEfGhIjKlMnOpQrStUvWxYz"].joined(separator: "_")
+        let stripe = ["sk", "live", "AbCdEf1234567890GhIjKlMnOp"].joined(separator: "_")
+        let stripeRK = ["rk", "live", "AbCdEf1234567890GhIjKlMnOp"].joined(separator: "_")
+        let npm = ["npm", "AbCdEf1234567890GhIjKlMnOpQrStUvWx"].joined(separator: "_")
+        let aws = ["AKIA", "IOSFODNN7EXAMPLE"].joined()
+        let gh = ["ghp", "1234567890AbCdEfGhIjKlMnOpQrStUvWxYz"].joined(separator: "_")
+        let slack = ["xoxb", "1234567890", "abcdef123456"].joined(separator: "-")
+        let pem = [["-----BEGIN", "RSA", "PRIVATE", "KEY-----"].joined(separator: " "), "MIIEowIBAAKCAQEAtestkeypayload", ["-----END", "RSA", "PRIVATE", "KEY-----"].joined(separator: " ")].joined(separator: "\n")
+        let envLine = ["SERVICE_API", "KEY=real_SecretValue_9876"].joined(separator: "_")
+        let allSecrets = [openAI, anthropic, openRouter, gemini, hf, stripe, stripeRK, npm, aws, gh, slack]
+
+        let center = DiagnosticCenter(directoryURL: dir, fileName: "secrets.log", homeDirectory: home)
+        center.error(category: "auth", event: "dump", fields: ["detail": (allSecrets + [envLine]).joined(separator: " "), "pem": pem])
+        let persistedLogs = center.recentLogs()
+        for secret in allSecrets { #expect(!persistedLogs.contains(secret)) }
+        #expect(!persistedLogs.contains("real_SecretValue_9876") && !persistedLogs.contains("MIIEowIBAAKCAQEAtestkeypayload"))
+
+        let zipURL = dir.appendingPathComponent("redacted-bundle.zip")
+        try DiagnosticBundleExporter.exportArchive(
+            environment: sampleEnvironment(home: home),
+            logText: persistedLogs + "\n" + pem + "\n" + allSecrets.joined(separator: " ") + "\n" + envLine,
+            attachments: [DiagnosticAttachment.text(fileName: "extra.txt", content: pem + "\n" + openRouter + "\n" + stripe)],
+            reportMarkdown: "# Report\n\(anthropic)\n\(pem)\n",
+            to: zipURL,
+            homeDirectory: home
+        )
+        let extracted = dir.appendingPathComponent("extracted-secrets", isDirectory: true)
+        try FileManager.default.createDirectory(at: extracted, withIntermediateDirectories: true)
+        let unzip = Process()
+        unzip.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+        unzip.arguments = ["-x", "-k", zipURL.path, extracted.path]
+        try unzip.run(); unzip.waitUntilExit()
+        #expect(unzip.terminationStatus == 0)
+        try DiagnosticBundleExporter.verifyNoSensitiveLeaks(in: extracted, homeDirectory: home)
+        for file in ["runtime.log", "report.md", "extra.txt"] {
+            let content = try String(contentsOf: extracted.appendingPathComponent(file), encoding: .utf8)
+            for secret in allSecrets { #expect(!content.contains(secret), "Leaked secret in \(file)") }
+            #expect(!content.contains("MIIEowIBAAKCAQEAtestkeypayload") && !content.contains("real_SecretValue_9876"))
         }
     }
 }

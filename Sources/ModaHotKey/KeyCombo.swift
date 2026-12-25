@@ -311,6 +311,33 @@ public struct KeyCombo: Codable, Equatable, Hashable, Sendable {
         return ansiKeyNames[keyCode]
     }
 
+    public static func translatedKeyName(for keyCode: Int) -> String? {
+        if keyCode == kVK_Space { return "Space" }
+        if let special = functionKeyName(for: keyCode) ?? specialKeySymbols[keyCode] { return special }
+        guard let source = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue()
+            ?? TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue(),
+              let rawPtr = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else {
+            return ansiKeyNames[keyCode]
+        }
+        let cfObject = unsafeBitCast(rawPtr, to: CFTypeRef.self)
+        guard CFGetTypeID(cfObject) == CFDataGetTypeID() else { return ansiKeyNames[keyCode] }
+        let data = unsafeBitCast(cfObject, to: CFData.self)
+        guard let bytePtr = CFDataGetBytePtr(data), CFDataGetLength(data) >= MemoryLayout<UCKeyboardLayout>.size else {
+            return ansiKeyNames[keyCode]
+        }
+        var deadKeyState: UInt32 = 0
+        var chars = [UniChar](repeating: 0, count: 4)
+        var length = 0
+        let status = bytePtr.withMemoryRebound(to: UCKeyboardLayout.self, capacity: 1) { layout in
+            UCKeyTranslate(layout, UInt16(keyCode), UInt16(kUCKeyActionDisplay), 0, UInt32(LMGetKbdType()), OptionBits(kUCKeyTranslateNoDeadKeysBit), &deadKeyState, chars.count, &length, &chars)
+        }
+        if status == noErr, length > 0 {
+            let text = String(utf16CodeUnits: chars, count: length)
+            if text.count == 1, text.rangeOfCharacter(from: .controlCharacters) == nil { return text.uppercased() }
+        }
+        return ansiKeyNames[keyCode]
+    }
+
     private static let functionKeyCodes: [Int] = [
         kVK_F1, kVK_F2, kVK_F3, kVK_F4, kVK_F5, kVK_F6, kVK_F7, kVK_F8, kVK_F9, kVK_F10,
         kVK_F11, kVK_F12, kVK_F13, kVK_F14, kVK_F15, kVK_F16, kVK_F17, kVK_F18, kVK_F19, kVK_F20,

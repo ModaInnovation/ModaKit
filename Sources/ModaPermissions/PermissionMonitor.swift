@@ -1,14 +1,24 @@
 import AppKit
 import CoreGraphics
+import Darwin
 import Foundation
 import ModaAppCore
 import Observation
+import os
+import UserNotifications
 
 public enum ModaPermissionKind: String, CaseIterable, Hashable, Sendable, Identifiable {
     case accessibility
     case screenCapture
     case postEvent
     case inputMonitoring
+    case notifications
+    case fullDiskAccess
+
+    public static let notificationsSettingsURL = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension")!
+    public static let fullDiskAccessSettingsURL = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")!
+    private static let notificationCache = OSAllocatedUnfairLock<(status: ModaPermissionStatus, auth: UNAuthorizationStatus?)>(initialState: (.unknown, nil))
+    private static var isBundledApp: Bool { Bundle.main.bundleURL.pathExtension == "app" && Bundle.main.bundleIdentifier != nil }
 
     public var id: Self { self }
 
@@ -18,6 +28,8 @@ public enum ModaPermissionKind: String, CaseIterable, Hashable, Sendable, Identi
         case .screenCapture: "rectangle.dashed.badge.record"
         case .postEvent: "keyboard"
         case .inputMonitoring: "eye"
+        case .notifications: "bell.badge"
+        case .fullDiskAccess: "internaldrive"
         }
     }
 
@@ -27,6 +39,8 @@ public enum ModaPermissionKind: String, CaseIterable, Hashable, Sendable, Identi
         case .screenCapture: ScreenCaptureAccess.settingsURL
         case .postEvent: PostEventAccess.accessibilitySettingsURL
         case .inputMonitoring: PostEventAccess.inputMonitoringSettingsURL
+        case .notifications: Self.notificationsSettingsURL
+        case .fullDiskAccess: Self.fullDiskAccessSettingsURL
         }
     }
 
@@ -40,6 +54,10 @@ public enum ModaPermissionKind: String, CaseIterable, Hashable, Sendable, Identi
             return ModaPermissionsLocalization.localized("键盘事件发送", in: locale)
         case .inputMonitoring:
             return ModaPermissionsLocalization.localized("输入监控", in: locale)
+        case .notifications:
+            return ModaPermissionsLocalization.localized("通知", in: locale)
+        case .fullDiskAccess:
+            return ModaPermissionsLocalization.localized("完全磁盘访问权限", in: locale)
         }
     }
 
@@ -53,6 +71,12 @@ public enum ModaPermissionKind: String, CaseIterable, Hashable, Sendable, Identi
             return ModaPermissionStatus(granted: PostEventAccess.preflight())
         case .inputMonitoring:
             return ModaPermissionStatus(granted: CGPreflightListenEventAccess())
+        case .notifications:
+            guard Self.isBundledApp else { return .unknown }
+            Self.refreshNotificationStatusAsync()
+            return Self.notificationCache.withLock { $0.status }
+        case .fullDiskAccess:
+            return Self.probeFullDiskAccess()
         }
     }
 
@@ -68,6 +92,10 @@ public enum ModaPermissionKind: String, CaseIterable, Hashable, Sendable, Identi
             return PostEventAccess.openSettings(opener: opener)
         case .inputMonitoring:
             return opener(PostEventAccess.inputMonitoringSettingsURL)
+        case .notifications:
+            return opener(Self.notificationsSettingsURL)
+        case .fullDiskAccess:
+            return opener(Self.fullDiskAccessSettingsURL)
         }
     }
 
@@ -91,7 +119,42 @@ public enum ModaPermissionKind: String, CaseIterable, Hashable, Sendable, Identi
             }
             _ = opener(PostEventAccess.inputMonitoringSettingsURL)
             return false
+        case .notifications:
+            guard Self.isBundledApp else { _ = opener(Self.notificationsSettingsURL); return false }
+            let cached = Self.notificationCache.withLock { $0 }
+            if cached.status == .granted { return true }
+            if cached.auth != .denied {
+                UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { granted, _ in
+                    Self.notificationCache.withLock { $0 = (granted ? .granted : .denied, granted ? .authorized : .denied) }
+                }
+                return false
+            }
+            _ = opener(Self.notificationsSettingsURL); return false
+        case .fullDiskAccess:
+            if Self.probeFullDiskAccess() == .granted { return true }
+            _ = opener(Self.fullDiskAccessSettingsURL); return false
         }
+    }
+
+    private static func refreshNotificationStatusAsync() {
+        UNUserNotificationCenter.current().getNotificationSettings { settings in
+            let auth = settings.authorizationStatus
+            let mapped: ModaPermissionStatus = switch auth {
+            case .authorized, .provisional, .ephemeral: .granted
+            case .denied, .notDetermined: .denied
+            @unknown default: .unknown
+            }
+            notificationCache.withLock { $0 = (mapped, auth) }
+        }
+    }
+
+    private static func probeFullDiskAccess() -> ModaPermissionStatus {
+        for path in [NSHomeDirectory() + "/Library/Application Support/com.apple.TCC/TCC.db", "/Library/Application Support/com.apple.TCC/TCC.db"] {
+            let fd = Darwin.open(path, O_RDONLY | O_CLOEXEC)
+            if fd >= 0 { Darwin.close(fd); return .granted }
+            if errno == EPERM || errno == EACCES { return .denied }
+        }
+        return .unknown
     }
 }
 
@@ -149,24 +212,38 @@ public enum ModaPermissionStatus: Equatable, Hashable, Sendable {
 
 private final class PermissionPollingResources {
     let notificationCenter: NotificationCenter
+    let workspaceNotificationCenter: NotificationCenter
     var pollingTask: Task<Void, Never>?
     var activeObserver: NSObjectProtocol?
+    var wakeObserver: NSObjectProtocol?
 
-    init(notificationCenter: NotificationCenter) {
+    init(
+        notificationCenter: NotificationCenter,
+        workspaceNotificationCenter: NotificationCenter
+    ) {
         self.notificationCenter = notificationCenter
+        self.workspaceNotificationCenter = workspaceNotificationCenter
     }
 
-    func tearDown() {
+    func stopPollingTask() {
         pollingTask?.cancel()
         pollingTask = nil
+    }
+
+    func tearDownAll() {
+        stopPollingTask()
         if let activeObserver {
             notificationCenter.removeObserver(activeObserver)
             self.activeObserver = nil
         }
+        if let wakeObserver {
+            workspaceNotificationCenter.removeObserver(wakeObserver)
+            self.wakeObserver = nil
+        }
     }
 
     deinit {
-        tearDown()
+        tearDownAll()
     }
 }
 
@@ -211,7 +288,8 @@ public final class PermissionMonitor {
         settingsOpener: ((ModaPermissionKind) -> Bool)? = nil,
         appActivator: (() -> Void)? = nil,
         relaunchHandler: (() -> Bool)? = nil,
-        notificationCenter: NotificationCenter = .default
+        notificationCenter: NotificationCenter = .default,
+        workspaceNotificationCenter: NotificationCenter = NSWorkspace.shared.notificationCenter
     ) where S.Element == ModaPermissionKind {
         ModaPermissionsLocalization.register()
         var uniqueKinds: [ModaPermissionKind] = []
@@ -226,7 +304,10 @@ public final class PermissionMonitor {
         self.settingsOpener = settingsOpener ?? { $0.openSettings() }
         self.appActivator = appActivator ?? { NSApp?.activate(ignoringOtherApps: true) }
         self.relaunchHandler = relaunchHandler ?? { Self.defaultRelaunchApplication() }
-        self.resources = PermissionPollingResources(notificationCenter: notificationCenter)
+        self.resources = PermissionPollingResources(
+            notificationCenter: notificationCenter,
+            workspaceNotificationCenter: workspaceNotificationCenter
+        )
 
         var initial: [ModaPermissionKind: ModaPermissionStatus] = [:]
         for kind in uniqueKinds {
@@ -237,6 +318,7 @@ public final class PermissionMonitor {
             }
         }
         self.statuses = initial
+        installLifecycleObservers()
     }
 
     deinit {
@@ -418,12 +500,9 @@ public final class PermissionMonitor {
     }
 
     private struct PendingRelaunchRequest {
-        let center: NotificationCenter
-        let token: NSObjectProtocol
-        let defaults: UserDefaults
-        let bundleURL: URL
-        let currentPID: pid_t
-        let spawnRelaunchScript: (URL, pid_t) -> Bool
+        let id: UUID, center: NotificationCenter, token: NSObjectProtocol, defaults: UserDefaults
+        let bundleURL: URL, currentPID: pid_t, spawnRelaunchScript: (URL, pid_t) -> Bool
+        var cancellationWorkItem: DispatchWorkItem?
     }
 
     private static var pendingRelaunchRequest: PendingRelaunchRequest?
@@ -432,19 +511,11 @@ public final class PermissionMonitor {
         bundleURL: URL = Bundle.main.bundleURL,
         currentPID: pid_t = ProcessInfo.processInfo.processIdentifier
     ) -> Bool {
-        defaultRelaunchApplication(
-            bundleURL: bundleURL,
-            currentPID: currentPID,
-            notificationCenter: .default,
-            defaults: .standard,
-            spawnRelaunchScript: { url, pid in
-                spawnRelaunchProcess(bundleURL: url, currentPID: pid)
-            },
-            requestTerminate: {
-                NSApp?.terminate(nil)
-            }
-        )
+        guard let app = NSApp else { return false }
+        return defaultRelaunchApplication(bundleURL: bundleURL, currentPID: currentPID, notificationCenter: .default, defaults: .standard, spawnRelaunchScript: { spawnRelaunchProcess(bundleURL: $0, currentPID: $1) }, requestTerminate: { app.terminate(nil) })
     }
+
+    public static func cancelPendingRelaunch() { clearPendingRelaunchObserver() }
 
     internal static func defaultRelaunchApplication(
         bundleURL: URL,
@@ -456,36 +527,31 @@ public final class PermissionMonitor {
     ) -> Bool {
         guard bundleURL.pathExtension == "app" else { return false }
         clearPendingRelaunchObserver()
-
-        let token = notificationCenter.addObserver(
-            forName: NSApplication.willTerminateNotification,
-            object: nil,
-            queue: nil
-        ) { _ in
+        let requestID = UUID()
+        let token = notificationCenter.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: nil) { _ in
             MainActor.assumeIsolated {
-                guard let request = pendingRelaunchRequest else { return }
+                guard let request = pendingRelaunchRequest, request.id == requestID else { return }
                 clearPendingRelaunchObserver()
                 AppLaunch.markPendingRelaunch(defaults: request.defaults)
                 _ = request.spawnRelaunchScript(request.bundleURL, request.currentPID)
             }
         }
-        pendingRelaunchRequest = PendingRelaunchRequest(
-            center: notificationCenter,
-            token: token,
-            defaults: defaults,
-            bundleURL: bundleURL,
-            currentPID: currentPID,
-            spawnRelaunchScript: spawnRelaunchScript
-        )
+        pendingRelaunchRequest = PendingRelaunchRequest(id: requestID, center: notificationCenter, token: token, defaults: defaults, bundleURL: bundleURL, currentPID: currentPID, spawnRelaunchScript: spawnRelaunchScript, cancellationWorkItem: nil)
         requestTerminate()
+        // Disarm on the next main-queue turn if termination was cancelled (no synchronous willTerminate).
+        if pendingRelaunchRequest?.id == requestID {
+            let workItem = DispatchWorkItem { MainActor.assumeIsolated { guard pendingRelaunchRequest?.id == requestID else { return }; clearPendingRelaunchObserver() } }
+            pendingRelaunchRequest?.cancellationWorkItem = workItem
+            DispatchQueue.main.async(execute: workItem)
+        }
         return true
     }
 
     internal static func clearPendingRelaunchObserver() {
-        if let existing = pendingRelaunchRequest {
-            existing.center.removeObserver(existing.token)
-            pendingRelaunchRequest = nil
-        }
+        guard let existing = pendingRelaunchRequest else { return }
+        existing.cancellationWorkItem?.cancel()
+        existing.center.removeObserver(existing.token)
+        pendingRelaunchRequest = nil
     }
 
     private static func spawnRelaunchProcess(bundleURL: URL, currentPID: pid_t) -> Bool {
@@ -538,17 +604,21 @@ public final class PermissionMonitor {
         return raw
     }
 
+    private func installLifecycleObservers() {
+        installActiveObserverIfNeeded()
+        guard resources.wakeObserver == nil else { return }
+        resources.wakeObserver = resources.workspaceNotificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.handleLifecycleRecheck() } }
+    }
+
     private func installActiveObserverIfNeeded() {
         guard resources.activeObserver == nil else { return }
-        resources.activeObserver = resources.notificationCenter.addObserver(
-            forName: NSApplication.didBecomeActiveNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.pollTick()
-            }
-        }
+        resources.activeObserver = resources.notificationCenter.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.handleLifecycleRecheck() } }
+    }
+
+    private func handleLifecycleRecheck() {
+        let polled = pollingKinds
+        if !polled.isEmpty { pollTick() }
+        for kind in kinds where !polled.contains(kind) { _ = refresh(kind) }
     }
 
     private func restartPollingLoop() {
@@ -587,6 +657,6 @@ public final class PermissionMonitor {
     }
 
     private func tearDownPollingResources() {
-        resources.tearDown()
+        resources.stopPollingTask()
     }
 }

@@ -400,4 +400,57 @@ struct ModaPermissionsTests {
         center.post(name: NSApplication.willTerminateNotification, object: nil)
         #expect(spawnedCount == 1)
     }
+
+    @Test("Cancelled termination disarms pending relaunch so later quit never triggers ghost relaunch")
+    @MainActor
+    func cancelledTerminationDoesNotGhostRelaunch() async {
+        let suiteName = "ModaPermCancelRelaunch.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName); PermissionMonitor.clearPendingRelaunchObserver() }
+        let center = NotificationCenter()
+        var spawnedCount = 0
+        #expect(PermissionMonitor.defaultRelaunchApplication(bundleURL: URL(fileURLWithPath: "/Applications/Sample.app"), currentPID: 23456, notificationCenter: center, defaults: defaults, spawnRelaunchScript: { _, _ in spawnedCount += 1; return true }, requestTerminate: {}))
+        await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
+        center.post(name: NSApplication.willTerminateNotification, object: nil)
+        #expect(spawnedCount == 0 && !AppLaunch.hasPendingRelaunch(defaults: defaults))
+    }
+
+    @Test("Wake and activation re-check already granted permissions to catch silent revocation")
+    @MainActor
+    func wakeAndActivationCatchSilentRevocation() {
+        var live: [ModaPermissionKind: ModaPermissionStatus] = [.accessibility: .granted, .screenCapture: .granted]
+        var transitions: [(ModaPermissionKind, ModaPermissionStatus, ModaPermissionStatus)] = []
+        let appNC = NotificationCenter(), wsNC = NotificationCenter()
+        let monitor = PermissionMonitor(kinds: [.accessibility, .screenCapture], checker: { live[$0] ?? .denied }, notificationCenter: appNC, workspaceNotificationCenter: wsNC)
+        monitor.onStatusChanged = { transitions.append(($0, $1, $2)) }
+        #expect(monitor.allGranted)
+
+        live[.accessibility] = .denied
+        appNC.post(name: NSApplication.didBecomeActiveNotification, object: nil)
+        #expect(monitor.status(for: .accessibility) == .denied && !monitor.allGranted)
+
+        live[.screenCapture] = .denied
+        wsNC.post(name: NSWorkspace.didWakeNotification, object: nil)
+        #expect(monitor.status(for: .screenCapture) == .denied && transitions.count == 2)
+        #expect(transitions[0].0 == .accessibility && transitions[0].2 == .denied && transitions[1].0 == .screenCapture && transitions[1].2 == .denied)
+    }
+
+    @Test("Notifications and Full Disk Access kinds expose localized titles, settings URLs, and safe status probes")
+    @MainActor
+    func notificationsAndFullDiskAccessKinds() {
+        let zh = makeLocale(.chinese), en = makeLocale(.english)
+        #expect(ModaPermissionKind.notifications.symbol == "bell.badge" && ModaPermissionKind.fullDiskAccess.symbol == "internaldrive")
+        #expect(ModaPermissionKind.notifications.title(in: zh) == "通知" && ModaPermissionKind.notifications.title(in: en) == "Notifications")
+        #expect(ModaPermissionKind.fullDiskAccess.title(in: zh) == "完全磁盘访问权限" && ModaPermissionKind.fullDiskAccess.title(in: en) == "Full Disk Access")
+        #expect(ModaPermissionKind.notifications.settingsURL.absoluteString == "x-apple.systempreferences:com.apple.Notifications-Settings.extension")
+        #expect(ModaPermissionKind.fullDiskAccess.settingsURL.absoluteString == "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
+
+        var opened: [URL] = []
+        #expect(ModaPermissionKind.notifications.openSettings { opened.append($0); return true })
+        #expect(ModaPermissionKind.fullDiskAccess.openSettings { opened.append($0); return true })
+        #expect(opened == [ModaPermissionKind.notifications.settingsURL, ModaPermissionKind.fullDiskAccess.settingsURL])
+        #expect(ModaPermissionKind.notifications.currentStatus() == .unknown)
+        let fda = ModaPermissionKind.fullDiskAccess.currentStatus()
+        #expect(fda == .granted || fda == .denied || fda == .unknown)
+    }
 }

@@ -271,14 +271,13 @@ public struct ModaFeedbackView: View {
                 VStack(alignment: .leading, spacing: 14) {
                     ModaSettingsCard(paddingHorizontal: 14, paddingVertical: 6) {
                         ModaSettingRow(ModaDiagnosticsLocalization.localized("类型", in: locale)) {
-                            Picker(ModaDiagnosticsLocalization.localized("类型", in: locale), selection: $draft.category) {
-                                ForEach(IssueCategory.allCases) { category in
-                                    Text(category.title(in: locale)).tag(category)
-                                }
+                            ModaMenuPicker(
+                                ModaDiagnosticsLocalization.localized("类型", in: locale),
+                                selection: $draft.category,
+                                options: IssueCategory.allCases
+                            ) { category in
+                                category.title(in: locale)
                             }
-                            .pickerStyle(.menu)
-                            .labelsHidden()
-                            .accessibilityLabel(ModaDiagnosticsLocalization.localized("类型", in: locale))
                         }
 
                         ModaSettingsDivider()

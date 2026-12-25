@@ -542,4 +542,74 @@ struct ModaAppCoreTests {
             ) == "ModaHub/1.2.0 (macOS/26.2; arm64; en)"
         )
     }
+
+    @Test("ModaUpdateOperationLock computes sharedURL safely, rejects symlinks and non-contention errors, and preserves contention semantics")
+    func updateOperationLockHardening() throws {
+        let fm = FileManager.default
+        let shared = ModaUpdateOperationLock.sharedURL(forTargetBundleID: "com.modainnovation.modabar", fileManager: fm)
+        let defaultURL = ModaUpdateOperationLock.defaultFileURL(fileManager: fm, bundleIdentifier: "com.modainnovation.modabar")
+        #expect(shared == defaultURL)
+        #expect(shared.lastPathComponent == ModaUpdateOperationLock.defaultFileName)
+        #expect(shared.deletingLastPathComponent().lastPathComponent == "com.modainnovation.modabar")
+
+        let traversal = ModaUpdateOperationLock.sharedURL(forTargetBundleID: "../evil/path", fileManager: fm)
+        #expect(!traversal.path.contains(".."))
+        #expect(traversal.deletingLastPathComponent().lastPathComponent != "path")
+
+        let empty = ModaUpdateOperationLock.sharedURL(forTargetBundleID: "   ", fileManager: fm)
+        #expect(empty.deletingLastPathComponent().lastPathComponent == "com.modainnovation.unknown")
+
+        let root = fm.temporaryDirectory.appendingPathComponent("ModaUpdateLockHardening-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        // O_NOFOLLOW rejects symlink without touching target file.
+        let target = root.appendingPathComponent("target.txt")
+        let link = root.appendingPathComponent("symlink.lock")
+        try Data("keep-me".utf8).write(to: target)
+        try fm.createSymbolicLink(at: link, withDestinationURL: target)
+        let symlinkLock = ModaUpdateOperationLock(fileURL: link)
+        do {
+            _ = try symlinkLock.acquire(owner: "hub:symlink")
+            Issue.record("Symlink lock should have failed")
+        } catch ModaUpdateOperationLockError.cannotCreateLock {
+        }
+        #expect(try String(contentsOf: target, encoding: .utf8) == "keep-me")
+
+        // EISDIR classifies as .cannotCreateLock, not .alreadyOwned.
+        let dirURL = root.appendingPathComponent("dir.lock", isDirectory: true)
+        try fm.createDirectory(at: dirURL, withIntermediateDirectories: true)
+        let dirLock = ModaUpdateOperationLock(fileURL: dirURL)
+        do {
+            _ = try dirLock.acquire(owner: "hub:dir")
+            Issue.record("Directory lock should have failed")
+        } catch ModaUpdateOperationLockError.cannotCreateLock {
+        }
+
+        // EACCES classifies as .cannotCreateLock, not .alreadyOwned.
+        let readonlyURL = root.appendingPathComponent("readonly.lock")
+        try Data("ro".utf8).write(to: readonlyURL)
+        try fm.setAttributes([.posixPermissions: 0o400], ofItemAtPath: readonlyURL.path)
+        defer { try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: readonlyURL.path) }
+        if geteuid() != 0 {
+            let readonlyLock = ModaUpdateOperationLock(fileURL: readonlyURL)
+            do {
+                _ = try readonlyLock.acquire(owner: "hub:readonly")
+                Issue.record("Read-only lock should have failed")
+            } catch ModaUpdateOperationLockError.cannotCreateLock {
+            }
+        }
+
+        // Real contention still throws .alreadyOwned.
+        let validURL = root.appendingPathComponent("valid.lock")
+        let first = ModaUpdateOperationLock(fileURL: validURL)
+        let second = ModaUpdateOperationLock(fileURL: validURL)
+        let lease = try first.acquire(owner: "hub:one")
+        do {
+            _ = try second.acquire(owner: "sparkle:two")
+            Issue.record("Contended lock should have thrown alreadyOwned")
+        } catch ModaUpdateOperationLockError.alreadyOwned {
+        }
+        try first.release(lease)
+    }
 }

@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import ObjectiveC
+import os
 import ServiceManagement
 import SwiftUI
 import Testing
@@ -393,7 +394,7 @@ struct ModaDesignTests {
         let pillHoverBgLight = composite((accentFillLight.r, accentFillLight.g, accentFillLight.b, 0.04), over: selBgLight)
         #expect(contrastRatio((selTextLight.r, selTextLight.g, selTextLight.b), pillHoverBgLight) >= 4.5)
 
-        // Prominent buttons: white text on accentFill must meet WCAG AA across all 4 appearance states
+        // Prominent buttons: white text on accentFill and dangerFill must meet WCAG AA across all 4 appearance states
         for (appearance, hc) in [
             (NSAppearance.Name.aqua, false),
             (NSAppearance.Name.darkAqua, false),
@@ -402,7 +403,18 @@ struct ModaDesignTests {
         ] {
             let fill = try resolvedSRGB(ModaTheme.nsAccentFill, in: appearance, highContrast: hc)
             #expect(contrastRatio(white, (fill.r, fill.g, fill.b)) >= 4.5)
+            let dangerFill = try resolvedSRGB(ModaTheme.nsDangerFill, in: appearance, highContrast: hc)
+            #expect(contrastRatio(white, (dangerFill.r, dangerFill.g, dangerFill.b)) >= 4.5)
         }
+
+        // Light mode tertiary text meets WCAG AA (>= 4.8 on card, >= 4.5 on canvas)
+        let cardLight = try resolvedSRGB(ModaTheme.nsCard, in: .aqua, highContrast: false)
+        let canvasLight = try resolvedSRGB(ModaTheme.nsCanvas, in: .aqua, highContrast: false)
+        let tertiaryLight = try resolvedSRGB(ModaTheme.nsTextTertiary, in: .aqua, highContrast: false)
+        #expect(contrastRatio((tertiaryLight.r, tertiaryLight.g, tertiaryLight.b), (cardLight.r, cardLight.g, cardLight.b)) >= 4.8)
+        #expect(contrastRatio((tertiaryLight.r, tertiaryLight.g, tertiaryLight.b), (canvasLight.r, canvasLight.g, canvasLight.b)) >= 4.5)
+
+        _ = ActionStyle(prominent: true, destructive: true)
     }
 
     @Test("ModaTheme.appearanceTraits resolves Light, Dark, VibrantDark, and High Contrast without override")
@@ -622,6 +634,76 @@ struct ModaDesignTests {
         panel.removeChildWindow(child)
         panel.orderOut(nil)
         #expect(!panel.hasOutsideClickMonitor)
+    }
+
+    @Test("ModaFloatingPanel checks dismissOnOutsideClick dynamically and GlobalMouseMonitorBox removes safely on main thread")
+    @MainActor
+    func floatingPanelDynamicOutsideClickAndMonitorBox() async {
+        let panel = ModaFloatingPanel(
+            contentSize: CGSize(width: 240, height: 140),
+            allowsKeyFocus: true,
+            dismissOnResignKey: false,
+            dismissOnOutsideClick: false
+        ) {
+            Text("Dynamic")
+        }
+        panel.setFrame(CGRect(x: 100, y: 100, width: 240, height: 140), display: false)
+        panel.show(makeKey: false)
+        defer { panel.orderOut(nil) }
+        #expect(!panel.hasOutsideClickMonitor)
+
+        // Flipping false -> true while visible installs the monitor dynamically.
+        panel.dismissOnOutsideClick = true
+        #expect(panel.hasOutsideClickMonitor)
+
+        let outside = CGPoint(x: 10, y: 10)
+        let inside = CGPoint(x: 150, y: 150)
+
+        // Temporarily disabling dismissOnOutsideClick pauses dismissal without tearing down monitor.
+        var dismissed = false
+        panel.onDismiss = { dismissed = true }
+        panel.dismissOnOutsideClick = false
+        panel.handleOutsideClick(at: outside)
+        #expect(!dismissed)
+        #expect(panel.isVisible)
+        #expect(panel.hasOutsideClickMonitor)
+
+        // Re-enabling dismissOnOutsideClick ignores inside clicks and dismisses on outside clicks.
+        panel.dismissOnOutsideClick = true
+        panel.handleOutsideClick(at: inside)
+        #expect(!dismissed)
+        #expect(panel.isVisible)
+
+        panel.handleOutsideClick(at: outside)
+        #expect(dismissed)
+        #expect(!panel.isVisible)
+        #expect(!panel.hasOutsideClickMonitor)
+
+        // Calling GlobalMouseMonitorBox.remove() off the main thread dispatches onto main thread exactly once.
+        let removeCount = OSAllocatedUnfairLock(initialState: 0)
+        let removedOnMain = OSAllocatedUnfairLock(initialState: false)
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let resumed = OSAllocatedUnfairLock(initialState: false)
+            let box = GlobalMouseMonitorBox(NSObject()) { _ in
+                removeCount.withLock { $0 += 1 }
+                removedOnMain.withLock { $0 = Thread.isMainThread }
+                let shouldResume = resumed.withLock { done -> Bool in
+                    if done { return false }
+                    done = true
+                    return true
+                }
+                if shouldResume {
+                    continuation.resume()
+                }
+            }
+            DispatchQueue.global(qos: .userInitiated).async {
+                box.remove()
+                box.remove()
+            }
+        }
+        await Task.yield()
+        #expect(removeCount.withLock { $0 } == 1)
+        #expect(removedOnMain.withLock { $0 })
     }
 
     @Test("ModaHUD cancels prior dismiss task on rapid show, handles infinite/non-positive durations, and wraps long messages")

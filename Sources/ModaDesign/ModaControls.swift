@@ -46,7 +46,7 @@ public struct ActionStyle: ButtonStyle {
         let shape = RoundedRectangle(cornerRadius: ModaRadius.control, style: .continuous)
 
         let fill: Color = if prominent {
-            destructive ? ModaTheme.danger : ModaTheme.accentFill
+            destructive ? ModaTheme.dangerFill : ModaTheme.accentFill
         } else {
             ModaTheme.surfaceElevated
         }

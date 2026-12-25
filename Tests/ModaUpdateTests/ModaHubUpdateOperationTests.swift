@@ -127,11 +127,65 @@ struct ModaHubUpdateOperationTests {
         #expect(acquiredLock.isLockedByThisProcess)
         center.operationLock = replacementLock
 
+        // Dismiss releases the lock object that acquired the lease even when operationLock is replaced
         center.dismissUpdateInstallation()
         #expect(!acquiredLock.isLockedByThisProcess)
         #expect(!replacementLock.isLockedByThisProcess)
         let lease = try? replacementLock.acquire(owner: "replacement")
         #expect(lease != nil)
         if let lease { try? replacementLock.release(lease) }
+    }
+
+    @Test("Dismiss clears retryable .installing state and releases lock when termination is cancelled")
+    @MainActor
+    func dismissRetryableInstallingReleasesLockAndResetsPhase() {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("ModaRetryInstalling-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let lock = ModaUpdateOperationLock(fileURL: url)
+        let competingLock = ModaUpdateOperationLock(fileURL: url)
+        let center = UpdateCenter(bundle: .main, operationLock: lock)
+        center.applyFoundUpdate(version: "2.1.0", descriptionHTML: "<p>Notes</p>") { _ in }
+        let availableView = ModaUpdateView(productSuffix: "Bar", center: center, autoStart: false)
+        #expect(availableView.visibleControls == [.later, .updateNow])
+
+        // Background-staged .ready update (before manual install click chains into .installing).
+        center.showReady { _ in }
+        let readyView = ModaUpdateView(productSuffix: "Bar", center: center, autoStart: false)
+        #expect(readyView.visibleControls == [.later, .installAndRelaunch])
+
+        center.install()
+        center.showInstallingUpdate(withApplicationTerminated: false) {}
+        #expect(center.phase == .installing)
+        #expect(center.canRetryTermination)
+        #expect(lock.isLockedByThisProcess)
+
+        // User-facing .installing UI must NOT offer "Later" once Sparkle installation is armed.
+        let retryView = ModaUpdateView(productSuffix: "Bar", center: center, autoStart: false)
+        #expect(retryView.visibleControls == [.retryTermination])
+        #expect(!retryView.visibleControls.contains(.later))
+        _ = retryView.body
+
+        // Sparkle-initiated teardown still cleans up retryable .installing state and releases the lock.
+        center.dismissUpdateInstallation()
+        #expect(center.phase == .idle)
+        #expect(!center.canRetryTermination)
+        #expect(center.availableVersion == nil)
+        #expect(center.releaseNotesHTML == nil)
+        #expect(center.releaseNotesSummary == nil)
+        #expect(!lock.isLockedByThisProcess)
+
+        let competing = UpdateCenter(bundle: .main, operationLock: competingLock)
+        competing.applyFoundUpdate(version: "2.1.0") { _ in }
+        competing.install()
+        #expect(competing.phase == .downloading)
+        competing.cancel()
+
+        // Non-retryable .installing view branch shows no action buttons.
+        center.showInstallingUpdate(withApplicationTerminated: true) {}
+        #expect(!center.canRetryTermination)
+        let installingView = ModaUpdateView(productSuffix: "Bar", center: center, autoStart: false)
+        #expect(installingView.visibleControls.isEmpty)
+        _ = installingView.body
     }
 }

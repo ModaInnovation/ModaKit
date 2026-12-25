@@ -170,6 +170,7 @@ public struct ModaOnboardingStep: Identifiable, Hashable, Sendable {
     public let title: String
     public let subtitle: String?
     public let symbol: String?
+    public let icon: ModaIconName?
 
     public init(
         id: String,
@@ -181,6 +182,11 @@ public struct ModaOnboardingStep: Identifiable, Hashable, Sendable {
         self.title = title
         self.subtitle = subtitle
         self.symbol = symbol
+        self.icon = nil
+    }
+
+    public init(id: String, title: String, subtitle: String? = nil, icon: ModaIconName) {
+        self.id = id; self.title = title; self.subtitle = subtitle; self.symbol = nil; self.icon = icon
     }
 }
 

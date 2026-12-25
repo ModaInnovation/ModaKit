@@ -20,6 +20,7 @@ public enum AppLaunch: Equatable, Sendable {
     public static let pendingRelaunchTimestampKey = "ModaKit.AppLaunch.pendingRelaunchTimestamp"
     public static let defaultRelaunchMarkerTTL: TimeInterval = 30
     public static let defaultRelaunchLockRetryTimeout: TimeInterval = 3.0
+    public static let defaultSyncMainThreadRetryTimeout: TimeInterval = 0.5
     public static let defaultRelaunchLockRetryInterval: TimeInterval = 0.05
 
     /// Records that this instance is terminating as part of an intentional relaunch
@@ -62,25 +63,74 @@ public enum AppLaunch: Equatable, Sendable {
         defaults: UserDefaults = .standard,
         onReopenFailure: ((Error) -> Void)? = nil
     ) -> Bool {
-        guard let id = bundleIdentifier,
-              let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else {
-            return true
-        }
-        let directory = caches.appendingPathComponent(id, isDirectory: true)
-        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let lockURL = directory.appendingPathComponent("instance.lock")
+        guard let (id, lockURL) = Self.lockFileURL(bundleIdentifier: bundleIdentifier) else { return true }
         return claimInstance(
             at: lockURL,
             bundleIdentifier: id,
             defaults: defaults,
             runningCopiesProvider: { Self.runningCopies(bundleIdentifier: $0) },
-            reopenCopy: { bundleID, failure in
-                self.reopenRunningCopy(bundleIdentifier: bundleID, onFailure: failure)
-            },
-            retryTimeout: Self.defaultRelaunchLockRetryTimeout,
+            reopenCopy: { self.reopenRunningCopy(bundleIdentifier: $0, onFailure: $1) },
+            retryTimeout: Self.defaultSyncMainThreadRetryTimeout,
             retryInterval: Self.defaultRelaunchLockRetryInterval,
             onReopenFailure: onReopenFailure
         )
+    }
+
+    @MainActor
+    public func claimInstanceAsync(
+        bundleIdentifier: String? = Bundle.main.bundleIdentifier,
+        defaults: UserDefaults = .standard,
+        retryTimeout: TimeInterval = defaultRelaunchLockRetryTimeout,
+        retryInterval: TimeInterval = defaultRelaunchLockRetryInterval,
+        onReopenFailure: ((Error) -> Void)? = nil
+    ) async -> Bool {
+        guard let (id, lockURL) = Self.lockFileURL(bundleIdentifier: bundleIdentifier) else { return true }
+        return await claimInstanceAsync(
+            at: lockURL, bundleIdentifier: id, defaults: defaults,
+            runningCopiesProvider: { Self.runningCopies(bundleIdentifier: $0) },
+            reopenCopy: { self.reopenRunningCopy(bundleIdentifier: $0, onFailure: $1) },
+            retryTimeout: retryTimeout, retryInterval: retryInterval, onReopenFailure: onReopenFailure
+        )
+    }
+
+    private static func lockFileURL(bundleIdentifier: String?) -> (String, URL)? {
+        guard let id = bundleIdentifier,
+              let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return nil }
+        let dir = caches.appendingPathComponent(id, isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return (id, dir.appendingPathComponent("instance.lock"))
+    }
+
+    @MainActor
+    internal func claimInstanceAsync(
+        at lockURL: URL, bundleIdentifier id: String, defaults: UserDefaults,
+        runningCopiesProvider: (String) -> [NSRunningApplication],
+        reopenCopy: (String, ((Error) -> Void)?) -> Void,
+        retryTimeout: TimeInterval, retryInterval: TimeInterval,
+        onReopenFailure: ((Error) -> Void)?
+    ) async -> Bool {
+        if let fd = tryOpenExclusiveLock(at: lockURL) {
+            _ = Self.consumePendingRelaunch(defaults: defaults); recordHeldLock(fd); return true
+        }
+        let isRelaunching = Self.consumePendingRelaunch(defaults: defaults)
+        if isRelaunching || runningCopiesProvider(id).isEmpty {
+            if let fd = await retryOpenExclusiveLockAsync(
+                at: lockURL, retryTimeout: retryTimeout, retryInterval: retryInterval,
+                shouldContinue: { isRelaunching || runningCopiesProvider(id).isEmpty }
+            ) { recordHeldLock(fd); return true }
+            if self == .interactive, !Task.isCancelled { reopenCopy(id, onReopenFailure) }
+            return false
+        }
+        var deferredError: Error?
+        if self == .interactive { reopenCopy(id) { deferredError = $0 } }
+        let peerNotFound = Self.isProcessNotFoundError(deferredError)
+        if peerNotFound || runningCopiesProvider(id).isEmpty,
+           let fd = await retryOpenExclusiveLockAsync(
+               at: lockURL, retryTimeout: retryTimeout, retryInterval: retryInterval,
+               shouldContinue: { peerNotFound || runningCopiesProvider(id).isEmpty }
+           ) { recordHeldLock(fd); return true }
+        if let deferredError { onReopenFailure?(deferredError) }
+        return false
     }
 
     @MainActor
@@ -199,19 +249,48 @@ public enum AppLaunch: Equatable, Sendable {
         }
 
         if retryTimeout > 0 {
-            let deadline = Date().addingTimeInterval(retryTimeout)
-            let step = max(0.005, retryInterval)
-            while Date() < deadline && (shouldContinueRetrying?() ?? true) {
-                let remaining = deadline.timeIntervalSinceNow
+            let deadline = ProcessInfo.processInfo.systemUptime + retryTimeout
+            let maxStep = max(0.005, retryInterval)
+            var currentStep = min(0.01, maxStep)
+            while shouldContinueRetrying?() ?? true {
+                let remaining = deadline - ProcessInfo.processInfo.systemUptime
                 if remaining <= 0 { break }
-                Thread.sleep(forTimeInterval: min(step, remaining))
+                Thread.sleep(forTimeInterval: min(currentStep, remaining))
                 if let fd = tryOpenExclusiveLock(at: url) {
                     return fd
                 }
+                currentStep = min(currentStep * 1.5, maxStep)
             }
         }
 
         if self == .interactive { reopen() }
+        return nil
+    }
+
+    public func acquireLockAsync(
+        at url: URL, retryTimeout: TimeInterval = defaultRelaunchLockRetryTimeout,
+        retryInterval: TimeInterval = defaultRelaunchLockRetryInterval,
+        shouldContinueRetrying: (@Sendable () -> Bool)? = nil, reopen: () -> Void
+    ) async -> Int32? {
+        if let fd = tryOpenExclusiveLock(at: url) { return fd }
+        if retryTimeout > 0, let fd = await retryOpenExclusiveLockAsync(
+            at: url, retryTimeout: retryTimeout, retryInterval: retryInterval,
+            shouldContinue: { shouldContinueRetrying?() ?? true }
+        ) { return fd }
+        if self == .interactive, !Task.isCancelled { reopen() }
+        return nil
+    }
+
+    private func retryOpenExclusiveLockAsync(at url: URL, retryTimeout: TimeInterval, retryInterval: TimeInterval, shouldContinue: () -> Bool) async -> Int32? {
+        let deadline = ProcessInfo.processInfo.systemUptime + retryTimeout, maxStep = max(0.005, retryInterval)
+        var step = min(0.01, maxStep)
+        while !Task.isCancelled && shouldContinue() {
+            let remaining = deadline - ProcessInfo.processInfo.systemUptime
+            if remaining <= 0 { break }
+            do { try await Task.sleep(nanoseconds: UInt64(max(0, min(step, remaining)) * 1_000_000_000)) } catch { return nil }
+            if let fd = tryOpenExclusiveLock(at: url) { return fd }
+            step = min(step * 1.5, maxStep)
+        }
         return nil
     }
 

@@ -24,26 +24,46 @@ public enum ModaLanguage: String, CaseIterable, Sendable, Hashable, Identifiable
 }
 
 @Observable
-public final class ModaLocale {
+public final class ModaLocale: @unchecked Sendable {
     public static let shared = ModaLocale()
     public static let defaultsKey = "appLanguage"
     public static let changedNotification = Notification.Name("ModaKit.languageChanged")
 
-    private let defaults: UserDefaults
-    private let preferredLanguages: () -> [String]
-    private let current: OSAllocatedUnfairLock<ModaLanguage>
+    private struct LocaleState: Sendable {
+        var preference: ModaLanguage
+        var language: ModaLanguage
+    }
+
+    @ObservationIgnored private let defaults: UserDefaults
+    @ObservationIgnored private let preferredLanguages: () -> [String]
+    @ObservationIgnored private let notificationCenter: NotificationCenter
+    @ObservationIgnored private let state: OSAllocatedUnfairLock<LocaleState>
+    @ObservationIgnored private var localeObserver: NSObjectProtocol?
 
     public var preference: ModaLanguage {
-        didSet {
-            guard oldValue != preference else { return }
-            defaults.set(preference.rawValue, forKey: Self.defaultsKey)
+        get {
+            access(keyPath: \.preference)
+            return state.withLock { $0.preference }
+        }
+        set {
+            guard state.withLock({ $0.preference != newValue }) else { return }
+            var changed = false
+            withMutation(keyPath: \.preference) {
+                changed = state.withLock { current in
+                    guard current.preference != newValue else { return false }
+                    current.preference = newValue
+                    return true
+                }
+            }
+            guard changed else { return }
+            defaults.set(newValue.rawValue, forKey: Self.defaultsKey)
             _ = refresh()
         }
     }
 
     public var language: ModaLanguage {
         access(keyPath: \.language)
-        return current.withLock { $0 }
+        return state.withLock { $0.language }
     }
 
     public var locale: Locale {
@@ -52,23 +72,52 @@ public final class ModaLocale {
 
     public init(
         defaults: UserDefaults = .standard,
-        preferredLanguages: @escaping () -> [String] = { Locale.preferredLanguages }
+        preferredLanguages: @escaping () -> [String] = { Locale.preferredLanguages },
+        notificationCenter: NotificationCenter = .default,
+        observeSystemLocaleChanges: Bool = true
     ) {
         self.defaults = defaults
         self.preferredLanguages = preferredLanguages
+        self.notificationCenter = notificationCenter
         let saved = ModaLanguage(rawValue: defaults.string(forKey: Self.defaultsKey) ?? "") ?? .system
-        self.preference = saved
-        self.current = OSAllocatedUnfairLock(initialState: saved.resolved(preferences: preferredLanguages()))
+        self.state = OSAllocatedUnfairLock(
+            initialState: LocaleState(
+                preference: saved,
+                language: saved.resolved(preferences: preferredLanguages())
+            )
+        )
+        if observeSystemLocaleChanges {
+            self.localeObserver = notificationCenter.addObserver(
+                forName: NSLocale.currentLocaleDidChangeNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] _ in
+                _ = self?.refresh()
+            }
+        }
+    }
+
+    deinit {
+        if let localeObserver {
+            notificationCenter.removeObserver(localeObserver)
+        }
     }
 
     @discardableResult
     public func refresh() -> Bool {
-        let next = preference.resolved(preferences: preferredLanguages())
-        guard language != next else { return false }
+        let pref = state.withLock { $0.preference }
+        let next = pref.resolved(preferences: preferredLanguages())
+        guard state.withLock({ $0.preference == pref && $0.language != next }) else { return false }
+        var changed = false
         withMutation(keyPath: \.language) {
-            current.withLock { $0 = next }
+            changed = state.withLock { current in
+                guard current.preference == pref, current.language != next else { return false }
+                current.language = next
+                return true
+            }
         }
-        NotificationCenter.default.post(name: Self.changedNotification, object: self)
+        guard changed else { return false }
+        notificationCenter.post(name: Self.changedNotification, object: self)
         return true
     }
 

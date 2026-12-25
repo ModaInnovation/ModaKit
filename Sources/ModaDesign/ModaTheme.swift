@@ -185,7 +185,7 @@ public enum ModaTheme {
 
     public static let nsTextTertiary = dynamicNSColor(
         name: "ModaTheme.textTertiary",
-        light: srgb(0x7B8190),
+        light: srgb(0x6B7180),
         dark: srgb(0x8B91A0),
         lightHighContrast: srgb(0x505666),
         darkHighContrast: srgb(0xB2B8C6)
@@ -272,6 +272,14 @@ public enum ModaTheme {
         darkHighContrast: srgb(0xFF8C8C)
     )
 
+    public static let nsDangerFill = dynamicNSColor(
+        name: "ModaTheme.dangerFill",
+        light: srgb(0xC73333),
+        dark: srgb(0xD93838),
+        lightHighContrast: srgb(0xA11A1A),
+        darkHighContrast: srgb(0xC73333)
+    )
+
     public static let nsSuccess = dynamicNSColor(
         name: "ModaTheme.success",
         light: srgb(0x0D7A54),
@@ -307,6 +315,7 @@ public enum ModaTheme {
     public static let textSecondary = quiet
     public static let textTertiary = Color(nsColor: nsTextTertiary)
     public static let accentFill = Color(nsColor: nsAccentFill)
+    public static let dangerFill = Color(nsColor: nsDangerFill)
     public static let accentText = Color(nsColor: nsAccentText)
     public static let selectedText = Color(nsColor: nsSelectedText)
     public static let accentSubtle = selectedFill

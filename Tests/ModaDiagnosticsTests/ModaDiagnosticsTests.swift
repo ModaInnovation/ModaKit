@@ -716,9 +716,11 @@ struct ModaDiagnosticsTests {
             supportEmail: FeedbackConfig.defaultSupportEmail
         )
         let section = ModaDiagnosticsSection(config: config, locale: en)
-        let feedback = ModaFeedbackView(config: config, locale: zh)
+        let feedbackEN = ModaFeedbackView(config: config, locale: en)
+        let feedbackZH = ModaFeedbackView(config: config, locale: zh)
         _ = section.body
-        _ = feedback.body
+        _ = feedbackEN.body
+        _ = feedbackZH.body
     }
 
     @Test("exportArchiveAsync compresses off the main thread without blocking MainActor")

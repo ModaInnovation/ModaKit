@@ -270,7 +270,7 @@ public struct ModaUpdateView: View {
             }
         case .installing:
             if center.canRetryTermination {
-                Button(ModaUpdateLocalization.localized("稍后", in: locale), action: center.cancel)
+                Button(ModaUpdateLocalization.localized("稍后", in: locale), action: center.dismissUpdateInstallation)
                     .buttonStyle(ActionStyle())
                 Button(ModaUpdateLocalization.localized("重试重启", in: locale), action: center.retryTermination)
                     .buttonStyle(ActionStyle(prominent: true))

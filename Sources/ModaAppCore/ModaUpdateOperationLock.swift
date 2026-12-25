@@ -28,7 +28,7 @@ public final class ModaUpdateOperationLock: @unchecked Sendable {
     public static let defaultFileName = "moda-update-operation.lock"
 
     private let mutex = NSLock()
-    private let fileURL: URL
+    public let fileURL: URL
     private var descriptor: Int32 = -1
     private var lease: ModaUpdateOperationLease?
 
@@ -45,15 +45,44 @@ public final class ModaUpdateOperationLock: @unchecked Sendable {
         mutex.unlock()
     }
 
-    public static func defaultFileURL(
-        fileManager: FileManager = .default,
-        bundleIdentifier: String = Bundle.main.bundleIdentifier ?? "com.modainnovation.modahub"
+    public static func sharedURL(
+        forTargetBundleID targetBundleID: String,
+        fileManager: FileManager = .default
     ) -> URL {
         let base = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? fileManager.temporaryDirectory
         return base
-            .appendingPathComponent(bundleIdentifier, isDirectory: true)
+            .appendingPathComponent(sanitizedBundleComponent(targetBundleID), isDirectory: true)
             .appendingPathComponent(defaultFileName)
+    }
+
+    public static func defaultFileURL(
+        fileManager: FileManager = .default,
+        bundleIdentifier: String = Bundle.main.bundleIdentifier ?? "com.modainnovation.modahub"
+    ) -> URL {
+        sharedURL(forTargetBundleID: bundleIdentifier, fileManager: fileManager)
+    }
+
+    private static func sanitizedBundleComponent(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "com.modainnovation.unknown" }
+        var filtered = String()
+        filtered.reserveCapacity(trimmed.count)
+        for scalar in trimmed.unicodeScalars {
+            let code = scalar.value
+            let isSafe = (code >= 0x30 && code <= 0x39)
+                || (code >= 0x41 && code <= 0x5A)
+                || (code >= 0x61 && code <= 0x7A)
+                || code == 0x2E // .
+                || code == 0x5F // _
+                || code == 0x2D // -
+            filtered.append(isSafe ? Character(scalar) : "_")
+        }
+        while filtered.contains("..") {
+            filtered = filtered.replacingOccurrences(of: "..", with: "_")
+        }
+        filtered = filtered.trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        return filtered.isEmpty ? "com.modainnovation.unknown" : filtered
     }
 
     public func acquire(owner: String) throws -> ModaUpdateOperationLease {
@@ -71,9 +100,13 @@ public final class ModaUpdateOperationLock: @unchecked Sendable {
             throw ModaUpdateOperationLockError.cannotCreateLock
         }
 
-        let fd = open(fileURL.path, O_CREAT | O_RDWR | O_EXLOCK | O_NONBLOCK | O_CLOEXEC, 0o600)
+        let fd = open(fileURL.path, O_CREAT | O_RDWR | O_EXLOCK | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW, 0o600)
         guard fd >= 0 else {
-            throw ModaUpdateOperationLockError.alreadyOwned
+            let openErrno = errno
+            if openErrno == EWOULDBLOCK || openErrno == EAGAIN {
+                throw ModaUpdateOperationLockError.alreadyOwned
+            }
+            throw ModaUpdateOperationLockError.cannotCreateLock
         }
 
         let newLease = ModaUpdateOperationLease(owner: owner, token: UUID().uuidString, lockURL: fileURL)

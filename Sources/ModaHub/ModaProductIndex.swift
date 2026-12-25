@@ -1,5 +1,7 @@
 import CryptoKit
 import Foundation
+import ModaAppCore
+import os
 
 public struct SignedProductIndexEnvelope: Codable, Equatable, Hashable, Sendable {
     public let schemaVersion: String
@@ -159,23 +161,122 @@ public struct DataProductIndexSource: ProductIndexSource {
     }
 }
 
+private final class HTTPSOnlyRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+    private let blockedInsecureRedirect = OSAllocatedUnfairLock(initialState: false)
+
+    var didBlockInsecureRedirect: Bool {
+        blockedInsecureRedirect.withLock { $0 }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        guard let scheme = request.url?.scheme?.lowercased(),
+              scheme == "https",
+              let host = request.url?.host,
+              !host.isEmpty else {
+            blockedInsecureRedirect.withLock { $0 = true }
+            completionHandler(nil)
+            task.cancel()
+            return
+        }
+        completionHandler(request)
+    }
+}
+
 public struct URLProductIndexSource: ProductIndexSource {
+    public static let defaultTimeoutInterval: TimeInterval = 15
+    public static let defaultMaxResponseBytes: Int = 4 * 1024 * 1024
+
     public let url: URL
     public let session: URLSession
+    public let timeoutInterval: TimeInterval
+    public let maxResponseBytes: Int
+    public let userAgent: String?
 
-    public init(url: URL, session: URLSession = .shared) {
+    public init(
+        url: URL,
+        session: URLSession = .shared,
+        timeoutInterval: TimeInterval = URLProductIndexSource.defaultTimeoutInterval,
+        maxResponseBytes: Int = URLProductIndexSource.defaultMaxResponseBytes,
+        userAgent: String? = nil
+    ) {
         self.url = url
         self.session = session
+        self.timeoutInterval = max(1, timeoutInterval)
+        self.maxResponseBytes = max(1, maxResponseBytes)
+        self.userAgent = userAgent
     }
 
     public func fetchIndexData() async throws -> Data {
-        var request = URLRequest(url: url)
-        request.cachePolicy = .reloadIgnoringLocalCacheData
+        guard url.scheme?.lowercased() == "https",
+              let host = url.host,
+              !host.isEmpty else {
+            throw URLError(.unsupportedURL)
+        }
+        var request = URLRequest(
+            url: url,
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            timeoutInterval: timeoutInterval
+        )
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        let (data, response) = try await session.data(for: request)
-        if let response = response as? HTTPURLResponse,
-           !(200..<300).contains(response.statusCode) {
-            throw URLError(.badServerResponse)
+        let trimmedUA = userAgent?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedUA = (trimmedUA?.isEmpty == false)
+            ? trimmedUA!
+            : ModaClientUserAgent.makeClientUserAgent()
+        request.setValue(resolvedUA, forHTTPHeaderField: "User-Agent")
+
+        let redirectDelegate = HTTPSOnlyRedirectDelegate()
+        let bytes: URLSession.AsyncBytes
+        let response: URLResponse
+        do {
+            (bytes, response) = try await session.bytes(
+                for: request,
+                delegate: redirectDelegate
+            )
+        } catch {
+            if redirectDelegate.didBlockInsecureRedirect {
+                throw URLError(.unsupportedURL)
+            }
+            throw error
+        }
+        if redirectDelegate.didBlockInsecureRedirect {
+            throw URLError(.unsupportedURL)
+        }
+        if let responseURL = response.url,
+           responseURL.scheme?.lowercased() != "https" {
+            throw URLError(.unsupportedURL)
+        }
+        if let httpResponse = response as? HTTPURLResponse {
+            if (300..<400).contains(httpResponse.statusCode) {
+                if let location = httpResponse.value(forHTTPHeaderField: "Location"),
+                   let redirectURL = URL(string: location, relativeTo: response.url ?? url)?.absoluteURL,
+                   redirectURL.scheme?.lowercased() != "https" {
+                    throw URLError(.unsupportedURL)
+                }
+                throw URLError(.badServerResponse)
+            }
+            if !(200..<300).contains(httpResponse.statusCode) {
+                throw URLError(.badServerResponse)
+            }
+        }
+        if response.expectedContentLength > Int64(maxResponseBytes) {
+            throw URLError(.dataLengthExceedsMaximum)
+        }
+
+        var data = Data()
+        if response.expectedContentLength > 0 {
+            data.reserveCapacity(min(Int(response.expectedContentLength), maxResponseBytes))
+        }
+        for try await byte in bytes {
+            if data.count >= maxResponseBytes {
+                throw URLError(.dataLengthExceedsMaximum)
+            }
+            data.append(byte)
         }
         return data
     }
@@ -429,6 +530,7 @@ public actor ProductIndexStore {
             // This sidecar is atomic and independent from the replaceable envelope. It must be
             // durable before a network result is reported as accepted.
             try await cache.writeAcceptedSequence(document.sequence)
+            acceptedSequence = max(acceptedSequence ?? 0, document.sequence)
             try await cache.writeInitializationMarker()
             try await cache.write(CachedProductIndex(
                 envelope: envelope,
@@ -501,10 +603,19 @@ public actor ProductIndexStore {
             throw ModaReleaseProtocolError.replayFloorUnavailable
         }
 
+        var usableCached = cached
         if let cached, let sidecarFloor {
             let document = try verifier.verify(cached.envelope)
-            guard document.sequence == sidecarFloor else {
+            if document.sequence > sidecarFloor {
+                // Sidecar was rolled back below a newer cached document: fail closed.
                 throw ModaReleaseProtocolError.replayFloorMismatch
+            }
+            if document.sequence < sidecarFloor {
+                // Partial write / disk full / crash after advancing the sidecar floor:
+                // treat the older cached envelope as unusable for loadVerifiedCache() and
+                // offline fallback, while preserving sidecarFloor so refresh() can fetch
+                // a verified index with sequence >= sidecarFloor and repair the cache.
+                usableCached = nil
             }
         }
 
@@ -516,7 +627,7 @@ public actor ProductIndexStore {
             && marker == nil
             && cached == nil
             && acceptedSequence == nil
-        return ReplayState(cached: cached, floor: floor, canBootstrap: canBootstrap)
+        return ReplayState(cached: usableCached, floor: floor, canBootstrap: canBootstrap)
     }
 
     private func fallbackToCache(replayState: ReplayState, after networkError: Error) throws -> ProductIndexRefreshResult {

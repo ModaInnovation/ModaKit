@@ -1,8 +1,117 @@
 import Foundation
 import CryptoKit
+import os
 import Testing
 import ModaAppCore
 @testable import ModaHub
+
+private final class SpyArchitectureReader: ProductArchitectureReading, @unchecked Sendable {
+    let result: [ProductArchitecture]
+    private let recorded = OSAllocatedUnfairLock<[String]>(initialState: [])
+
+    init(result: [ProductArchitecture]) {
+        self.result = result
+    }
+
+    var inspectedPaths: [String] {
+        recorded.withLock { $0 }
+    }
+
+    func architectures(for executableURL: URL) -> [ProductArchitecture] {
+        recorded.withLock { $0.append(executableURL.path) }
+        return result
+    }
+}
+
+private final class SpySignatureInspector: ProductSignatureInspecting, @unchecked Sendable {
+    let result: ProductSignatureInspection
+    private let recorded = OSAllocatedUnfairLock<[String]>(initialState: [])
+
+    init(result: ProductSignatureInspection) {
+        self.result = result
+    }
+
+    var inspectedPaths: [String] {
+        recorded.withLock { $0 }
+    }
+
+    func inspect(appURL: URL) -> ProductSignatureInspection {
+        recorded.withLock { $0.append(appURL.path) }
+        return result
+    }
+}
+
+private final class StubIndexURLProtocol: URLProtocol {
+    typealias Handler = @Sendable (URLRequest) -> Response
+    enum Response {
+        case data(statusCode: Int, headers: [String: String], chunks: [Data])
+        case failure(Error)
+    }
+
+    private static let handlers = OSAllocatedUnfairLock<[String: Handler]>(initialState: [:])
+    private static let capturedRequests = OSAllocatedUnfairLock<[String: URLRequest]>(initialState: [:])
+
+    static func register(host: String, handler: @escaping Handler) {
+        handlers.withLock { $0[host] = handler }
+    }
+
+    static func unregister(host: String) {
+        handlers.withLock { _ = $0.removeValue(forKey: host) }
+        capturedRequests.withLock { _ = $0.removeValue(forKey: host) }
+    }
+
+    static func lastRequest(for host: String) -> URLRequest? {
+        capturedRequests.withLock { $0[host] }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        guard let host = request.url?.host else { return false }
+        return handlers.withLock { $0[host] != nil }
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest {
+        request
+    }
+
+    override func startLoading() {
+        guard let host = request.url?.host,
+              let handler = Self.handlers.withLock({ $0[host] }) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        Self.capturedRequests.withLock { $0[host] = request }
+        switch handler(request) {
+        case let .data(statusCode, headers, chunks):
+            guard let url = request.url,
+                  let response = HTTPURLResponse(
+                      url: url,
+                      statusCode: statusCode,
+                      httpVersion: "HTTP/1.1",
+                      headerFields: headers
+                  ) else {
+                client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+                return
+            }
+            if (300..<400).contains(statusCode),
+               let location = headers["Location"],
+               let targetURL = URL(string: location, relativeTo: url)?.absoluteURL {
+                var redirectRequest = URLRequest(url: targetURL)
+                redirectRequest.httpMethod = "GET"
+                client?.urlProtocol(self, wasRedirectedTo: redirectRequest, redirectResponse: response)
+                return
+            }
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            for chunk in chunks {
+                client?.urlProtocol(self, didLoad: chunk)
+            }
+            client?.urlProtocolDidFinishLoading(self)
+        case let .failure(error):
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    override func stopLoading() {}
+}
 
 private struct StubArchitectureReader: ProductArchitectureReading {
     let result: [ProductArchitecture]
@@ -50,13 +159,18 @@ private enum TestCacheError: Error {
 }
 
 private actor FailingWriteIndexCache: ProductIndexCache {
-    private let value: CachedProductIndex
+    private var value: CachedProductIndex
     private var persistedSequence: UInt64?
     private var initialized = true
+    private var shouldFailWrite = true
 
     init(value: CachedProductIndex) {
         self.value = value
         self.persistedSequence = value.acceptedSequence
+    }
+
+    func setShouldFailWrite(_ shouldFail: Bool) {
+        shouldFailWrite = shouldFail
     }
 
     func read() async throws -> CachedProductIndex {
@@ -64,7 +178,10 @@ private actor FailingWriteIndexCache: ProductIndexCache {
     }
 
     func write(_ value: CachedProductIndex) async throws {
-        throw TestCacheError.writeFailed
+        if shouldFailWrite {
+            throw TestCacheError.writeFailed
+        }
+        self.value = value
     }
 
     func readAcceptedSequence() async throws -> UInt64? {
@@ -750,6 +867,9 @@ struct ModaHubTests {
         }
         #expect(try await cache.readAcceptedSequence() == 2)
 
+        // Partial write left cached sequence 1 behind sidecar floor 2:
+        // loadVerifiedCache must not serve the stale envelope, and refresh must reject rollback
+        // while allowing a verified index with sequence >= 2 to repair the cache.
         let restartedStore = ProductIndexStore(
             source: DataProductIndexSource(data: try signedData(document: old, key: privateKey)),
             cache: cache,
@@ -758,10 +878,32 @@ struct ModaHubTests {
             now: { now }
         )
         do {
+            _ = try await restartedStore.loadVerifiedCache()
+            Issue.record("loadVerifiedCache served a stale cache behind the replay floor")
+        } catch ModaReleaseProtocolError.cacheUnavailable {
+        }
+        do {
             _ = try await restartedStore.refresh()
             Issue.record("The old sequence re-entered after a failed cache write and restart")
-        } catch ModaReleaseProtocolError.replayFloorMismatch {
+        } catch ModaReleaseProtocolError.sequenceRollback(let previous, let received) {
+            #expect(previous == 2)
+            #expect(received == 1)
         }
+
+        await cache.setShouldFailWrite(false)
+        let repairingStore = ProductIndexStore(
+            source: DataProductIndexSource(data: try signedData(document: fresh, key: privateKey)),
+            cache: cache,
+            verifier: verifier,
+            freshnessPolicy: policy,
+            now: { now }
+        )
+        let repaired = try await repairingStore.refresh()
+        #expect(repaired.source == .network)
+        #expect(repaired.document.sequence == 2)
+        let verified = try await repairingStore.loadVerifiedCache()
+        #expect(verified.source == .cache)
+        #expect(verified.document.sequence == 2)
     }
 
     @Test("Validates entitlement schema versions and envelope-document schema agreement")
@@ -870,22 +1012,24 @@ struct ModaHubTests {
         )
 
         let detectedAt = Date(timeIntervalSince1970: 1_700_000_123)
+        let archSpy = SpyArchitectureReader(result: [.arm64])
+        let sigSpy = SpySignatureInspector(result: ProductSignatureInspection(
+            status: .selfSigned,
+            notarization: .notNotarized,
+            signingIdentifier: "com.modainnovation.modabar",
+            teamIdentifier: nil
+        ))
         let discoverer = InstalledProductDiscoverer(
             searchPaths: [root],
-            architectureReader: StubArchitectureReader(result: [.arm64]),
-            signatureInspector: StubSignatureInspector(result: ProductSignatureInspection(
-                status: .selfSigned,
-                notarization: .notNotarized,
-                signingIdentifier: "com.modainnovation.modabar",
-                teamIdentifier: nil
-            )),
+            architectureReader: archSpy,
+            signatureInspector: sigSpy,
             now: { detectedAt }
         )
 
-        let installations = discoverer.discover(productIDsByBundleID: ["com.modainnovation.modabar": "moda.bar"])
-        #expect(installations.count == 2)
-        let known = try #require(installations.first { $0.bundleID == "com.modainnovation.modabar" })
-        let unknown = try #require(installations.first { $0.bundleID == "com.example.unknown" })
+        // Default onlyKnownProducts=true skips unrelated bundles before spawning subprocesses.
+        let filtered = discoverer.discover(productIDsByBundleID: ["com.modainnovation.modabar": "moda.bar"])
+        #expect(filtered.count == 1)
+        let known = try #require(filtered.first)
         #expect(known.productID == "moda.bar")
         #expect(known.appPath.standardizedFileURL == knownApp.standardizedFileURL)
         #expect(known.version == "2.3.4")
@@ -894,7 +1038,179 @@ struct ModaHubTests {
         #expect(known.signatureStatus == .selfSigned)
         #expect(known.notarizationStatus == .notNotarized)
         #expect(known.detectedAt == detectedAt)
+        #expect(archSpy.inspectedPaths.count == 1)
+        #expect(archSpy.inspectedPaths.first?.contains("A-random-name.app") == true)
+        #expect(sigSpy.inspectedPaths.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path } == [knownApp.resolvingSymlinksInPath().path])
+
+        // onlyKnownProducts=false discovers all bundles.
+        let all = discoverer.discover(
+            productIDsByBundleID: ["com.modainnovation.modabar": "moda.bar"],
+            onlyKnownProducts: false
+        )
+        #expect(all.count == 2)
+        let unknown = try #require(all.first { $0.bundleID == "com.example.unknown" })
         #expect(unknown.productID == nil)
+
+        // Empty productIDsByBundleID discovers all bundles; empty products array with onlyKnownProducts returns [].
+        #expect(discoverer.discover().count == 2)
+        #expect(discoverer.discover(products: []).isEmpty)
+    }
+
+    @Test("Deduplicates duplicate bundleIDs in discover(products:) keeping the first productID")
+    func discoversProductsDeduplicatesDuplicateBundleIDs() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ModaHubDupes-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try writeAppBundle(
+            at: root.appendingPathComponent("modaBar.app"),
+            bundleID: "com.modainnovation.modabar",
+            version: "1.0.0",
+            build: "1",
+            executable: "modaBar"
+        )
+        let discoverer = InstalledProductDiscoverer(
+            searchPaths: [root],
+            architectureReader: StubArchitectureReader(result: [.arm64]),
+            signatureInspector: StubSignatureInspector(result: ProductSignatureInspection(
+                status: .selfSigned,
+                notarization: .notNotarized
+            ))
+        )
+        let products = [
+            makeProduct(id: "moda.bar.first", bundleID: "com.modainnovation.modabar", name: "modaBar"),
+            makeProduct(id: "moda.bar.second", bundleID: "com.modainnovation.modabar", name: "modaBar Dup"),
+        ]
+        let installations = discoverer.discover(products: products)
+        #expect(installations.count == 1)
+        #expect(installations.first?.productID == "moda.bar.first")
+    }
+
+    @Test("Drains large stdout and stderr concurrently and terminates hung subprocesses cleanly")
+    func subprocessPipeDrainAndTimeout() {
+        let runner = SystemProductSignatureToolRunner(timeout: 5.0)
+        // Write >128 KB to both stdout and stderr to exceed typical 64 KB pipe buffers.
+        let largeOutputScript = #"i=0; chunk=$(printf 'A%.0s' $(seq 1 1024)); while [ $i -lt 140 ]; do printf '%s\n' "$chunk"; printf '%s\n' "$chunk" >&2; i=$((i+1)); done"#
+        let largeResult = runner.run(executable: "/bin/sh", arguments: ["-c", largeOutputScript])
+        #expect(largeResult.isAvailable)
+        #expect(largeResult.exitStatus == 0)
+        #expect(largeResult.output.utf8.count > 256 * 1024)
+
+        let shortRunner = SystemProductSignatureToolRunner(timeout: 0.2)
+        let start = Date()
+        let timeoutResult = shortRunner.run(executable: "/bin/sleep", arguments: ["10"])
+        let elapsed = Date().timeIntervalSince(start)
+        #expect(!timeoutResult.isAvailable)
+        #expect(timeoutResult.exitStatus == nil)
+        #expect(elapsed < 1.5)
+
+        let archReader = SystemProductArchitectureReader(timeout: 0.2, executablePath: "/bin/sleep")
+        let archStart = Date()
+        let archs = archReader.architectures(for: URL(fileURLWithPath: "10"))
+        let archElapsed = Date().timeIntervalSince(archStart)
+        #expect(!archs.isEmpty)
+        #expect(archElapsed < 1.5)
+    }
+
+    @Test("URLProductIndexSource enforces HTTPS, redirect scheme, UA, timeout, and payload byte cap")
+    func urlProductIndexSourceHardening() async throws {
+        let host = "index-\(UUID().uuidString.lowercased()).example.invalid"
+        defer { StubIndexURLProtocol.unregister(host: host) }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StubIndexURLProtocol.self]
+        let session = URLSession(configuration: config)
+
+        // 1. Rejects non-HTTPS URLs before making any request.
+        for badURL in [
+            URL(string: "http://\(host)/index.json")!,
+            URL(string: "file:///tmp/index.json")!,
+        ] {
+            let source = URLProductIndexSource(url: badURL, session: session)
+            do {
+                _ = try await source.fetchIndexData()
+                Issue.record("Non-HTTPS URL was accepted: \(badURL)")
+            } catch let error as URLError {
+                #expect(error.code == .unsupportedURL)
+            }
+        }
+        #expect(StubIndexURLProtocol.lastRequest(for: host) == nil)
+
+        // 2. Rejects HTTPS -> HTTP downgrade redirect.
+        StubIndexURLProtocol.register(host: host) { _ in
+            .data(
+                statusCode: 302,
+                headers: ["Location": "http://\(host)/downgraded.json"],
+                chunks: []
+            )
+        }
+        let redirectSource = URLProductIndexSource(url: URL(string: "https://\(host)/redirect")!, session: session)
+        do {
+            _ = try await redirectSource.fetchIndexData()
+            Issue.record("HTTPS->HTTP downgrade redirect was accepted")
+        } catch let error as URLError {
+            #expect(error.code == .unsupportedURL)
+        }
+
+        // 3. Rejects oversized Content-Length header.
+        StubIndexURLProtocol.register(host: host) { _ in
+            .data(
+                statusCode: 200,
+                headers: ["Content-Length": "1024"],
+                chunks: [Data(repeating: 0x61, count: 16)]
+            )
+        }
+        let headerCapSource = URLProductIndexSource(
+            url: URL(string: "https://\(host)/big-header")!,
+            session: session,
+            maxResponseBytes: 128
+        )
+        do {
+            _ = try await headerCapSource.fetchIndexData()
+            Issue.record("Oversized Content-Length was accepted")
+        } catch let error as URLError {
+            #expect(error.code == .dataLengthExceedsMaximum)
+        }
+
+        // 4. Rejects streaming response exceeding maxResponseBytes without Content-Length.
+        StubIndexURLProtocol.register(host: host) { _ in
+            .data(
+                statusCode: 200,
+                headers: [:],
+                chunks: [Data(repeating: 0x61, count: 80), Data(repeating: 0x62, count: 80)]
+            )
+        }
+        let streamCapSource = URLProductIndexSource(
+            url: URL(string: "https://\(host)/big-stream")!,
+            session: session,
+            maxResponseBytes: 128
+        )
+        do {
+            _ = try await streamCapSource.fetchIndexData()
+            Issue.record("Oversized streaming body was accepted")
+        } catch let error as URLError {
+            #expect(error.code == .dataLengthExceedsMaximum)
+        }
+
+        // 5. Sends User-Agent and timeoutInterval and returns valid payload within cap.
+        let payload = Data(#"{"ok":true}"#.utf8)
+        StubIndexURLProtocol.register(host: host) { _ in
+            .data(
+                statusCode: 200,
+                headers: ["Content-Type": "application/json"],
+                chunks: [payload]
+            )
+        }
+        let expectedUA = ModaClientUserAgent.makeClientUserAgent()
+        let okSource = URLProductIndexSource(
+            url: URL(string: "https://\(host)/index.json")!,
+            session: session,
+            timeoutInterval: 9,
+            maxResponseBytes: 128
+        )
+        let fetched = try await okSource.fetchIndexData()
+        #expect(fetched == payload)
+        let request = try #require(StubIndexURLProtocol.lastRequest(for: host))
+        #expect(request.value(forHTTPHeaderField: "User-Agent") == expectedUA)
+        #expect(request.timeoutInterval == 9)
     }
 
     @Test("Shares a unique operation owner lock between Hub and Sparkle callers")

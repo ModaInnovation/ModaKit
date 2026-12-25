@@ -1,5 +1,33 @@
 import AppKit
 import SwiftUI
+import os
+
+internal final class GlobalMouseMonitorBox: @unchecked Sendable {
+    private let monitor: Any
+    private let remover: @Sendable (Any) -> Void
+    private let removed = OSAllocatedUnfairLock(initialState: false)
+
+    init(_ monitor: Any, remover: @escaping @Sendable (Any) -> Void = { NSEvent.removeMonitor($0) }) {
+        self.monitor = monitor
+        self.remover = remover
+    }
+
+    func remove() {
+        let shouldRemove = removed.withLock { alreadyRemoved -> Bool in
+            if alreadyRemoved { return false }
+            alreadyRemoved = true
+            return true
+        }
+        guard shouldRemove else { return }
+        if Thread.isMainThread {
+            remover(monitor)
+        } else {
+            DispatchQueue.main.async { [box = self] in
+                box.remover(box.monitor)
+            }
+        }
+    }
+}
 
 public enum ModaFloatingPanelStyle: Equatable, Sendable {
     case adaptive(material: NSVisualEffectView.Material = .popover)
@@ -136,12 +164,18 @@ public enum ModaPanelPlacement {
 open class ModaFloatingPanel: NSPanel {
     public var allowsKeyFocus: Bool = true
     public var dismissOnResignKey: Bool = true
-    public var dismissOnOutsideClick: Bool = true
+    public var dismissOnOutsideClick: Bool = true {
+        didSet {
+            if dismissOnOutsideClick, isVisible, globalMouseMonitor == nil {
+                startOutsideClickMonitorIfNeeded()
+            }
+        }
+    }
     public var onDismiss: (() -> Void)?
     public let cornerRadius: CGFloat
     public let panelStyle: ModaFloatingPanelStyle
 
-    private var globalMouseMonitor: Any?
+    nonisolated(unsafe) private var globalMouseMonitor: GlobalMouseMonitorBox?
     private var isDismissing = false
 
     public init<Content: View>(
@@ -193,7 +227,8 @@ open class ModaFloatingPanel: NSPanel {
 
     deinit {
         if let monitor = globalMouseMonitor {
-            NSEvent.removeMonitor(monitor)
+            globalMouseMonitor = nil
+            monitor.remove()
         }
     }
 
@@ -314,26 +349,37 @@ open class ModaFloatingPanel: NSPanel {
         setFrame(next, display: true)
     }
 
+    internal func shouldDismissOnOutsideClick(at location: CGPoint) -> Bool {
+        guard dismissOnOutsideClick, isVisible else { return false }
+        return !frame.contains(location)
+    }
+
+    internal func handleOutsideClick(at location: CGPoint) {
+        if shouldDismissOnOutsideClick(at: location) {
+            dismiss()
+        }
+    }
+
     private func startOutsideClickMonitorIfNeeded() {
         stopOutsideClickMonitor()
         guard dismissOnOutsideClick else { return }
-        globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(
-            matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
-        ) { [weak self] _ in
-            let clickLocation = NSEvent.mouseLocation
-            Task { @MainActor [weak self] in
-                guard let self, self.isVisible else { return }
-                if !self.frame.contains(clickLocation) {
-                    self.dismiss()
+        let monitor = NSEvent.addGlobalMonitorForEvents(
+            matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown],
+            handler: { [weak self] _ in
+                let clickLocation = NSEvent.mouseLocation
+                Task { @MainActor [weak self] in
+                    self?.handleOutsideClick(at: clickLocation)
                 }
             }
-        }
+        )
+        guard let monitor else { return }
+        globalMouseMonitor = GlobalMouseMonitorBox(monitor)
     }
 
     private func stopOutsideClickMonitor() {
         if let monitor = globalMouseMonitor {
-            NSEvent.removeMonitor(monitor)
             globalMouseMonitor = nil
+            monitor.remove()
         }
     }
 }

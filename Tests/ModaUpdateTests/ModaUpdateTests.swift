@@ -431,4 +431,116 @@ struct ModaUpdateTests {
         #expect(chosen == .install)
         #expect(center.phase == .installing)
     }
+
+    @Test("UpdateCenter propagates instance locale, translates lock error, configures default lock, disables profiling, and handles channels")
+    @MainActor
+    func localePropagationLockChannelsAndProfiling() throws {
+        let original = ModaLocale.shared.preference
+        defer { ModaLocale.shared.preference = original }
+        ModaLocale.shared.preference = .chinese
+
+        let en = makeLocale(.english)
+        #expect(ModaUpdateLocalization.localized("另一个更新操作正在进行", in: en) == "Another update operation is in progress")
+
+        let lockURL = FileManager.default.temporaryDirectory.appendingPathComponent("ModaLocaleLock-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: lockURL) }
+        let holder = ModaUpdateOperationLock(fileURL: lockURL)
+        let heldLease = try holder.acquire(owner: "hub:other")
+        defer { try? holder.release(heldLease) }
+
+        let tempRoot = FileManager.default.temporaryDirectory.appendingPathComponent("ModaLocaleBundle-\(UUID().uuidString)", isDirectory: true)
+        let appURL = tempRoot.appendingPathComponent("BadConfig.app", isDirectory: true)
+        let contentsURL = appURL.appendingPathComponent("Contents", isDirectory: true)
+        try FileManager.default.createDirectory(at: contentsURL, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+        let info: [String: Any] = [
+            "CFBundleIdentifier": "com.modainnovation.test.badconfig",
+            "CFBundlePackageType": "APPL",
+        ]
+        try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+            .write(to: contentsURL.appendingPathComponent("Info.plist"))
+        let badBundle = try #require(Bundle(url: appURL))
+
+        let suiteName = "ModaUpdateHardening.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defaults.set(true, forKey: "SUEnableSystemProfiling")
+
+        let center = UpdateCenter(
+            bundle: badBundle,
+            defaults: defaults,
+            operationLock: ModaUpdateOperationLock(fileURL: lockURL),
+            locale: en
+        )
+        #expect(center.version == "Development")
+
+        center.start()
+        #expect(center.errorMessage?.hasPrefix("Update configuration is missing or invalid:") == true)
+
+        center.applyFoundUpdate(version: "3.0.0", isInformationOnly: true) { _ in }
+        #expect(center.errorMessage == "Visit GitHub Releases to view this version.")
+
+        center.applyFoundUpdate(version: "3.0.0") { _ in }
+        center.install()
+        #expect(center.blocker == "Another update operation is in progress")
+
+        // Default lock helper derives sharedURL from target bundle ID.
+        let defaultLock = try #require(UpdateCenter.defaultOperationLock(for: badBundle))
+        #expect(defaultLock.fileURL == ModaUpdateOperationLock.sharedURL(forTargetBundleID: "com.modainnovation.test.badconfig"))
+        if let mainBundleID = Bundle.main.bundleIdentifier, !mainBundleID.isEmpty {
+            #expect(UpdateCenter.shared.operationLock?.fileURL == ModaUpdateOperationLock.sharedURL(forTargetBundleID: mainBundleID))
+        }
+
+        // makeUpdater explicitly sets sendsSystemProfile = false.
+        let updater = center.makeUpdater()
+        #expect(!updater.sendsSystemProfile)
+
+        // allowedChannels(for:) defaults to [] and trims non-empty names from provider.
+        #expect(center.allowedChannels(for: updater).isEmpty)
+        center.allowedChannelsProvider = { [" beta ", "", "  ", "nightly"] }
+        #expect(center.allowedChannels(for: updater) == ["beta", "nightly"])
+    }
+
+    @Test("Strips head, title, and HTML comments and clears stale release notes when newer update omits them")
+    @MainActor
+    func releaseNotesHeadTitleCommentsAndStaleClear() {
+        let html = """
+        <!DOCTYPE html>
+        <!-- multi-line
+             comment with > angle bracket -->
+        <html>
+        <head>
+            <title>Should Not Appear</title>
+            <meta charset="utf-8">
+        </head>
+        <body>
+            <p>Actual release note line</p>
+        </body>
+        </html>
+        """
+        let summary = UpdateCenter.summarizeReleaseNotes(html: html)
+        #expect(summary == "Actual release note line")
+        #expect(summary?.contains("Should Not Appear") == false)
+        #expect(summary?.contains("comment") == false)
+
+        let center = UpdateCenter(bundle: .main)
+        center.applyFoundUpdate(version: "1.0.0", descriptionHTML: "<p>Old notes</p>") { _ in }
+        #expect(center.releaseNotesHTML == "<p>Old notes</p>")
+        #expect(center.releaseNotesSummary == "Old notes")
+
+        center.applyFoundUpdate(version: "1.1.0", descriptionHTML: "   \n  ") { _ in }
+        #expect(center.releaseNotesHTML == nil)
+        #expect(center.releaseNotesSummary == nil)
+
+        center.applyFoundUpdate(version: "1.2.0", descriptionHTML: "<p>Temp notes</p>") { _ in }
+        center.applyFoundUpdate(version: "1.3.0", descriptionHTML: nil) { _ in }
+        #expect(center.releaseNotesHTML == nil)
+        #expect(center.releaseNotesSummary == nil)
+
+        center.applyFoundUpdate(version: "1.4.0", descriptionHTML: "<p>Info notes</p>") { _ in }
+        center.applyFoundUpdate(version: "1.5.0", descriptionHTML: "<p>Ignored</p>", isInformationOnly: true) { _ in }
+        #expect(center.availableVersion == nil)
+        #expect(center.releaseNotesHTML == nil)
+        #expect(center.releaseNotesSummary == nil)
+    }
 }

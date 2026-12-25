@@ -21,7 +21,19 @@ public enum UpdateEvent: Equatable, Sendable {
 
 @MainActor
 public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate, SPUUserDriver {
-    public static let shared = UpdateCenter()
+    public static let shared = UpdateCenter(
+        operationLock: UpdateCenter.defaultOperationLock(for: .main)
+    )
+
+    internal static func defaultOperationLock(for bundle: Bundle) -> ModaUpdateOperationLock? {
+        guard let bundleIdentifier = bundle.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !bundleIdentifier.isEmpty else {
+            return nil
+        }
+        return ModaUpdateOperationLock(
+            fileURL: ModaUpdateOperationLock.sharedURL(forTargetBundleID: bundleIdentifier)
+        )
+    }
 
     public enum Phase: Equatable, Sendable {
         case idle
@@ -93,6 +105,8 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
     /// a Sparkle update relaunch. Overrides the default `applicationShouldHandleReopen` dispatch;
     /// configure before calling `start()` if you want custom post-update or onboarding routing.
     public var onRelaunchedAfterUpdate: (() -> Void)? = nil
+    /// Optional provider returning allowed Sparkle update channel names (empty set = default channel only).
+    public var allowedChannelsProvider: (() -> Set<String>)? = nil
 
     @Published public private(set) var phase: Phase = .idle
     @Published public private(set) var progress: Double?
@@ -108,7 +122,7 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
 
     public var version: String {
         bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
-            ?? ModaUpdateLocalization.localized("开发版")
+            ?? ModaUpdateLocalization.localized("开发版", in: locale)
     }
 
     public var availableVersion: String? {
@@ -144,7 +158,8 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
         defaults: UserDefaults = .standard,
         notificationCenter: NotificationCenter = .default,
         operationLock: ModaUpdateOperationLock? = nil,
-        locale: ModaLocale = .shared
+        locale: ModaLocale = .shared,
+        allowedChannelsProvider: (() -> Set<String>)? = nil
     ) {
         ModaUpdateLocalization.register()
         self.bundle = bundle
@@ -155,6 +170,7 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
         self.localeObserverBox = NotificationObserverBox(notificationCenter: .default)
         self.automatic = defaultAutomaticChecks
         self.operationLock = operationLock
+        self.allowedChannelsProvider = allowedChannelsProvider
         self.updateOwner = "sparkle:\(bundle.bundleIdentifier ?? "unknown"):\(UUID().uuidString)"
         super.init()
         self.terminateObserverBox.observer = notificationCenter.addObserver(
@@ -205,6 +221,7 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
             userDriver: self,
             delegate: self
         )
+        updater.sendsSystemProfile = false
         updater.userAgentString = ModaUpdateUserAgent.makeSparkleUserAgent(
             bundle: bundle,
             locale: locale
@@ -218,7 +235,7 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
         let configIssues = ModaUpdateConfigurationValidator.validateStartup(infoDictionary: bundle.infoDictionary)
         if !configIssues.isEmpty {
             let summary = configIssues.map(\.description).joined(separator: "; ")
-            let message = ModaUpdateLocalization.format("更新配置缺失或无效：%@", summary)
+            let message = ModaUpdateLocalization.format("更新配置缺失或无效：%@", in: locale, summary)
             canCheck = false
             if phase != .failed(message) {
                 phase = .failed(message)
@@ -271,7 +288,7 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
                 operationLease = lease
                 operationLockForLease = operationLock
             } catch {
-                let reason = ModaUpdateLocalization.localized("另一个更新操作正在进行")
+                let reason = ModaUpdateLocalization.localized("另一个更新操作正在进行", in: locale)
                 blocker = reason
                 onEvent?(.blocked(reason))
                 return
@@ -321,6 +338,11 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
     }
 
     // MARK: - SPUUpdaterDelegate
+
+    public func allowedChannels(for updater: SPUUpdater) -> Set<String> {
+        guard let channels = allowedChannelsProvider?() else { return [] }
+        return Set(channels.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
+    }
 
     public func updaterShouldRelaunchApplication(_ updater: SPUUpdater) -> Bool {
         // Sparkle invokes this after installation is already underway; returning `false` does NOT
@@ -476,7 +498,10 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
         blocker = nil
         autoInstallAfterManualClick = false
         guard !isInformationOnly else {
-            let message = ModaUpdateLocalization.localized("请前往 GitHub 发布页查看此版本。")
+            pendingVersion = nil
+            releaseNotesHTML = nil
+            releaseNotesSummary = nil
+            let message = ModaUpdateLocalization.localized("请前往 GitHub 发布页查看此版本。", in: locale)
             phase = .failed(message)
             onEvent?(.error(message))
             reply(.dismiss)
@@ -486,6 +511,9 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
         pendingVersion = version
         if let descriptionHTML, !descriptionHTML.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             applyReleaseNotes(rawHTML: descriptionHTML)
+        } else {
+            releaseNotesHTML = nil
+            releaseNotesSummary = nil
         }
         if isReadyToInstall {
             phase = .ready
@@ -632,6 +660,7 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
     }
 
     public func dismissUpdateInstallation() {
+        let wasRetryableTermination = (phase == .installing && canRetryTermination)
         choice = nil
         cancellation = nil
         retryTerminationHandler = nil
@@ -642,9 +671,16 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
         clearPendingRelaunchState()
         switch phase {
         case .installing:
-            // Sparkle has already accepted the install request. This phase is deliberately
-            // non-cancellable, so keep its lock until Sparkle reports completion or failure.
-            return
+            guard wasRetryableTermination else {
+                // Sparkle has already accepted the install request and termination is underway.
+                // Keep its lock until Sparkle reports completion or failure.
+                return
+            }
+            releaseOperationLease()
+            pendingVersion = nil
+            releaseNotesHTML = nil
+            releaseNotesSummary = nil
+            phase = .idle
         case .current, .failed, .installed:
             releaseOperationLease()
             break
@@ -671,8 +707,12 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
 
     // MARK: - Release Notes Sanitization & Summary
 
-    private static let scriptOrStyleRegex = try! NSRegularExpression(
-        pattern: #"<(script|style)\b[^>]*>[\s\S]*?</\1>"#,
+    private static let htmlCommentRegex = try! NSRegularExpression(
+        pattern: #"<!--[\s\S]*?-->"#,
+        options: []
+    )
+    private static let ignoredBlockRegex = try! NSRegularExpression(
+        pattern: #"<(script|style|head|title)\b[^>]*>[\s\S]*?</\1\s*>"#,
         options: [.caseInsensitive]
     )
     private static let listItemOpenRegex = try! NSRegularExpression(
@@ -703,7 +743,12 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
     ) -> String? {
         guard let html, !html.isEmpty else { return nil }
         var text = html
-        text = scriptOrStyleRegex.stringByReplacingMatches(
+        text = htmlCommentRegex.stringByReplacingMatches(
+            in: text,
+            range: NSRange(text.startIndex..., in: text),
+            withTemplate: ""
+        )
+        text = ignoredBlockRegex.stringByReplacingMatches(
             in: text,
             range: NSRange(text.startIndex..., in: text),
             withTemplate: ""

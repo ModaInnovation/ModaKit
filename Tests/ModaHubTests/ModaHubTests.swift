@@ -79,7 +79,8 @@ private final class StubIndexURLProtocol: URLProtocol {
             client?.urlProtocol(self, didFailWithError: URLError(.badURL))
             return
         }
-        Self.capturedRequests.withLock { $0[host] = request }
+        let currentRequest = request
+        Self.capturedRequests.withLock { $0[host] = currentRequest }
         switch handler(request) {
         case let .data(statusCode, headers, chunks):
             guard let url = request.url,
@@ -1051,9 +1052,18 @@ struct ModaHubTests {
         let unknown = try #require(all.first { $0.bundleID == "com.example.unknown" })
         #expect(unknown.productID == nil)
 
-        // Empty productIDsByBundleID discovers all bundles; empty products array with onlyKnownProducts returns [].
-        #expect(discoverer.discover().count == 2)
+        // Empty filter with onlyKnownProducts=true returns [] symmetrically without scanning;
+        // bare discover() and onlyKnownProducts=false discover all bundles.
+        let archCountBeforeEmpty = archSpy.inspectedPaths.count
+        let sigCountBeforeEmpty = sigSpy.inspectedPaths.count
+        #expect(discoverer.discover(productIDsByBundleID: [:]).isEmpty)
+        #expect(discoverer.discover(productIDsByBundleID: [:], onlyKnownProducts: true).isEmpty)
         #expect(discoverer.discover(products: []).isEmpty)
+        #expect(archSpy.inspectedPaths.count == archCountBeforeEmpty)
+        #expect(sigSpy.inspectedPaths.count == sigCountBeforeEmpty)
+        #expect(discoverer.discover(productIDsByBundleID: [:], onlyKnownProducts: false).count == 2)
+        #expect(discoverer.discover(products: [], onlyKnownProducts: false).count == 2)
+        #expect(discoverer.discover().count == 2)
     }
 
     @Test("Deduplicates duplicate bundleIDs in discover(products:) keeping the first productID")

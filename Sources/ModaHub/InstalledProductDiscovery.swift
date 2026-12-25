@@ -45,7 +45,10 @@ private enum ProductDiscoverySubprocess {
 
         readGroup.enter()
         readQueue.async {
-            defer { readGroup.leave() }
+            defer {
+                try? stdoutHandle.close()
+                readGroup.leave()
+            }
             if let data = try? stdoutHandle.readToEnd() {
                 stdoutBox.withLock { $0 = data }
             }
@@ -53,7 +56,10 @@ private enum ProductDiscoverySubprocess {
 
         readGroup.enter()
         readQueue.async {
-            defer { readGroup.leave() }
+            defer {
+                try? stderrHandle.close()
+                readGroup.leave()
+            }
             if let data = try? stderrHandle.readToEnd() {
                 stderrBox.withLock { $0 = data }
             }
@@ -71,15 +77,11 @@ private enum ProductDiscoverySubprocess {
                 }
             }
             _ = readGroup.wait(timeout: .now() + 0.25)
-            try? stdoutHandle.close()
-            try? stderrHandle.close()
             return Result(stdout: Data(), stderr: Data(), exitStatus: nil, timedOut: true, launchFailed: false)
         }
 
         process.waitUntilExit()
         _ = readGroup.wait(timeout: .now() + 2.0)
-        try? stdoutHandle.close()
-        try? stderrHandle.close()
 
         return Result(
             stdout: stdoutBox.withLock { $0 },
@@ -352,12 +354,21 @@ public struct InstalledProductDiscoverer: Sendable {
         self.now = now ?? { Date() }
     }
 
-    /// Finds applications by their bundle metadata. The optional identity map only maps a
-    /// previously published bundle ID to a product ID. No repository slug is inspected or used.
+    /// Finds all applications in `searchPaths` by their bundle metadata.
+    public func discover() -> [Installation] {
+        discover(productIDsByBundleID: [:], onlyKnownProducts: false)
+    }
+
+    /// Finds applications by their bundle metadata. The identity map only maps a previously
+    /// published bundle ID to a product ID. No repository slug is inspected or used.
+    /// When `onlyKnownProducts` is `true` (default), an empty map returns `[]` without scanning.
     public func discover(
-        productIDsByBundleID: [String: String] = [:],
+        productIDsByBundleID: [String: String],
         onlyKnownProducts: Bool = true
     ) -> [Installation] {
+        if onlyKnownProducts && productIDsByBundleID.isEmpty {
+            return []
+        }
         let appURLs = searchPaths.flatMap(Self.applicationURLs(in:))
         var seenPaths = Set<String>()
         return appURLs.compactMap { appURL in
@@ -369,7 +380,7 @@ public struct InstalledProductDiscoverer: Sendable {
             }
 
             let matchedProductID = productIDsByBundleID[metadata.bundleID]
-            if onlyKnownProducts && !productIDsByBundleID.isEmpty && matchedProductID == nil {
+            if onlyKnownProducts && matchedProductID == nil {
                 return nil
             }
 
@@ -398,9 +409,6 @@ public struct InstalledProductDiscoverer: Sendable {
         products: [ProductDescriptor],
         onlyKnownProducts: Bool = true
     ) -> [Installation] {
-        if onlyKnownProducts && products.isEmpty {
-            return []
-        }
         let map = Dictionary(
             products.map { ($0.bundleID, $0.productID) },
             uniquingKeysWith: { first, _ in first }

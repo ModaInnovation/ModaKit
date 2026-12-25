@@ -245,46 +245,78 @@ public struct ModaUpdateView: View {
         }
     }
 
-    @ViewBuilder
-    private var controlsView: some View {
+    internal enum ControlAction: Equatable, Sendable {
+        case cancel
+        case later
+        case updateNow
+        case installAndRelaunch
+        case retryTermination
+        case retryCheck
+        case checkForUpdates
+    }
+
+    internal var visibleControls: [ControlAction] {
         switch center.phase {
         case .checking, .downloading:
-            if center.progress == nil {
-                ProgressView().controlSize(.small)
-            }
-            Button(locale.localized("取消"), action: center.cancel)
-                .buttonStyle(ActionStyle())
+            [.cancel]
         case .available:
-            Button(ModaUpdateLocalization.localized("稍后", in: locale), action: center.cancel)
-                .buttonStyle(ActionStyle())
-            Button(ModaUpdateLocalization.localized("立即更新", in: locale), action: center.install)
-                .buttonStyle(ActionStyle(prominent: true))
+            [.later, .updateNow]
         case .ready:
-            Button(ModaUpdateLocalization.localized("稍后", in: locale), action: center.cancel)
-                .buttonStyle(ActionStyle())
-            Button(ModaUpdateLocalization.localized("安装并重启", in: locale), action: center.install)
-                .buttonStyle(ActionStyle(prominent: true))
+            [.later, .installAndRelaunch]
         case .extracting:
-            if center.progress == nil {
-                ProgressView().controlSize(.small)
-            }
+            []
         case .installing:
-            if center.canRetryTermination {
-                Button(ModaUpdateLocalization.localized("稍后", in: locale), action: center.dismissUpdateInstallation)
+            center.canRetryTermination ? [.retryTermination] : []
+        case .failed:
+            [.retryCheck]
+        case .idle, .current, .installed:
+            [.checkForUpdates]
+        }
+    }
+
+    private var showsInlineSpinner: Bool {
+        guard center.progress == nil else { return false }
+        switch center.phase {
+        case .checking, .downloading, .extracting:
+            return true
+        case .installing:
+            return !center.canRetryTermination
+        default:
+            return false
+        }
+    }
+
+    @ViewBuilder
+    private var controlsView: some View {
+        if showsInlineSpinner {
+            ProgressView().controlSize(.small)
+        }
+        ForEach(visibleControls, id: \.self) { control in
+            switch control {
+            case .cancel:
+                Button(locale.localized("取消"), action: center.cancel)
                     .buttonStyle(ActionStyle())
+            case .later:
+                Button(ModaUpdateLocalization.localized("稍后", in: locale), action: center.cancel)
+                    .buttonStyle(ActionStyle())
+            case .updateNow:
+                Button(ModaUpdateLocalization.localized("立即更新", in: locale), action: center.install)
+                    .buttonStyle(ActionStyle(prominent: true))
+            case .installAndRelaunch:
+                Button(ModaUpdateLocalization.localized("安装并重启", in: locale), action: center.install)
+                    .buttonStyle(ActionStyle(prominent: true))
+            case .retryTermination:
                 Button(ModaUpdateLocalization.localized("重试重启", in: locale), action: center.retryTermination)
                     .buttonStyle(ActionStyle(prominent: true))
-            } else if center.progress == nil {
-                ProgressView().controlSize(.small)
+            case .retryCheck:
+                Button(locale.localized("重试"), action: center.check)
+                    .buttonStyle(ActionStyle(prominent: true))
+                    .disabled(!center.canCheck)
+            case .checkForUpdates:
+                Button(ModaUpdateLocalization.localized("检测更新", in: locale), action: center.check)
+                    .buttonStyle(ActionStyle(prominent: true))
+                    .disabled(!center.canCheck)
             }
-        case .failed:
-            Button(locale.localized("重试"), action: center.check)
-                .buttonStyle(ActionStyle(prominent: true))
-                .disabled(!center.canCheck)
-        case .idle, .current, .installed:
-            Button(ModaUpdateLocalization.localized("检测更新", in: locale), action: center.check)
-                .buttonStyle(ActionStyle(prominent: true))
-                .disabled(!center.canCheck)
         }
     }
 }

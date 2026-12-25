@@ -440,7 +440,10 @@ struct ModaUpdateTests {
         ModaLocale.shared.preference = .chinese
 
         let en = makeLocale(.english)
+        let zh = makeLocale(.chinese)
         #expect(ModaUpdateLocalization.localized("另一个更新操作正在进行", in: en) == "Another update operation is in progress")
+        #expect(ModaUpdateLocalization.localized("无法创建更新锁，请检查权限后重试", in: en) == "Unable to acquire update lock. Check permissions and try again.")
+        #expect(ModaUpdateLocalization.localized("无法创建更新锁，请检查权限后重试", in: zh) == "无法创建更新锁，请检查权限后重试")
 
         let lockURL = FileManager.default.temporaryDirectory.appendingPathComponent("ModaLocaleLock-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: lockURL) }
@@ -483,6 +486,23 @@ struct ModaUpdateTests {
         center.applyFoundUpdate(version: "3.0.0") { _ in }
         center.install()
         #expect(center.blocker == "Another update operation is in progress")
+
+        // .cannotCreateLock (EISDIR) surfaces a distinct localized error from .alreadyOwned.
+        let dirLockURL = tempRoot.appendingPathComponent("dir.lock", isDirectory: true)
+        try FileManager.default.createDirectory(at: dirLockURL, withIntermediateDirectories: true)
+        center.operationLock = ModaUpdateOperationLock(fileURL: dirLockURL)
+        center.install()
+        #expect(center.blocker == "Unable to acquire update lock. Check permissions and try again.")
+
+        let zhCenter = UpdateCenter(
+            bundle: badBundle,
+            defaults: defaults,
+            operationLock: ModaUpdateOperationLock(fileURL: dirLockURL),
+            locale: zh
+        )
+        zhCenter.applyFoundUpdate(version: "3.0.0") { _ in }
+        zhCenter.install()
+        #expect(zhCenter.blocker == "无法创建更新锁，请检查权限后重试")
 
         // Default lock helper derives sharedURL from target bundle ID.
         let defaultLock = try #require(UpdateCenter.defaultOperationLock(for: badBundle))

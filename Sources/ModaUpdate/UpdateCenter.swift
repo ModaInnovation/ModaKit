@@ -287,6 +287,11 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
                 let lease = try operationLock.acquire(owner: updateOwner)
                 operationLease = lease
                 operationLockForLease = operationLock
+            } catch ModaUpdateOperationLockError.cannotCreateLock {
+                let reason = ModaUpdateLocalization.localized("无法创建更新锁，请检查权限后重试", in: locale)
+                blocker = reason
+                onEvent?(.blocked(reason))
+                return
             } catch {
                 let reason = ModaUpdateLocalization.localized("另一个更新操作正在进行", in: locale)
                 blocker = reason
@@ -659,6 +664,8 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
         acknowledgement()
     }
 
+    /// Sparkle-initiated `SPUUserDriver` teardown. Do not invoke directly from user UI during
+    /// `.installing`; only Sparkle may dismiss an armed installation once `choice(.install)` is sent.
     public func dismissUpdateInstallation() {
         let wasRetryableTermination = (phase == .installing && canRetryTermination)
         choice = nil

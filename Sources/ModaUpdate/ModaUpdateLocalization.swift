@@ -35,6 +35,7 @@ public enum ModaUpdateLocalization {
             "GitHub 仓库": "GitHub Repository",
             "请前往 GitHub 发布页查看此版本。": "Visit GitHub Releases to view this version.",
             "另一个更新操作正在进行": "Another update operation is in progress",
+            "无法创建更新锁，请检查权限后重试": "Unable to acquire update lock. Check permissions and try again.",
             "更新配置缺失或无效：%@": "Update configuration is missing or invalid: %@",
             "自动检测更新时会附带应用版本、macOS 主次版本、芯片架构与界面语言（不含个人或硬件信息）；关闭后不再自动联网检测。": "Automatic update checks include the app version, macOS major.minor version, architecture, and interface language (no personal or hardware details). Turn off to stop automatic update requests.",
         ]

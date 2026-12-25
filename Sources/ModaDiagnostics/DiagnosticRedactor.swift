@@ -1,4 +1,5 @@
 import Foundation
+import ModaAppCore
 
 public enum DiagnosticRedactor {
     private static let sensitiveTokens: Set<String> = [
@@ -31,56 +32,20 @@ public enum DiagnosticRedactor {
     private static let patternRules: [PatternRule] = {
         let defs: [(String, String, String, NSRegularExpression.Options)] = [
             (
-                "private_key",
-                #"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"#,
-                "[REDACTED_PRIVATE_KEY]",
-                []
-            ),
-            (
                 "auth_header",
                 #"\b(authorization\s*[:=]\s*(?:Bearer|Basic|Token)\s+)[A-Za-z0-9\-._~+/]{6,}=*"#,
                 "$1[REDACTED]",
                 [.caseInsensitive]
             ),
             (
-                "bearer_credential",
-                #"\b(?i:Bearer|Basic|Token)\s+(?=[A-Za-z0-9\-._~+/=]*(?:[0-9+/=]|_[A-Za-z0-9]|[a-z][A-Z][A-Z]|[A-Z]{2,}[a-z]))[A-Za-z0-9\-._~+/]{16,}=*"#,
-                "[REDACTED_TOKEN]",
-                []
-            ),
-            (
-                "github_token",
-                #"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"#,
-                "[REDACTED_TOKEN]",
-                []
-            ),
-            (
-                "aws_access_key",
-                #"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"#,
-                "[REDACTED_TOKEN]",
-                []
-            ),
-            (
-                "slack_token",
-                #"\bxox[baprs]-[A-Za-z0-9\-]{10,}\b"#,
-                "[REDACTED_TOKEN]",
-                []
-            ),
-            (
-                "api_secret_token",
-                #"\b(?:(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{16,}|sk-(?:proj-|ant-)?[A-Za-z0-9\-_]{20,})\b"#,
-                "[REDACTED_TOKEN]",
-                []
-            ),
-            (
-                "jwt",
-                #"\beyJ[A-Za-z0-9\-_]{10,}\.eyJ[A-Za-z0-9\-_]{10,}\.[A-Za-z0-9\-_]{10,}\b"#,
+                "basic_or_token_credential",
+                #"\b(?i:Basic|Token)\s+(?=[A-Za-z0-9\-._~+/=]*(?:[0-9+/=]|_[A-Za-z0-9]|[a-z][A-Z][A-Z]|[A-Z]{2,}[a-z]))[A-Za-z0-9\-._~+/]{16,}=*"#,
                 "[REDACTED_TOKEN]",
                 []
             ),
             (
                 "inline_secret",
-                #"\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|password|passwd|secret[_-]?key)\s*([:=])\s*["']?([^\s"',;)}\]]{4,})["']?"#,
+                #"\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|password|passwd|secret[_-]?key)\s*([:=])\s*["']?(?!\[REDACTED(?:_[A-Z_]+)?\])([^\s"',;)}\]]{4,})["']?"#,
                 "$1$2[REDACTED]",
                 [.caseInsensitive]
             ),
@@ -163,7 +128,13 @@ public enum DiagnosticRedactor {
 
     public static func redactSensitivePatterns(_ text: String) -> String {
         guard !text.isEmpty else { return text }
-        var result = text
+        var result = ModaSecretRedactor.redact(text) { category in
+            switch category {
+            case .privateKey: "[REDACTED_PRIVATE_KEY]"
+            case .envSecret: "[REDACTED]"
+            default: "[REDACTED_TOKEN]"
+            }
+        }
         for rule in patternRules {
             let range = NSRange(result.startIndex..., in: result)
             result = rule.regex.stringByReplacingMatches(in: result, range: range, withTemplate: rule.replacement)
@@ -214,10 +185,32 @@ public enum DiagnosticRedactor {
 
     public static func sanitizeLogText(_ text: String, home: String = NSHomeDirectory()) -> String {
         guard !text.isEmpty else { return "" }
+        let pemMatches: [ModaSecretMatch]
+        if text.contains("-----BEGIN "), text.contains("PRIVATE KEY-----"), text.contains("-----END ") {
+            pemMatches = ModaSecretRedactor.matches(in: text).filter { $0.category == .privateKey }
+        } else {
+            pemMatches = []
+        }
+        let preScrubbed: String
+        if pemMatches.isEmpty {
+            preScrubbed = text
+        } else {
+            var scrubbed = String()
+            scrubbed.reserveCapacity(text.utf8.count)
+            var cursor = text.startIndex
+            for match in pemMatches where match.range.lowerBound >= cursor {
+                scrubbed.append(contentsOf: text[cursor..<match.range.lowerBound])
+                scrubbed.append("[REDACTED_PRIVATE_KEY]")
+                cursor = match.range.upperBound
+            }
+            scrubbed.append(contentsOf: text[cursor...])
+            preScrubbed = scrubbed
+        }
+
         let decoder = JSONDecoder()
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+        let lines = preScrubbed.split(separator: "\n", omittingEmptySubsequences: false)
         let sanitized: [String] = lines.compactMap { rawLine in
             let line = String(rawLine)
             if line.isEmpty { return "" }
@@ -301,6 +294,13 @@ public enum DiagnosticRedactor {
         let fullRange = NSRange(text.startIndex..., in: text)
         if bareUserPathRegex.firstMatch(in: text, range: fullRange) != nil {
             return "user_path"
+        }
+        if let first = ModaSecretRedactor.matches(in: text).first {
+            switch first.category {
+            case .privateKey: return "private_key"
+            case .envSecret: return "inline_secret"
+            default: return first.category.rawValue
+            }
         }
         for rule in patternRules {
             let matches = rule.regex.matches(in: text, range: fullRange)

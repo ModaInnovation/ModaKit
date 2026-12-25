@@ -311,6 +311,39 @@ public struct KeyCombo: Codable, Equatable, Hashable, Sendable {
         return ansiKeyNames[keyCode]
     }
 
+    @MainActor
+    public static func translatedKeyName(for keyCode: Int) -> String? {
+        guard let virtualKeyCode = UInt16(exactly: keyCode) else { return nil }
+        if keyCode == kVK_Space { return "Space" }
+        if let special = functionKeyName(for: keyCode) ?? specialKeySymbols[keyCode] { return special }
+        func layoutData(for source: TISInputSource?) -> Data? {
+            guard let source, let rawPtr = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else { return nil }
+            let cfObject = Unmanaged<CFTypeRef>.fromOpaque(rawPtr).takeUnretainedValue()
+            guard CFGetTypeID(cfObject) == CFDataGetTypeID(),
+                  let data = cfObject as? Data,
+                  data.count >= MemoryLayout<UCKeyboardLayout>.size else { return nil }
+            return data
+        }
+        let current = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue()
+        guard let data = layoutData(for: current) ?? layoutData(for: TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue()) else {
+            return ansiKeyNames[keyCode]
+        }
+        var deadKeyState: UInt32 = 0
+        var chars = [UniChar](repeating: 0, count: 4)
+        var length = 0
+        let status: OSStatus = data.withUnsafeBytes { rawBuffer in
+            guard let layout = rawBuffer.baseAddress?.assumingMemoryBound(to: UCKeyboardLayout.self) else { return OSStatus(paramErr) }
+            return UCKeyTranslate(layout, virtualKeyCode, UInt16(kUCKeyActionDisplay), 0, UInt32(LMGetKbdType()), OptionBits(kUCKeyTranslateNoDeadKeysBit), &deadKeyState, chars.count, &length, &chars)
+        }
+        if status == noErr, length > 0 {
+            let text = String(utf16CodeUnits: chars, count: length)
+            if text.count == 1, text.rangeOfCharacter(from: .controlCharacters) == nil, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return text.uppercased()
+            }
+        }
+        return ansiKeyNames[keyCode]
+    }
+
     private static let functionKeyCodes: [Int] = [
         kVK_F1, kVK_F2, kVK_F3, kVK_F4, kVK_F5, kVK_F6, kVK_F7, kVK_F8, kVK_F9, kVK_F10,
         kVK_F11, kVK_F12, kVK_F13, kVK_F14, kVK_F15, kVK_F16, kVK_F17, kVK_F18, kVK_F19, kVK_F20,

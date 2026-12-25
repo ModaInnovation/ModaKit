@@ -35,152 +35,259 @@ public protocol HotKeyRegistrationBackend: AnyObject {
     @MainActor func unregister(_ token: HotKeyRegistrationToken)
 }
 
-public final class CarbonHotKeyBackend: HotKeyRegistrationBackend {
-    private final class CallbackBox {
-        let signature: OSType
-        var onHotKey: (@MainActor (UInt32) -> Void)?
+/// Multiplexes Carbon `kEventHotKeyPressed` events across multiple `CarbonHotKeyBackend`
+/// instances using unique monotonic Carbon IDs so sibling or external hotkeys never collide or swallow.
+@MainActor
+internal final class CarbonHotKeyDispatcher {
+    static let shared = CarbonHotKeyDispatcher()
 
-        init(signature: OSType, onHotKey: @escaping @MainActor (UInt32) -> Void) {
-            self.signature = signature
-            self.onHotKey = onHotKey
+    typealias HandlerInstaller = (@escaping (OSType, UInt32) -> OSStatus) -> (OSStatus, EventHandlerRef?, AnyObject?)
+    typealias HandlerRemover = (EventHandlerRef?) -> Void
+
+    private struct BackendEntry {
+        weak var owner: AnyObject?
+        let signature: OSType
+        let onHotKey: @MainActor (UInt32) -> Void
+    }
+
+    private struct Route {
+        let backendID: UUID
+        let signature: OSType
+        let comboID: UInt32
+    }
+
+    private final class EventHandlerHolder: @unchecked Sendable {
+        let removeEventHandler: HandlerRemover
+        var ref: EventHandlerRef?
+        var box: AnyObject?
+        var installed = false
+
+        init(removeEventHandler: @escaping HandlerRemover) {
+            self.removeEventHandler = removeEventHandler
+        }
+
+        func install(ref: EventHandlerRef?, box: AnyObject?) {
+            self.ref = ref
+            self.box = box
+            self.installed = true
+        }
+
+        func remove() {
+            guard installed else { return }
+            let currentRef = ref
+            ref = nil
+            box = nil
+            installed = false
+            removeEventHandler(currentRef)
+        }
+
+        deinit {
+            guard installed else { return }
+            let currentRef = ref
+            let remover = removeEventHandler
+            ref = nil
+            box = nil
+            installed = false
+            if Thread.isMainThread {
+                remover(currentRef)
+            } else {
+                nonisolated(unsafe) let transferredRef = currentRef
+                DispatchQueue.main.async { remover(transferredRef) }
+            }
         }
     }
 
-    private struct CleanupTransfer: @unchecked Sendable {
-        let handler: EventHandlerRef?
-        let hotKeys: [EventHotKeyRef]
-        let callbackBox: CallbackBox?
+    private let installEventHandler: HandlerInstaller
+    private let handlerHolder: EventHandlerHolder
+    private var entries: [UUID: BackendEntry] = [:]
+    private var routes: [UInt32: Route] = [:]
+    private var nextCarbonID: UInt32 = 1
 
-        var isEmpty: Bool {
-            handler == nil && hotKeys.isEmpty && callbackBox == nil
+    internal var hasInstalledHandler: Bool { handlerHolder.installed }
+    internal var registeredBackendCount: Int {
+        pruneDeadBackends()
+        return entries.count
+    }
+
+    init(
+        installEventHandler: ((@escaping (OSType, UInt32) -> OSStatus) -> (OSStatus, EventHandlerRef?))? = nil,
+        removeEventHandler: HandlerRemover? = nil
+    ) {
+        if let installEventHandler {
+            self.installEventHandler = { cb in
+                let (status, ref) = installEventHandler(cb)
+                return (status, ref, nil)
+            }
+        } else {
+            self.installEventHandler = { callback in
+                final class Box { let cb: (OSType, UInt32) -> OSStatus; init(_ cb: @escaping (OSType, UInt32) -> OSStatus) { self.cb = cb } }
+                let box = Box(callback)
+                var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+                var ref: EventHandlerRef?
+                let status = InstallEventHandler(GetApplicationEventTarget(), { _, event, context in
+                    var id = EventHotKeyID()
+                    guard let event, let context,
+                          GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil, MemoryLayout<EventHotKeyID>.size, nil, &id) == noErr else {
+                        return OSStatus(eventNotHandledErr)
+                    }
+                    return Unmanaged<Box>.fromOpaque(context).takeUnretainedValue().cb(id.signature, id.id)
+                }, 1, &spec, Unmanaged.passUnretained(box).toOpaque(), &ref)
+                return (status, ref, status == noErr ? box : nil)
+            }
         }
+        self.handlerHolder = EventHandlerHolder(removeEventHandler: removeEventHandler ?? { if let ref = $0 { RemoveEventHandler(ref) } })
+    }
 
+    func register(id: UUID, owner: AnyObject, signature: OSType, onHotKey: @escaping @MainActor (UInt32) -> Void) -> OSStatus {
+        pruneDeadBackends()
+        if !handlerHolder.installed {
+            let (status, ref, box) = installEventHandler { [weak self] sig, carbonID in
+                MainActor.assumeIsolated { self?.dispatch(signature: sig, id: carbonID) ?? OSStatus(eventNotHandledErr) }
+            }
+            guard status == noErr else { return status }
+            handlerHolder.install(ref: ref, box: box)
+        }
+        entries[id] = BackendEntry(owner: owner, signature: signature, onHotKey: onHotKey)
+        return noErr
+    }
+
+    func allocateHotKeyID(for backendID: UUID, signature: OSType, comboID: UInt32) -> UInt32 {
+        pruneDeadBackends()
+        var candidate = nextCarbonID
+        while candidate == 0 || routes[candidate] != nil { candidate &+= 1 }
+        nextCarbonID = candidate &+ 1
+        if nextCarbonID == 0 { nextCarbonID = 1 }
+        routes[candidate] = Route(backendID: backendID, signature: signature, comboID: comboID)
+        return candidate
+    }
+
+    func releaseHotKeyID(_ carbonID: UInt32) {
+        routes.removeValue(forKey: carbonID)
+        pruneDeadBackends()
+    }
+
+    func carbonID(for backendID: UUID, comboID: UInt32) -> UInt32? {
+        pruneDeadBackends()
+        return routes.first { $0.value.backendID == backendID && $0.value.comboID == comboID }?.key
+    }
+
+    func unregister(id: UUID) {
+        entries.removeValue(forKey: id)
+        routes = routes.filter { $0.value.backendID != id }
+        pruneDeadBackends()
+    }
+
+    @discardableResult
+    func dispatch(signature: OSType, id carbonID: UInt32) -> OSStatus {
+        pruneDeadBackends()
+        guard let route = routes[carbonID],
+              route.signature == signature,
+              let entry = entries[route.backendID],
+              entry.owner != nil else {
+            return OSStatus(eventNotHandledErr)
+        }
+        entry.onHotKey(route.comboID)
+        return noErr
+    }
+
+    private func pruneDeadBackends() {
+        let deadIDs = Set(entries.compactMap { $0.value.owner == nil ? $0.key : nil })
+        if !deadIDs.isEmpty {
+            for id in deadIDs { entries.removeValue(forKey: id) }
+            routes = routes.filter { !deadIDs.contains($0.value.backendID) }
+        }
+        if entries.isEmpty && handlerHolder.installed {
+            handlerHolder.remove()
+        }
+    }
+}
+
+public final class CarbonHotKeyBackend: HotKeyRegistrationBackend {
+    typealias HotKeyRegistrar = (KeyCombo, OSType, UInt32) -> (OSStatus, EventHotKeyRef?)
+    typealias HotKeyUnregistrar = (EventHotKeyRef?) -> Void
+
+    private struct CleanupTransfer: @unchecked Sendable {
+        let backendID: UUID, dispatcher: CarbonHotKeyDispatcher?
+        let hotKeys: [(ref: EventHotKeyRef?, carbonID: UInt32)]
+        let unregisterHotKey: HotKeyUnregistrar, shouldUnregisterDispatcher: Bool
+        var isEmpty: Bool { !shouldUnregisterDispatcher && hotKeys.isEmpty }
         func performOnMainThread() {
-            if let handler {
-                RemoveEventHandler(handler)
+            let refs = hotKeys
+            refs.forEach { unregisterHotKey($0.ref) }
+            MainActor.assumeIsolated {
+                let target = dispatcher ?? .shared
+                refs.forEach { target.releaseHotKeyID($0.carbonID) }
+                if shouldUnregisterDispatcher { target.unregister(id: backendID) }
             }
-            for ref in hotKeys {
-                UnregisterEventHotKey(ref)
-            }
-            callbackBox?.onHotKey = nil
-            withExtendedLifetime(callbackBox) {}
         }
     }
 
     public let signature: OSType
-    private var handler: EventHandlerRef?
-    private var callbackBox: CallbackBox?
-    private var nextTokenID: UInt64 = 1
-    private var hotKeys: [UInt64: EventHotKeyRef] = [:]
+    internal let backendID = UUID()
+    private let dispatcher: CarbonHotKeyDispatcher?
+    private let registerHotKey: HotKeyRegistrar
+    private let unregisterHotKey: HotKeyUnregistrar
+    private var isInstalled = false, nextTokenID: UInt64 = 1
+    private var hotKeys: [UInt64: (ref: EventHotKeyRef?, carbonID: UInt32)] = [:]
 
-    public init(signature: OSType = 0x4D44_4B59) {
-        self.signature = signature
+    public convenience init(signature: OSType = 0x4D44_4B59) { self.init(signature: signature, dispatcher: nil) }
+
+    internal init(signature: OSType = 0x4D44_4B59, dispatcher: CarbonHotKeyDispatcher?, registerHotKey: HotKeyRegistrar? = nil, unregisterHotKey: HotKeyUnregistrar? = nil) {
+        self.signature = signature; self.dispatcher = dispatcher
+        self.registerHotKey = registerHotKey ?? { combo, sig, carbonID in
+            var ref: EventHotKeyRef?
+            let status = RegisterEventHotKey(combo.code, combo.modifiers, EventHotKeyID(signature: sig, id: carbonID), GetApplicationEventTarget(), UInt32(kEventHotKeyExclusive), &ref)
+            return (status == noErr && ref == nil ? OSStatus(eventInternalErr) : status, ref)
+        }
+        self.unregisterHotKey = unregisterHotKey ?? { if let ref = $0 { UnregisterEventHotKey(ref) } }
     }
 
     deinit {
         let transfer = takeCleanupTransfer()
         guard !transfer.isEmpty else { return }
-        if Thread.isMainThread {
-            transfer.performOnMainThread()
-        } else {
-            DispatchQueue.main.async {
-                transfer.performOnMainThread()
-            }
-        }
+        if Thread.isMainThread { transfer.performOnMainThread() } else { DispatchQueue.main.async { transfer.performOnMainThread() } }
     }
 
     @MainActor
     public func installHandler(onHotKey: @escaping @MainActor (UInt32) -> Void) -> OSStatus {
-        guard handler == nil else { return noErr }
-        let box = CallbackBox(signature: signature, onHotKey: onHotKey)
-        var spec = EventTypeSpec(
-            eventClass: OSType(kEventClassKeyboard),
-            eventKind: UInt32(kEventHotKeyPressed)
-        )
-        let status = InstallEventHandler(
-            GetApplicationEventTarget(),
-            { _, event, context in
-                var identity = EventHotKeyID()
-                guard let event, let context,
-                      GetEventParameter(
-                          event,
-                          EventParamName(kEventParamDirectObject),
-                          EventParamType(typeEventHotKeyID),
-                          nil,
-                          MemoryLayout<EventHotKeyID>.size,
-                          nil,
-                          &identity
-                      ) == noErr else {
-                    return OSStatus(eventNotHandledErr)
-                }
-                let box = Unmanaged<CallbackBox>.fromOpaque(context).takeUnretainedValue()
-                guard identity.signature == box.signature else {
-                    return OSStatus(eventNotHandledErr)
-                }
-                let id = identity.id
-                MainActor.assumeIsolated {
-                    box.onHotKey?(id)
-                }
-                return noErr
-            },
-            1,
-            &spec,
-            Unmanaged.passUnretained(box).toOpaque(),
-            &handler
-        )
-        if status == noErr {
-            callbackBox = box
-        }
+        guard !isInstalled else { return noErr }
+        let status = (dispatcher ?? .shared).register(id: backendID, owner: self, signature: signature, onHotKey: onHotKey)
+        if status == noErr { isInstalled = true }
         return status
     }
 
-    @MainActor
-    public func removeHandler() {
-        let transfer = takeCleanupTransfer()
-        transfer.performOnMainThread()
-    }
-
-    @MainActor
-    public func isReservedBySystem(_ combo: KeyCombo) -> Bool {
-        combo.isReservedBySystem
-    }
+    @MainActor public func removeHandler() { takeCleanupTransfer().performOnMainThread() }
+    @MainActor public func isReservedBySystem(_ combo: KeyCombo) -> Bool { combo.isReservedBySystem }
 
     @MainActor
     public func register(_ combo: KeyCombo) -> Result<HotKeyRegistrationToken, HotKeyFailureReason> {
-        let hotKeyID = EventHotKeyID(signature: signature, id: combo.id)
-        var ref: EventHotKeyRef?
-        let status = RegisterEventHotKey(
-            combo.code,
-            combo.modifiers,
-            hotKeyID,
-            GetApplicationEventTarget(),
-            UInt32(kEventHotKeyExclusive),
-            &ref
-        )
-        guard status == noErr, let ref else {
-            return .failure(.registrationFailed(status == noErr ? OSStatus(eventInternalErr) : status))
+        let target = dispatcher ?? .shared
+        let carbonID = target.allocateHotKeyID(for: backendID, signature: signature, comboID: combo.id)
+        let (status, ref) = registerHotKey(combo, signature, carbonID)
+        guard status == noErr else {
+            target.releaseHotKeyID(carbonID)
+            return .failure(.registrationFailed(status))
         }
-        let tokenID = nextTokenID
-        nextTokenID += 1
-        hotKeys[tokenID] = ref
+        let tokenID = nextTokenID; nextTokenID += 1
+        hotKeys[tokenID] = (ref, carbonID)
         return .success(HotKeyRegistrationToken(rawValue: tokenID))
     }
 
     @MainActor
     public func unregister(_ token: HotKeyRegistrationToken) {
-        guard let ref = hotKeys.removeValue(forKey: token.rawValue) else { return }
-        UnregisterEventHotKey(ref)
+        guard let entry = hotKeys.removeValue(forKey: token.rawValue) else { return }
+        (dispatcher ?? .shared).releaseHotKeyID(entry.carbonID)
+        unregisterHotKey(entry.ref)
+    }
+
+    @MainActor
+    internal func registeredCarbonID(for comboID: UInt32) -> UInt32? {
+        (dispatcher ?? .shared).carbonID(for: backendID, comboID: comboID)
     }
 
     private func takeCleanupTransfer() -> CleanupTransfer {
-        let transfer = CleanupTransfer(
-            handler: handler,
-            hotKeys: Array(hotKeys.values),
-            callbackBox: callbackBox
-        )
-        handler = nil
-        hotKeys.removeAll()
-        callbackBox = nil
+        let transfer = CleanupTransfer(backendID: backendID, dispatcher: dispatcher, hotKeys: Array(hotKeys.values), unregisterHotKey: unregisterHotKey, shouldUnregisterDispatcher: isInstalled)
+        isInstalled = false; hotKeys.removeAll()
         return transfer
     }
 }
@@ -344,6 +451,32 @@ internal final class LocalKeyEventMonitor {
     }
 }
 
+private final class HotKeySystemObserverBox {
+    let workspaceNotificationCenter: NotificationCenter, inputSourceNotificationCenter: NotificationCenter
+    var wakeObserver: NSObjectProtocol?, inputSourceObserver: NSObjectProtocol?
+
+    init(workspaceNotificationCenter: NotificationCenter, inputSourceNotificationCenter: NotificationCenter) {
+        self.workspaceNotificationCenter = workspaceNotificationCenter
+        self.inputSourceNotificationCenter = inputSourceNotificationCenter
+    }
+
+    func start(onWake: @escaping @MainActor () -> Void, onInputSourceChanged: @escaping @MainActor () -> Void) {
+        if wakeObserver == nil {
+            wakeObserver = workspaceNotificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { _ in MainActor.assumeIsolated(onWake) }
+        }
+        if inputSourceObserver == nil {
+            inputSourceObserver = inputSourceNotificationCenter.addObserver(forName: Notification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String), object: nil, queue: .main) { _ in MainActor.assumeIsolated(onInputSourceChanged) }
+        }
+    }
+
+    func stop() {
+        if let wakeObserver { workspaceNotificationCenter.removeObserver(wakeObserver); self.wakeObserver = nil }
+        if let inputSourceObserver { inputSourceNotificationCenter.removeObserver(inputSourceObserver); self.inputSourceObserver = nil }
+    }
+
+    deinit { stop() }
+}
+
 @MainActor
 public final class HotKeyCenter<Action: HotKeyAction>: ObservableObject {
     @Published public private(set) var bindings: [Action: KeyCombo]
@@ -363,6 +496,8 @@ public final class HotKeyCenter<Action: HotKeyAction>: ObservableObject {
     private let defaultBindings: [Action: KeyCombo]
     private let backend: any HotKeyRegistrationBackend
     private let monitor: LocalKeyEventMonitor
+    private let systemObservers: HotKeySystemObserverBox
+    private let keyNameTranslator: @MainActor (UInt32) -> String?
 
     private var isActionActive: (Action) -> Bool
     private var registrations: [UInt32: HotKeyRegistrationToken] = [:]
@@ -384,7 +519,7 @@ public final class HotKeyCenter<Action: HotKeyAction>: ObservableObject {
         monitor.observerCount
     }
 
-    public init(
+    public convenience init(
         defaults: UserDefaults = .standard,
         storageKey: String = "shortcuts",
         signature: OSType = 0x4D44_4B59,
@@ -396,6 +531,38 @@ public final class HotKeyCenter<Action: HotKeyAction>: ObservableObject {
         notificationCenter: NotificationCenter = .default,
         migrateLoaded: ((inout [Action: KeyCombo], UserDefaults) -> Void)? = nil
     ) {
+        self.init(
+            defaults: defaults,
+            storageKey: storageKey,
+            signature: signature,
+            defaultBindings: defaultBindings,
+            validationPolicy: validationPolicy,
+            locale: locale,
+            isActionActive: isActionActive,
+            backend: backend,
+            notificationCenter: notificationCenter,
+            workspaceNotificationCenter: NSWorkspace.shared.notificationCenter,
+            inputSourceNotificationCenter: DistributedNotificationCenter.default(),
+            keyNameTranslator: nil,
+            migrateLoaded: migrateLoaded
+        )
+    }
+
+    internal init(
+        defaults: UserDefaults = .standard,
+        storageKey: String = "shortcuts",
+        signature: OSType = 0x4D44_4B59,
+        defaultBindings: [Action: KeyCombo] = [:],
+        validationPolicy: HotKeyValidationPolicy = .standard,
+        locale: ModaLocale = .shared,
+        isActionActive: @escaping (Action) -> Bool = { _ in true },
+        backend: (any HotKeyRegistrationBackend)? = nil,
+        notificationCenter: NotificationCenter = .default,
+        workspaceNotificationCenter: NotificationCenter = NSWorkspace.shared.notificationCenter,
+        inputSourceNotificationCenter: NotificationCenter = DistributedNotificationCenter.default(),
+        keyNameTranslator: (@MainActor (UInt32) -> String?)? = nil,
+        migrateLoaded: ((inout [Action: KeyCombo], UserDefaults) -> Void)? = nil
+    ) {
         ModaHotKeyLocalization.register()
         self.defaults = defaults
         self.storageKey = storageKey
@@ -405,6 +572,11 @@ public final class HotKeyCenter<Action: HotKeyAction>: ObservableObject {
         self.isActionActive = isActionActive
         self.backend = backend ?? CarbonHotKeyBackend(signature: signature)
         self.monitor = LocalKeyEventMonitor(notificationCenter: notificationCenter)
+        self.systemObservers = HotKeySystemObserverBox(
+            workspaceNotificationCenter: workspaceNotificationCenter,
+            inputSourceNotificationCenter: inputSourceNotificationCenter
+        )
+        self.keyNameTranslator = keyNameTranslator ?? { KeyCombo.translatedKeyName(for: Int($0)) }
 
         var loaded: [Action: KeyCombo]
         if let data = defaults.data(forKey: storageKey),
@@ -452,6 +624,9 @@ public final class HotKeyCenter<Action: HotKeyAction>: ObservableObject {
             isActionActive: isActionActive,
             backend: backend,
             notificationCenter: notificationCenter,
+            workspaceNotificationCenter: NSWorkspace.shared.notificationCenter,
+            inputSourceNotificationCenter: DistributedNotificationCenter.default(),
+            keyNameTranslator: nil,
             migrateLoaded: migrateLoaded
         )
     }
@@ -489,6 +664,10 @@ public final class HotKeyCenter<Action: HotKeyAction>: ObservableObject {
         }
         isStarted = true
         handlerFailed = false
+        systemObservers.start(
+            onWake: { [weak self] in self?.reregisterActiveHotKeys() },
+            onInputSourceChanged: { [weak self] in self?.handleKeyboardLayoutChanged() }
+        )
         if !isSuspended {
             refreshRegistrations()
         }
@@ -496,6 +675,7 @@ public final class HotKeyCenter<Action: HotKeyAction>: ObservableObject {
 
     public func unregisterAll() {
         cancelRecording()
+        systemObservers.stop()
         for token in registrations.values {
             backend.unregister(token)
         }
@@ -506,6 +686,30 @@ public final class HotKeyCenter<Action: HotKeyAction>: ObservableObject {
         isStarted = false
         handlerFailed = false
         failed.removeAll()
+    }
+
+    public func reregisterActiveHotKeys() {
+        guard isStarted, !isSuspended else { return }
+        for token in registrations.values {
+            backend.unregister(token)
+        }
+        registrations.removeAll()
+        refreshRegistrations()
+    }
+
+    private func handleKeyboardLayoutChanged() {
+        var updated = bindings
+        var changed = false
+        for (action, combo) in bindings {
+            if let translated = keyNameTranslator(combo.code), !translated.isEmpty, translated != combo.name {
+                updated[action] = KeyCombo(code: combo.code, modifiers: combo.modifiers, name: translated)
+                changed = true
+            }
+        }
+        if changed {
+            bindings = updated
+        }
+        reregisterActiveHotKeys()
     }
 
     public func stop() {

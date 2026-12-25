@@ -28,7 +28,7 @@ private func waitUntil(
     return true
 }
 
-@Suite("ModaPermissions")
+@Suite("ModaPermissions", .serialized)
 struct ModaPermissionsTests {
     @Test("Resolves AccessPane across macOS 15, 26, 27.0, and 27.3+ with localized titles and URLs")
     func accessPaneVersionResolutionAndLocalization() {
@@ -399,5 +399,103 @@ struct ModaPermissionsTests {
         // Subsequent notifications must not spawn duplicates.
         center.post(name: NSApplication.willTerminateNotification, object: nil)
         #expect(spawnedCount == 1)
+    }
+
+    @Test("Cancelled termination disarms pending relaunch, while .terminateLater survives until bounded delay")
+    @MainActor
+    func cancelledTerminationDoesNotGhostRelaunch() async throws {
+        let suiteName = "ModaPermCancelRelaunch.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName); PermissionMonitor.clearPendingRelaunchObserver() }
+        let center = NotificationCenter()
+        let appURL = URL(fileURLWithPath: "/Applications/Sample.app")
+        var spawnedCount = 0
+
+        // 1. .terminateLater survives past next main-queue turn until willTerminate fires.
+        #expect(PermissionMonitor.defaultRelaunchApplication(bundleURL: appURL, currentPID: 23456, notificationCenter: center, defaults: defaults, spawnRelaunchScript: { _, _ in spawnedCount += 1; return true }, requestTerminate: {}, disarmDelay: 1.0))
+        await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
+        try await Task.sleep(nanoseconds: 20_000_000)
+        center.post(name: NSApplication.willTerminateNotification, object: nil)
+        #expect(spawnedCount == 1 && AppLaunch.consumePendingRelaunch(defaults: defaults))
+
+        // 2. Explicit cancelPendingRelaunch() immediately disarms before disarmDelay expires.
+        spawnedCount = 0
+        #expect(PermissionMonitor.defaultRelaunchApplication(bundleURL: appURL, currentPID: 23456, notificationCenter: center, defaults: defaults, spawnRelaunchScript: { _, _ in spawnedCount += 1; return true }, requestTerminate: {}, disarmDelay: 1.0))
+        PermissionMonitor.cancelPendingRelaunch()
+        center.post(name: NSApplication.willTerminateNotification, object: nil)
+        #expect(spawnedCount == 0 && !AppLaunch.hasPendingRelaunch(defaults: defaults))
+
+        // 3. Bounded fallback delay automatically disarms stale observers.
+        #expect(PermissionMonitor.defaultRelaunchApplication(bundleURL: appURL, currentPID: 23456, notificationCenter: center, defaults: defaults, spawnRelaunchScript: { _, _ in spawnedCount += 1; return true }, requestTerminate: {}, disarmDelay: 0.03))
+        try await Task.sleep(nanoseconds: 80_000_000)
+        center.post(name: NSApplication.willTerminateNotification, object: nil)
+        #expect(spawnedCount == 0 && !AppLaunch.hasPendingRelaunch(defaults: defaults))
+    }
+
+    @Test("PermissionMonitor refreshes .notifications only on status transitions")
+    @MainActor
+    func notificationsTransitionObserverRefreshesWithoutLooping() async throws {
+        ModaPermissionKind.resetNotificationCacheForTesting()
+        defer { ModaPermissionKind.resetNotificationCacheForTesting() }
+
+        var checkCount = 0
+        let monitor = PermissionMonitor(
+            kinds: [.notifications],
+            checker: { _ in
+                checkCount += 1
+                return checkCount == 1 ? .denied : .granted
+            }
+        )
+        #expect(monitor.status(for: .notifications) == .denied && checkCount == 1)
+
+        ModaPermissionKind.applyNotificationStatusForTesting(.authorized)
+        let observed = try await waitUntil(timeout: 1.0) {
+            monitor.status(for: .notifications) == .granted
+        }
+        #expect(observed && checkCount == 2)
+
+        // Repeated identical status must not re-fire observer or loop.
+        ModaPermissionKind.applyNotificationStatusForTesting(.authorized)
+        try await Task.sleep(nanoseconds: 30_000_000)
+        #expect(checkCount == 2)
+    }
+
+    @Test("Wake and activation re-check already granted permissions to catch silent revocation")
+    @MainActor
+    func wakeAndActivationCatchSilentRevocation() {
+        var live: [ModaPermissionKind: ModaPermissionStatus] = [.accessibility: .granted, .screenCapture: .granted]
+        var transitions: [(ModaPermissionKind, ModaPermissionStatus, ModaPermissionStatus)] = []
+        let appNC = NotificationCenter(), wsNC = NotificationCenter()
+        let monitor = PermissionMonitor(kinds: [.accessibility, .screenCapture], checker: { live[$0] ?? .denied }, notificationCenter: appNC, workspaceNotificationCenter: wsNC)
+        monitor.onStatusChanged = { transitions.append(($0, $1, $2)) }
+        #expect(monitor.allGranted)
+
+        live[.accessibility] = .denied
+        appNC.post(name: NSApplication.didBecomeActiveNotification, object: nil)
+        #expect(monitor.status(for: .accessibility) == .denied && !monitor.allGranted)
+
+        live[.screenCapture] = .denied
+        wsNC.post(name: NSWorkspace.didWakeNotification, object: nil)
+        #expect(monitor.status(for: .screenCapture) == .denied && transitions.count == 2)
+        #expect(transitions[0].0 == .accessibility && transitions[0].2 == .denied && transitions[1].0 == .screenCapture && transitions[1].2 == .denied)
+    }
+
+    @Test("Notifications and Full Disk Access kinds expose localized titles, settings URLs, and safe status probes")
+    @MainActor
+    func notificationsAndFullDiskAccessKinds() {
+        let zh = makeLocale(.chinese), en = makeLocale(.english)
+        #expect(ModaPermissionKind.notifications.symbol == "bell.badge" && ModaPermissionKind.fullDiskAccess.symbol == "internaldrive")
+        #expect(ModaPermissionKind.notifications.title(in: zh) == "通知" && ModaPermissionKind.notifications.title(in: en) == "Notifications")
+        #expect(ModaPermissionKind.fullDiskAccess.title(in: zh) == "完全磁盘访问权限" && ModaPermissionKind.fullDiskAccess.title(in: en) == "Full Disk Access")
+        #expect(ModaPermissionKind.notifications.settingsURL.absoluteString == "x-apple.systempreferences:com.apple.Notifications-Settings.extension")
+        #expect(ModaPermissionKind.fullDiskAccess.settingsURL.absoluteString == "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
+
+        var opened: [URL] = []
+        #expect(ModaPermissionKind.notifications.openSettings { opened.append($0); return true })
+        #expect(ModaPermissionKind.fullDiskAccess.openSettings { opened.append($0); return true })
+        #expect(opened == [ModaPermissionKind.notifications.settingsURL, ModaPermissionKind.fullDiskAccess.settingsURL])
+        #expect(ModaPermissionKind.notifications.currentStatus() == .unknown)
+        let fda = ModaPermissionKind.fullDiskAccess.currentStatus()
+        #expect(fda == .granted || fda == .denied || fda == .unknown)
     }
 }

@@ -58,9 +58,15 @@ public final class DiagnosticCenter: @unchecked Sendable {
     public let maxBackups: Int
     public let homeDirectory: String
 
-    private let lock = OSAllocatedUnfairLock()
+    private struct MemoryState {
+        var entries: [DiagnosticLogEntry] = []
+        var generation: UInt64 = 0
+        var beforeDiskWriteHook: (@Sendable () -> Void)?
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: MemoryState())
+    private let ioQueue: DispatchQueue
     private let osLogger: Logger
-    private var memoryEntries: [DiagnosticLogEntry] = []
 
     public var activeFileURL: URL {
         directoryURL.appendingPathComponent(fileName)
@@ -85,11 +91,16 @@ public final class DiagnosticCenter: @unchecked Sendable {
         self.maxFileBytes = max(512, maxFileBytes)
         self.maxBackups = max(0, maxBackups)
         self.homeDirectory = homeDirectory
+        self.ioQueue = DispatchQueue(label: "com.modainnovation.modakit.diagnostics.\(Self.sanitizedSlug(resolvedAppName))", qos: .utility)
 
         let loggerSubsystem = subsystem
             ?? bundle.bundleIdentifier
             ?? "com.modainnovation.\(Self.sanitizedSlug(resolvedAppName))"
         self.osLogger = Logger(subsystem: loggerSubsystem, category: "diagnostics")
+    }
+
+    internal func setBeforeDiskWriteHook(_ hook: (@Sendable () -> Void)?) {
+        state.withLock { $0.beforeDiskWriteHook = hook }
     }
 
     public static func defaultDirectory(bundle: Bundle = .main, appName: String? = nil) -> URL {
@@ -164,13 +175,19 @@ public final class DiagnosticCenter: @unchecked Sendable {
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         let line: Data? = (try? encoder.encode(entry)).map { $0 + Data([0x0A]) }
 
-        lock.withLock {
-            memoryEntries.append(entry)
-            if memoryEntries.count > maxMemoryEntries {
-                memoryEntries.removeFirst(memoryEntries.count - maxMemoryEntries)
+        state.withLock { memory in
+            memory.entries.append(entry)
+            if memory.entries.count > maxMemoryEntries {
+                memory.entries.removeFirst(memory.entries.count - maxMemoryEntries)
             }
             if let line {
-                appendLocked(line)
+                let generation = memory.generation
+                ioQueue.async { [self] in
+                    let (currentGen, hook) = state.withLock { ($0.generation, $0.beforeDiskWriteHook) }
+                    guard currentGen == generation else { return }
+                    hook?()
+                    appendOnIOQueue(line)
+                }
             }
         }
         return entry
@@ -274,13 +291,25 @@ public final class DiagnosticCenter: @unchecked Sendable {
         }
     }
 
+    public func flush() {
+        ioQueue.sync {}
+    }
+
+    public func flushAsync() async {
+        await withCheckedContinuation { continuation in
+            ioQueue.async {
+                continuation.resume()
+            }
+        }
+    }
+
     public func recentEntries(
         limit: Int? = nil,
         levels: Set<DiagnosticLevel>? = nil,
         category: String? = nil
     ) -> [DiagnosticLogEntry] {
-        lock.withLock {
-            let filtered = memoryEntries.filter { entry in
+        state.withLock { memory in
+            let filtered = memory.entries.filter { entry in
                 if let levels, !levels.contains(entry.level) { return false }
                 if let category, entry.category != category { return false }
                 return true
@@ -296,42 +325,54 @@ public final class DiagnosticCenter: @unchecked Sendable {
         return recentEntries(limit: limit, levels: levels)
     }
 
-    public func recentLogs(maxBytes: Int = 512 * 1024) -> String {
-        lock.withLock {
-            var chunks: [Data] = []
-            if maxBackups > 0 {
-                for index in stride(from: maxBackups, through: 1, by: -1) {
-                    let url = backupURL(index)
-                    if let data = try? Data(contentsOf: url), !data.isEmpty {
-                        chunks.append(data)
-                    }
-                }
+    public func recentLogsAsync(maxBytes: Int = 512 * 1024) async -> String {
+        await withCheckedContinuation { continuation in
+            ioQueue.async { [self] in
+                continuation.resume(returning: readRecentLogsOnIOQueue(maxBytes: maxBytes))
             }
-            if let current = try? Data(contentsOf: activeFileURL), !current.isEmpty {
-                chunks.append(current)
-            }
-            let combined = chunks.reduce(into: Data()) { $0.append($1) }
-            guard maxBytes > 0 else { return "" }
-            guard combined.count > maxBytes else {
-                return String(decoding: combined, as: UTF8.self)
-            }
-            let tail = combined.suffix(maxBytes)
-            // Align to next newline so the first line is valid JSONL.
-            if let newline = tail.firstIndex(of: 0x0A) {
-                let next = tail.index(after: newline)
-                return String(decoding: tail[next...], as: UTF8.self)
-            }
-            // Skip leading UTF-8 continuation bytes (10xxxxxx) so multi-byte characters are not split.
-            var start = tail.startIndex
-            while start < tail.endIndex && (tail[start] & 0xC0) == 0x80 {
-                start = tail.index(after: start)
-            }
-            return String(decoding: tail[start...], as: UTF8.self)
         }
     }
 
+    public func recentLogs(maxBytes: Int = 512 * 1024) -> String {
+        ioQueue.sync {
+            readRecentLogsOnIOQueue(maxBytes: maxBytes)
+        }
+    }
+
+    private func readRecentLogsOnIOQueue(maxBytes: Int) -> String {
+        var chunks: [Data] = []
+        if maxBackups > 0 {
+            for index in stride(from: maxBackups, through: 1, by: -1) {
+                let url = backupURL(index)
+                if let data = try? Data(contentsOf: url), !data.isEmpty {
+                    chunks.append(data)
+                }
+            }
+        }
+        if let current = try? Data(contentsOf: activeFileURL), !current.isEmpty {
+            chunks.append(current)
+        }
+        let combined = chunks.reduce(into: Data()) { $0.append($1) }
+        guard maxBytes > 0 else { return "" }
+        guard combined.count > maxBytes else {
+            return String(decoding: combined, as: UTF8.self)
+        }
+        let tail = combined.suffix(maxBytes)
+        // Align to next newline so the first line is valid JSONL.
+        if let newline = tail.firstIndex(of: 0x0A) {
+            let next = tail.index(after: newline)
+            return String(decoding: tail[next...], as: UTF8.self)
+        }
+        // Skip leading UTF-8 continuation bytes (10xxxxxx) so multi-byte characters are not split.
+        var start = tail.startIndex
+        while start < tail.endIndex && (tail[start] & 0xC0) == 0x80 {
+            start = tail.index(after: start)
+        }
+        return String(decoding: tail[start...], as: UTF8.self)
+    }
+
     public func totalDiskBytes() -> Int {
-        lock.withLock {
+        ioQueue.sync {
             var total = fileSize(activeFileURL)
             if maxBackups > 0 {
                 for index in 1...maxBackups {
@@ -343,22 +384,26 @@ public final class DiagnosticCenter: @unchecked Sendable {
     }
 
     public func clearMemory() {
-        lock.withLock {
-            memoryEntries.removeAll()
+        state.withLock {
+            $0.entries.removeAll()
         }
     }
 
     public func clearLogs() {
-        lock.withLock {
-            memoryEntries.removeAll()
-            let fm = FileManager.default
-            try? fm.removeItem(at: activeFileURL)
-            if maxBackups > 0 {
-                for index in 1...maxBackups {
-                    try? fm.removeItem(at: backupURL(index))
+        state.withLock { memory in
+            memory.entries.removeAll()
+            memory.generation &+= 1
+            ioQueue.async { [self] in
+                let fm = FileManager.default
+                try? fm.removeItem(at: activeFileURL)
+                if maxBackups > 0 {
+                    for index in 1...maxBackups {
+                        try? fm.removeItem(at: backupURL(index))
+                    }
                 }
             }
         }
+        ioQueue.sync {}
     }
 
     private func backupURL(_ index: Int) -> URL {
@@ -369,12 +414,12 @@ public final class DiagnosticCenter: @unchecked Sendable {
         (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int) ?? 0
     }
 
-    private func appendLocked(_ data: Data) {
+    private func appendOnIOQueue(_ data: Data) {
         let fm = FileManager.default
         try? fm.createDirectory(at: directoryURL, withIntermediateDirectories: true)
         let currentSize = fileSize(activeFileURL)
         if currentSize > 0 && currentSize + data.count > maxFileBytes {
-            rotateLocked()
+            rotateOnIOQueue()
         }
         if !fm.fileExists(atPath: activeFileURL.path) {
             fm.createFile(atPath: activeFileURL.path, contents: nil, attributes: [.posixPermissions: 0o600])
@@ -389,7 +434,7 @@ public final class DiagnosticCenter: @unchecked Sendable {
         }
     }
 
-    private func rotateLocked() {
+    private func rotateOnIOQueue() {
         let fm = FileManager.default
         if maxBackups == 0 {
             try? fm.removeItem(at: activeFileURL)

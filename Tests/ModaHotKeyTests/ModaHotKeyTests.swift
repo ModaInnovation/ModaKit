@@ -729,4 +729,117 @@ struct ModaHotKeyTests {
         #expect(backend.activeRegistrations.count == 3)
         #expect(!ModaSettingsWindow.isCapturingShortcut)
     }
+
+    @Test("Multiple CarbonHotKeyBackends share one dispatcher without swallowing sibling or external keys")
+    @MainActor
+    func multiCenterCarbonDispatcherDoesNotSwallowKeys() throws {
+        var installCount = 0, removeCount = 0
+        let dispatcher = CarbonHotKeyDispatcher(
+            installEventHandler: { _ in installCount += 1; return (noErr, nil) },
+            removeEventHandler: { _ in removeCount += 1 }
+        )
+        let backendA = CarbonHotKeyBackend(signature: 0x4D44_4B59, dispatcher: dispatcher, registerHotKey: { _, _, _ in (noErr, nil) }, unregisterHotKey: { _ in })
+        let backendB = CarbonHotKeyBackend(signature: 0x4D44_4B59, dispatcher: dispatcher, registerHotKey: { _, _, _ in (noErr, nil) }, unregisterHotKey: { _ in })
+        let suiteA = "ModaHotKeyTests.multiA.\(UUID().uuidString)", suiteB = "ModaHotKeyTests.multiB.\(UUID().uuidString)"
+        let defaultsA = UserDefaults(suiteName: suiteA)!, defaultsB = UserDefaults(suiteName: suiteB)!
+        defer { defaultsA.removePersistentDomain(forName: suiteA); defaultsB.removePersistentDomain(forName: suiteB) }
+
+        let comboA = SampleAction.capture.defaultCombo!, comboB = SampleAction.pause.defaultCombo!
+        let centerA = HotKeyCenter<SampleAction>(defaults: defaultsA, defaultBindings: [.capture: comboA], backend: backendA)
+        let centerB = HotKeyCenter<SampleAction>(defaults: defaultsB, defaultBindings: [.pause: comboB], backend: backendB)
+        var firedA: [SampleAction] = [], firedB: [SampleAction] = []
+        centerA.perform = { firedA.append($0) }; centerB.perform = { firedB.append($0) }
+        centerA.start(); centerB.start()
+
+        let carbonIDA = try #require(backendA.registeredCarbonID(for: comboA.id))
+        let carbonIDB = try #require(backendB.registeredCarbonID(for: comboB.id))
+        #expect(installCount == 1 && dispatcher.registeredBackendCount == 2 && carbonIDA != carbonIDB)
+        #expect(dispatcher.dispatch(signature: 0x4D44_4B59, id: carbonIDA) == noErr)
+        #expect(dispatcher.dispatch(signature: 0x4D44_4B59, id: carbonIDB) == noErr)
+        #expect(firedA == [.capture] && firedB == [.pause])
+        #expect(dispatcher.dispatch(signature: 0x4D44_4B59, id: 999_999) == OSStatus(eventNotHandledErr))
+        #expect(dispatcher.dispatch(signature: 0x4F54_4852, id: carbonIDA) == OSStatus(eventNotHandledErr))
+
+        centerB.unregisterAll()
+        #expect(removeCount == 0 && dispatcher.hasInstalledHandler)
+        #expect(dispatcher.dispatch(signature: 0x4D44_4B59, id: carbonIDA) == noErr && firedA == [.capture, .capture])
+        centerA.unregisterAll()
+        #expect(removeCount == 1 && !dispatcher.hasInstalledHandler)
+    }
+
+    @Test("KeyCombo.translatedKeyName guards UInt16 range and returns valid key caps")
+    @MainActor
+    func translatedKeyNameGuardsAndResolves() {
+        #expect(KeyCombo.translatedKeyName(for: -1) == nil)
+        #expect(KeyCombo.translatedKeyName(for: 70_000) == nil)
+        #expect(KeyCombo.translatedKeyName(for: kVK_Space) == "Space")
+        #expect(KeyCombo.translatedKeyName(for: kVK_F5) == "F5")
+        #expect(KeyCombo.translatedKeyName(for: kVK_Return) == "↩")
+        let keyA = KeyCombo.translatedKeyName(for: kVK_ANSI_A)
+        #expect(keyA?.count == 1 && keyA?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+    }
+
+    @Test("CarbonHotKeyBackend deinit cleans up hotkeys and handler, and HotKeyCenter keeps trailing closure")
+    @MainActor
+    func carbonBackendDeinitAndTrailingClosure() {
+        var removeCount = 0, unregisterCount = 0
+        let dispatcher = CarbonHotKeyDispatcher(
+            installEventHandler: { _ in (noErr, nil) },
+            removeEventHandler: { _ in removeCount += 1 }
+        )
+        weak var weakBackend: CarbonHotKeyBackend?
+        do {
+            let backend = CarbonHotKeyBackend(
+                signature: 0x4D44_4B59,
+                dispatcher: dispatcher,
+                registerHotKey: { _, _, _ in (noErr, nil) },
+                unregisterHotKey: { _ in unregisterCount += 1 }
+            )
+            weakBackend = backend
+            #expect(backend.installHandler(onHotKey: { _ in }) == noErr)
+            _ = backend.register(SampleAction.capture.defaultCombo!)
+            #expect(dispatcher.registeredBackendCount == 1 && dispatcher.hasInstalledHandler)
+        }
+        #expect(weakBackend == nil && unregisterCount == 1 && removeCount == 1)
+        #expect(dispatcher.registeredBackendCount == 0 && !dispatcher.hasInstalledHandler)
+
+        let suite = "ModaHotKeyTests.trailing.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var migrated = false
+        _ = HotKeyCenter<SampleAction>(defaults: defaults, migrateLoaded: { _, _ in migrated = true })
+        #expect(migrated)
+    }
+
+    @Test("HotKeyCenter re-registers on wake and re-translates key names on keyboard layout change")
+    @MainActor
+    func wakeAndKeyboardLayoutChangeReregisterAndRetranslate() {
+        let suiteName = "ModaHotKeyTests.sysObservers.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let backend = MockHotKeyBackend(), wsNC = NotificationCenter(), inputNC = NotificationCenter()
+        let combo = SampleAction.capture.defaultCombo!
+        var layoutLabel = "A"
+        let center = HotKeyCenter<SampleAction>(
+            defaults: defaults, defaultBindings: [.capture: combo], backend: backend,
+            workspaceNotificationCenter: wsNC, inputSourceNotificationCenter: inputNC,
+            keyNameTranslator: { Int($0) == kVK_ANSI_A ? layoutLabel : nil }
+        )
+        center.start(); defer { center.unregisterAll() }
+        #expect(backend.registerCalls.count == 1 && backend.unregisterCalls.isEmpty)
+
+        wsNC.post(name: NSWorkspace.didWakeNotification, object: nil)
+        #expect(backend.unregisterCalls.count == 1 && backend.registerCalls.count == 2)
+
+        layoutLabel = "Q"
+        inputNC.post(name: Notification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String), object: nil)
+        #expect(center.bindings[.capture]?.name == "Q" && backend.unregisterCalls.count == 2 && backend.registerCalls.count == 3)
+
+        center.suspendRegistrations()
+        let regWhileSuspended = backend.registerCalls.count
+        wsNC.post(name: NSWorkspace.didWakeNotification, object: nil)
+        #expect(backend.registerCalls.count == regWhileSuspended)
+        center.resumeRegistrations()
+        #expect(backend.registerCalls.count == regWhileSuspended + 1)
+    }
 }

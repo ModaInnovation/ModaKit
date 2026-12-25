@@ -269,8 +269,8 @@ public enum DiagnosticBundleExporter {
         let resolvedEnv = environment ?? DiagnosticEnvironment.current(homeDirectory: resolvedHome)
         let sections = extraSectionsProvider?() ?? []
         let attachments = extraAttachmentsProvider?() ?? []
+        let logs = await center.recentLogsAsync(maxBytes: maxLogBytes)
         return try await Task.detached(priority: priority) {
-            let logs = center.recentLogs(maxBytes: maxLogBytes)
             try exportArchive(
                 environment: resolvedEnv,
                 logText: logs,
@@ -351,14 +351,20 @@ public enum DiagnosticBundleExporter {
         guard let url = selectedURL else { return .success(nil) }
         onExportStarted?()
 
+        let resolvedHome = center.homeDirectory
+        let resolvedEnv = environment ?? DiagnosticEnvironment.current(homeDirectory: resolvedHome)
+        let sections = extraSectionsProvider?() ?? []
+        let attachments = extraAttachmentsProvider?() ?? []
+
         do {
             let exportedURL = try await exportArchiveAsync(
                 center: center,
-                environment: environment,
-                extraSectionsProvider: extraSectionsProvider,
-                extraAttachmentsProvider: extraAttachmentsProvider,
+                environment: resolvedEnv,
+                extraSectionsProvider: { sections },
+                extraAttachmentsProvider: { attachments },
                 reportMarkdown: reportMarkdown,
-                to: url
+                to: url,
+                homeDirectory: resolvedHome
             )
             if revealInFinder {
                 NSWorkspace.shared.activateFileViewerSelecting([exportedURL])

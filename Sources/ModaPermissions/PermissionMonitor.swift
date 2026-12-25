@@ -18,6 +18,7 @@ public enum ModaPermissionKind: String, CaseIterable, Hashable, Sendable, Identi
     public static let notificationsSettingsURL = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension")!
     public static let fullDiskAccessSettingsURL = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")!
     private static let notificationCache = OSAllocatedUnfairLock<(status: ModaPermissionStatus, auth: UNAuthorizationStatus?)>(initialState: (.unknown, nil))
+    private static let notificationObservers = OSAllocatedUnfairLock<[UUID: @MainActor () -> Void]>(initialState: [:])
     private static var isBundledApp: Bool { Bundle.main.bundleURL.pathExtension == "app" && Bundle.main.bundleIdentifier != nil }
 
     public var id: Self { self }
@@ -101,7 +102,7 @@ public enum ModaPermissionKind: String, CaseIterable, Hashable, Sendable, Identi
 
     @MainActor
     @discardableResult
-    public func requestAccess(opener: (URL) -> Bool = { NSWorkspace.shared.open($0) }) -> Bool {
+    public func requestAccess(opener: @escaping @MainActor (URL) -> Bool = { NSWorkspace.shared.open($0) }) -> Bool {
         switch self {
         case .accessibility:
             if AccessibilityAccess.current() == .full {
@@ -123,28 +124,84 @@ public enum ModaPermissionKind: String, CaseIterable, Hashable, Sendable, Identi
             guard Self.isBundledApp else { _ = opener(Self.notificationsSettingsURL); return false }
             let cached = Self.notificationCache.withLock { $0 }
             if cached.status == .granted { return true }
-            if cached.auth != .denied {
-                UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { granted, _ in
-                    Self.notificationCache.withLock { $0 = (granted ? .granted : .denied, granted ? .authorized : .denied) }
+            if let auth = cached.auth {
+                if auth == .notDetermined {
+                    Self.requestNotificationAuthorization()
+                } else {
+                    _ = opener(Self.notificationsSettingsURL)
                 }
                 return false
             }
-            _ = opener(Self.notificationsSettingsURL); return false
+            UNUserNotificationCenter.current().getNotificationSettings { settings in
+                let auth = settings.authorizationStatus
+                let mapped = Self.mapNotificationStatus(auth)
+                Self.updateNotificationCache(status: mapped, auth: auth)
+                Task { @MainActor in
+                    switch auth {
+                    case .authorized, .provisional, .ephemeral: break
+                    case .notDetermined: Self.requestNotificationAuthorization()
+                    case .denied: _ = opener(Self.notificationsSettingsURL)
+                    @unknown default: _ = opener(Self.notificationsSettingsURL)
+                    }
+                }
+            }
+            return false
         case .fullDiskAccess:
             if Self.probeFullDiskAccess() == .granted { return true }
             _ = opener(Self.fullDiskAccessSettingsURL); return false
         }
     }
 
+    internal static func addNotificationStatusObserver(_ handler: @escaping @MainActor () -> Void) -> UUID {
+        let id = UUID()
+        notificationObservers.withLock { $0[id] = handler }
+        return id
+    }
+
+    internal static func removeNotificationStatusObserver(_ id: UUID) {
+        notificationObservers.withLock { _ = $0.removeValue(forKey: id) }
+    }
+
+    internal static func applyNotificationStatusForTesting(_ auth: UNAuthorizationStatus) {
+        updateNotificationCache(status: mapNotificationStatus(auth), auth: auth)
+    }
+
+    internal static func resetNotificationCacheForTesting() {
+        notificationCache.withLock { $0 = (.unknown, nil) }
+    }
+
+    private static func mapNotificationStatus(_ auth: UNAuthorizationStatus) -> ModaPermissionStatus {
+        switch auth {
+        case .authorized, .provisional, .ephemeral: .granted
+        case .denied, .notDetermined: .denied
+        @unknown default: .unknown
+        }
+    }
+
+    private static func updateNotificationCache(status: ModaPermissionStatus, auth: UNAuthorizationStatus?) {
+        let didChange = notificationCache.withLock { cache in
+            let changed = cache.status != status
+            cache = (status, auth)
+            return changed
+        }
+        guard didChange else { return }
+        let callbacks = notificationObservers.withLock { Array($0.values) }
+        guard !callbacks.isEmpty else { return }
+        Task { @MainActor in
+            for callback in callbacks { callback() }
+        }
+    }
+
+    private static func requestNotificationAuthorization() {
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { granted, _ in
+            updateNotificationCache(status: granted ? .granted : .denied, auth: granted ? .authorized : .denied)
+        }
+    }
+
     private static func refreshNotificationStatusAsync() {
         UNUserNotificationCenter.current().getNotificationSettings { settings in
             let auth = settings.authorizationStatus
-            let mapped: ModaPermissionStatus = switch auth {
-            case .authorized, .provisional, .ephemeral: .granted
-            case .denied, .notDetermined: .denied
-            @unknown default: .unknown
-            }
-            notificationCache.withLock { $0 = (mapped, auth) }
+            updateNotificationCache(status: mapNotificationStatus(auth), auth: auth)
         }
     }
 
@@ -216,6 +273,7 @@ private final class PermissionPollingResources {
     var pollingTask: Task<Void, Never>?
     var activeObserver: NSObjectProtocol?
     var wakeObserver: NSObjectProtocol?
+    var notificationObserverID: UUID?
 
     init(
         notificationCenter: NotificationCenter,
@@ -239,6 +297,10 @@ private final class PermissionPollingResources {
         if let wakeObserver {
             workspaceNotificationCenter.removeObserver(wakeObserver)
             self.wakeObserver = nil
+        }
+        if let notificationObserverID {
+            ModaPermissionKind.removeNotificationStatusObserver(notificationObserverID)
+            self.notificationObserverID = nil
         }
     }
 
@@ -319,6 +381,9 @@ public final class PermissionMonitor {
         }
         self.statuses = initial
         installLifecycleObservers()
+        if uniqueKinds.contains(.notifications) {
+            installNotificationObserverIfNeeded()
+        }
     }
 
     deinit {
@@ -517,13 +582,16 @@ public final class PermissionMonitor {
 
     public static func cancelPendingRelaunch() { clearPendingRelaunchObserver() }
 
+    nonisolated public static let defaultPendingRelaunchDisarmDelay: TimeInterval = 5.0
+
     internal static func defaultRelaunchApplication(
         bundleURL: URL,
         currentPID: pid_t,
         notificationCenter: NotificationCenter,
         defaults: UserDefaults,
         spawnRelaunchScript: @escaping (URL, pid_t) -> Bool,
-        requestTerminate: () -> Void
+        requestTerminate: () -> Void,
+        disarmDelay: TimeInterval = defaultPendingRelaunchDisarmDelay
     ) -> Bool {
         guard bundleURL.pathExtension == "app" else { return false }
         clearPendingRelaunchObserver()
@@ -538,11 +606,15 @@ public final class PermissionMonitor {
         }
         pendingRelaunchRequest = PendingRelaunchRequest(id: requestID, center: notificationCenter, token: token, defaults: defaults, bundleURL: bundleURL, currentPID: currentPID, spawnRelaunchScript: spawnRelaunchScript, cancellationWorkItem: nil)
         requestTerminate()
-        // Disarm on the next main-queue turn if termination was cancelled (no synchronous willTerminate).
+        // Keep the observer alive briefly for .terminateLater async approvals; callers cancelling termination should call cancelPendingRelaunch().
         if pendingRelaunchRequest?.id == requestID {
             let workItem = DispatchWorkItem { MainActor.assumeIsolated { guard pendingRelaunchRequest?.id == requestID else { return }; clearPendingRelaunchObserver() } }
             pendingRelaunchRequest?.cancellationWorkItem = workItem
-            DispatchQueue.main.async(execute: workItem)
+            if disarmDelay <= 0 {
+                DispatchQueue.main.async(execute: workItem)
+            } else {
+                DispatchQueue.main.asyncAfter(deadline: .now() + disarmDelay, execute: workItem)
+            }
         }
         return true
     }
@@ -585,6 +657,16 @@ public final class PermissionMonitor {
             if statuses[kind] == nil {
                 statuses[kind] = .unknown
             }
+            if kind == .notifications {
+                installNotificationObserverIfNeeded()
+            }
+        }
+    }
+
+    private func installNotificationObserverIfNeeded() {
+        guard resources.notificationObserverID == nil else { return }
+        resources.notificationObserverID = ModaPermissionKind.addNotificationStatusObserver { [weak self] in
+            self?.refresh(.notifications)
         }
     }
 

@@ -28,7 +28,7 @@ private func waitUntil(
     return true
 }
 
-@Suite("ModaPermissions")
+@Suite("ModaPermissions", .serialized)
 struct ModaPermissionsTests {
     @Test("Resolves AccessPane across macOS 15, 26, 27.0, and 27.3+ with localized titles and URLs")
     func accessPaneVersionResolutionAndLocalization() {
@@ -401,18 +401,63 @@ struct ModaPermissionsTests {
         #expect(spawnedCount == 1)
     }
 
-    @Test("Cancelled termination disarms pending relaunch so later quit never triggers ghost relaunch")
+    @Test("Cancelled termination disarms pending relaunch, while .terminateLater survives until bounded delay")
     @MainActor
-    func cancelledTerminationDoesNotGhostRelaunch() async {
+    func cancelledTerminationDoesNotGhostRelaunch() async throws {
         let suiteName = "ModaPermCancelRelaunch.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName); PermissionMonitor.clearPendingRelaunchObserver() }
         let center = NotificationCenter()
+        let appURL = URL(fileURLWithPath: "/Applications/Sample.app")
         var spawnedCount = 0
-        #expect(PermissionMonitor.defaultRelaunchApplication(bundleURL: URL(fileURLWithPath: "/Applications/Sample.app"), currentPID: 23456, notificationCenter: center, defaults: defaults, spawnRelaunchScript: { _, _ in spawnedCount += 1; return true }, requestTerminate: {}))
+
+        // 1. .terminateLater survives past next main-queue turn until willTerminate fires.
+        #expect(PermissionMonitor.defaultRelaunchApplication(bundleURL: appURL, currentPID: 23456, notificationCenter: center, defaults: defaults, spawnRelaunchScript: { _, _ in spawnedCount += 1; return true }, requestTerminate: {}, disarmDelay: 1.0))
         await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
+        try await Task.sleep(nanoseconds: 20_000_000)
+        center.post(name: NSApplication.willTerminateNotification, object: nil)
+        #expect(spawnedCount == 1 && AppLaunch.consumePendingRelaunch(defaults: defaults))
+
+        // 2. Explicit cancelPendingRelaunch() immediately disarms before disarmDelay expires.
+        spawnedCount = 0
+        #expect(PermissionMonitor.defaultRelaunchApplication(bundleURL: appURL, currentPID: 23456, notificationCenter: center, defaults: defaults, spawnRelaunchScript: { _, _ in spawnedCount += 1; return true }, requestTerminate: {}, disarmDelay: 1.0))
+        PermissionMonitor.cancelPendingRelaunch()
         center.post(name: NSApplication.willTerminateNotification, object: nil)
         #expect(spawnedCount == 0 && !AppLaunch.hasPendingRelaunch(defaults: defaults))
+
+        // 3. Bounded fallback delay automatically disarms stale observers.
+        #expect(PermissionMonitor.defaultRelaunchApplication(bundleURL: appURL, currentPID: 23456, notificationCenter: center, defaults: defaults, spawnRelaunchScript: { _, _ in spawnedCount += 1; return true }, requestTerminate: {}, disarmDelay: 0.03))
+        try await Task.sleep(nanoseconds: 80_000_000)
+        center.post(name: NSApplication.willTerminateNotification, object: nil)
+        #expect(spawnedCount == 0 && !AppLaunch.hasPendingRelaunch(defaults: defaults))
+    }
+
+    @Test("PermissionMonitor refreshes .notifications only on status transitions")
+    @MainActor
+    func notificationsTransitionObserverRefreshesWithoutLooping() async throws {
+        ModaPermissionKind.resetNotificationCacheForTesting()
+        defer { ModaPermissionKind.resetNotificationCacheForTesting() }
+
+        var checkCount = 0
+        let monitor = PermissionMonitor(
+            kinds: [.notifications],
+            checker: { _ in
+                checkCount += 1
+                return checkCount == 1 ? .denied : .granted
+            }
+        )
+        #expect(monitor.status(for: .notifications) == .denied && checkCount == 1)
+
+        ModaPermissionKind.applyNotificationStatusForTesting(.authorized)
+        let observed = try await waitUntil(timeout: 1.0) {
+            monitor.status(for: .notifications) == .granted
+        }
+        #expect(observed && checkCount == 2)
+
+        // Repeated identical status must not re-fire observer or loop.
+        ModaPermissionKind.applyNotificationStatusForTesting(.authorized)
+        try await Task.sleep(nanoseconds: 30_000_000)
+        #expect(checkCount == 2)
     }
 
     @Test("Wake and activation re-check already granted permissions to catch silent revocation")

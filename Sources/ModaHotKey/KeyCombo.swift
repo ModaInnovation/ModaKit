@@ -311,29 +311,35 @@ public struct KeyCombo: Codable, Equatable, Hashable, Sendable {
         return ansiKeyNames[keyCode]
     }
 
+    @MainActor
     public static func translatedKeyName(for keyCode: Int) -> String? {
+        guard let virtualKeyCode = UInt16(exactly: keyCode) else { return nil }
         if keyCode == kVK_Space { return "Space" }
         if let special = functionKeyName(for: keyCode) ?? specialKeySymbols[keyCode] { return special }
-        guard let source = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue()
-            ?? TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue(),
-              let rawPtr = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else {
-            return ansiKeyNames[keyCode]
+        func layoutData(for source: TISInputSource?) -> Data? {
+            guard let source, let rawPtr = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else { return nil }
+            let cfObject = Unmanaged<CFTypeRef>.fromOpaque(rawPtr).takeUnretainedValue()
+            guard CFGetTypeID(cfObject) == CFDataGetTypeID(),
+                  let data = cfObject as? Data,
+                  data.count >= MemoryLayout<UCKeyboardLayout>.size else { return nil }
+            return data
         }
-        let cfObject = unsafeBitCast(rawPtr, to: CFTypeRef.self)
-        guard CFGetTypeID(cfObject) == CFDataGetTypeID() else { return ansiKeyNames[keyCode] }
-        let data = unsafeBitCast(cfObject, to: CFData.self)
-        guard let bytePtr = CFDataGetBytePtr(data), CFDataGetLength(data) >= MemoryLayout<UCKeyboardLayout>.size else {
+        let current = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue()
+        guard let data = layoutData(for: current) ?? layoutData(for: TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue()) else {
             return ansiKeyNames[keyCode]
         }
         var deadKeyState: UInt32 = 0
         var chars = [UniChar](repeating: 0, count: 4)
         var length = 0
-        let status = bytePtr.withMemoryRebound(to: UCKeyboardLayout.self, capacity: 1) { layout in
-            UCKeyTranslate(layout, UInt16(keyCode), UInt16(kUCKeyActionDisplay), 0, UInt32(LMGetKbdType()), OptionBits(kUCKeyTranslateNoDeadKeysBit), &deadKeyState, chars.count, &length, &chars)
+        let status: OSStatus = data.withUnsafeBytes { rawBuffer in
+            guard let layout = rawBuffer.baseAddress?.assumingMemoryBound(to: UCKeyboardLayout.self) else { return OSStatus(paramErr) }
+            return UCKeyTranslate(layout, virtualKeyCode, UInt16(kUCKeyActionDisplay), 0, UInt32(LMGetKbdType()), OptionBits(kUCKeyTranslateNoDeadKeysBit), &deadKeyState, chars.count, &length, &chars)
         }
         if status == noErr, length > 0 {
             let text = String(utf16CodeUnits: chars, count: length)
-            if text.count == 1, text.rangeOfCharacter(from: .controlCharacters) == nil { return text.uppercased() }
+            if text.count == 1, text.rangeOfCharacter(from: .controlCharacters) == nil, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return text.uppercased()
+            }
         }
         return ansiKeyNames[keyCode]
     }

@@ -45,7 +45,7 @@ public enum DiagnosticRedactor {
             ),
             (
                 "inline_secret",
-                #"\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|password|passwd|secret[_-]?key)\s*([:=])\s*["']?([^\s"',;)}\]]{4,})["']?"#,
+                #"\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|password|passwd|secret[_-]?key)\s*([:=])\s*["']?(?!\[REDACTED(?:_[A-Z_]+)?\])([^\s"',;)}\]]{4,})["']?"#,
                 "$1$2[REDACTED]",
                 [.caseInsensitive]
             ),
@@ -185,7 +185,12 @@ public enum DiagnosticRedactor {
 
     public static func sanitizeLogText(_ text: String, home: String = NSHomeDirectory()) -> String {
         guard !text.isEmpty else { return "" }
-        let pemMatches = ModaSecretRedactor.matches(in: text).filter { $0.category == .privateKey }
+        let pemMatches: [ModaSecretMatch]
+        if text.contains("-----BEGIN "), text.contains("PRIVATE KEY-----"), text.contains("-----END ") {
+            pemMatches = ModaSecretRedactor.matches(in: text).filter { $0.category == .privateKey }
+        } else {
+            pemMatches = []
+        }
         let preScrubbed: String
         if pemMatches.isEmpty {
             preScrubbed = text

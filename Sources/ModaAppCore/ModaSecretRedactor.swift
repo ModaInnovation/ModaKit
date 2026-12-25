@@ -37,7 +37,7 @@ public enum ModaSecretRedactor {
         Rule(.gemini, ["AIza"], #"(?<![A-Za-z0-9_\-])AIza[0-9A-Za-z\-_]{35}(?![A-Za-z0-9_\-])"#),
         Rule(.huggingFace, ["hf_"], #"(?<![A-Za-z0-9_\-])hf_[A-Za-z0-9]{20,}(?![A-Za-z0-9_\-])"#),
         Rule(.stripe, ["sk_live_", "sk_test_", "rk_live_", "rk_test_"], #"(?<![A-Za-z0-9_\-])(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{20,}(?![A-Za-z0-9_\-])"#),
-        Rule(.github, ["ghp_", "gho_", "ghu_", "ghs_", "github_pat_"], #"(?<![A-Za-z0-9_\-])(?:gh[pous]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})(?![A-Za-z0-9_\-])"#),
+        Rule(.github, ["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"], #"(?<![A-Za-z0-9_\-])(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})(?![A-Za-z0-9_\-])"#),
         Rule(.aws, ["AKIA", "ASIA"], #"(?<![A-Za-z0-9_\-])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9_\-])"#),
         Rule(.slack, ["xoxb-", "xoxa-", "xoxp-", "xoxr-", "xoxs-"], #"(?<![A-Za-z0-9_\-])xox[baprs]-[0-9A-Za-z\-]{10,}(?![A-Za-z0-9_\-])"#),
         Rule(.npm, ["npm_"], #"(?<![A-Za-z0-9_\-])npm_[A-Za-z0-9]{30,}(?![A-Za-z0-9_\-])"#),
@@ -46,7 +46,7 @@ public enum ModaSecretRedactor {
     ]
 
     private static let envRegex = compile(
-        #"(?i:(?:API_KEY|SECRET|TOKEN|PASSWORD|PRIVATE_KEY))(?:_[A-Za-z0-9_]{0,24})?[ \t]*=[ \t]*(?:"([^"\r\n]*)"|'([^'\r\n]*)'|(\[[^\]\r\n]*\]|[^\s#"'`,;)}\]]+))"#
+        #"(?i:(?:API_KEY|SECRET|TOKEN|PASSWORD|PRIVATE_KEY))(?:_[A-Za-z0-9_]{0,24})?[ \t]*=[ \t]*(?:"([^"\r\n]*)"|'([^'\r\n]*)'|(\[[^\]\r\n]*\]|\$\{[^}\r\n]*\}|\{\{[^}\r\n]*\}\}|[^\s#"'`,;)}\]]+))"#
     )
 
     public static func matches(in text: String) -> [ModaSecretMatch] {
@@ -190,16 +190,20 @@ public enum ModaSecretRedactor {
         let lowerFirst = Int32(nPtr[0])
         let upperFirst = (lowerFirst >= 97 && lowerFirst <= 122) ? (lowerFirst - 32) : lowerFirst
         let limit = bytes.count - nLen
-        let cNeedle = UnsafeRawPointer(nPtr).assumingMemoryBound(to: CChar.self)
         func next(_ ch: Int32, from: Int) -> Int? {
             guard from <= limit, let hit = memchr(base + from, ch, limit - from + 1) else { return nil }
             return UnsafePointer(hit.assumingMemoryBound(to: UInt8.self)) - base
         }
         var pL = next(lowerFirst, from: 0), pU = upperFirst != lowerFirst ? next(upperFirst, from: 0) : nil
         while let cur = (pL != nil && pU != nil) ? min(pL!, pU!) : (pL ?? pU) {
-            if strncasecmp(UnsafePointer(base + cur).withMemoryRebound(to: CChar.self, capacity: nLen) { $0 }, cNeedle, nLen) == 0 {
-                return true
+            var j = 1
+            while j < nLen {
+                let b = base[cur + j]
+                let lb: UInt8 = (b >= 0x41 && b <= 0x5A) ? (b &+ 32) : b
+                if lb != nPtr[j] { break }
+                j &+= 1
             }
+            if j == nLen { return true }
             if pL == cur { pL = next(lowerFirst, from: cur + 1) }
             if pU == cur { pU = next(upperFirst, from: cur + 1) }
         }
@@ -247,9 +251,19 @@ public enum ModaSecretRedactor {
     private static func isPlaceholderValue(_ raw: String) -> Bool {
         let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard t.count >= 4 else { return true }
-        if (t.hasPrefix("<") && t.hasSuffix(">")) || (t.hasPrefix("${") && t.hasSuffix("}")) || (t.hasPrefix("{{") && t.hasSuffix("}}")) || (t.hasPrefix("[") && t.hasSuffix("]")) || t.hasPrefix("$") { return true }
+        if (t.hasPrefix("<") && t.hasSuffix(">")) || (t.hasPrefix("${") && t.hasSuffix("}")) || (t.hasPrefix("{{") && t.hasSuffix("}}")) || (t.hasPrefix("[") && t.hasSuffix("]")) || isEnvVarReference(t) { return true }
         let lower = t.lowercased()
         return placeholderExact.contains(lower) || placeholderPrefixes.contains(where: lower.hasPrefix) || Set(lower).count == 1
+    }
+
+    private static func isEnvVarReference(_ text: String) -> Bool {
+        let bytes = Array(text.utf8)
+        guard bytes.count >= 2, bytes[0] == 0x24 else { return false }
+        let first = bytes[1]
+        guard (first >= 0x41 && first <= 0x5A) || (first >= 0x61 && first <= 0x7A) || first == 0x5F else { return false }
+        return bytes.dropFirst(2).allSatisfy { b in
+            (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A) || (b >= 0x30 && b <= 0x39) || b == 0x5F
+        }
     }
 
     private static func isUUID(_ text: String) -> Bool {

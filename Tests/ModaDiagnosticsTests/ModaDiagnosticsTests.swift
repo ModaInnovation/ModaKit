@@ -1012,4 +1012,65 @@ struct ModaDiagnosticsTests {
             #expect(!content.contains("MIIEowIBAAKCAQEAtestkeypayload") && !content.contains("real_SecretValue_9876"))
         }
     }
+
+    @Test("Redaction is idempotent for api_key= and password= without corrupting brackets")
+    func inlineRedactionIsIdempotent() {
+        let input = "api_key=super_secret_key_value password=\"myPassword123\""
+        let pass1 = DiagnosticRedactor.redactSensitivePatterns(input)
+        let pass2 = DiagnosticRedactor.redactSensitivePatterns(pass1)
+        let pass3 = DiagnosticRedactor.redactSensitivePatterns(pass2)
+        #expect(pass1 == "api_key=[REDACTED] password=\"[REDACTED]\"")
+        #expect(pass2 == pass1 && pass3 == pass1)
+        #expect(DiagnosticRedactor.detectSensitiveLeak(in: pass1) == nil)
+    }
+
+    @Test("Concurrent record() and clearLogs() linearize cleanly without dropping post-clear logs")
+    func concurrentRecordAndClearLogsLinearize() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let center = DiagnosticCenter(directoryURL: dir, fileName: "clear-race.log", maxMemoryEntries: 50)
+        DispatchQueue.concurrentPerform(iterations: 40) { idx in
+            center.info(category: "race", event: "tick", fields: ["i": String(idx)])
+            if idx % 10 == 0 { center.clearLogs() }
+        }
+        center.clearLogs()
+        #expect(center.recentLogs().isEmpty)
+        center.info(category: "after", event: "sentinel", fields: ["ok": "true"])
+        center.flush()
+        let logs = center.recentLogs()
+        #expect(logs.contains("sentinel") && !logs.contains("tick"))
+        for line in logs.split(separator: "\n") {
+            let entry = try JSONDecoder().decode(DiagnosticLogEntry.self, from: Data(line.utf8))
+            #expect(entry.event == "sentinel")
+        }
+    }
+
+    @Test("exportArchiveAsync(center:) flushes delayed background writes before exporting")
+    func exportArchiveAsyncFlushesDelayedWrites() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let home = "/Users/Jane Doe"
+        let fakeSecret = ["sk", "live", "AbCdEf1234567890GhIjKlMnOp"].joined(separator: "_")
+        let center = DiagnosticCenter(directoryURL: dir, fileName: "delayed.log", homeDirectory: home)
+        center.setBeforeDiskWriteHook { Thread.sleep(forTimeInterval: 0.08) }
+        center.error(category: "delayed", event: "late_write", fields: ["detail": fakeSecret])
+
+        let zipURL = dir.appendingPathComponent("flushed.zip")
+        _ = try await DiagnosticBundleExporter.exportArchiveAsync(
+            center: center,
+            environment: sampleEnvironment(home: home),
+            to: zipURL,
+            homeDirectory: home
+        )
+        let extracted = dir.appendingPathComponent("extracted-flushed", isDirectory: true)
+        try FileManager.default.createDirectory(at: extracted, withIntermediateDirectories: true)
+        let unzip = Process()
+        unzip.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+        unzip.arguments = ["-x", "-k", zipURL.path, extracted.path]
+        try unzip.run(); unzip.waitUntilExit()
+        #expect(unzip.terminationStatus == 0)
+        try DiagnosticBundleExporter.verifyNoSensitiveLeaks(in: extracted, homeDirectory: home)
+        let runtimeLog = try String(contentsOf: extracted.appendingPathComponent("runtime.log"), encoding: .utf8)
+        #expect(runtimeLog.contains("late_write") && !runtimeLog.contains(fakeSecret))
+    }
 }

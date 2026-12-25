@@ -175,19 +175,19 @@ public final class DiagnosticCenter: @unchecked Sendable {
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         let line: Data? = (try? encoder.encode(entry)).map { $0 + Data([0x0A]) }
 
-        let generation = state.withLock { memory -> UInt64 in
+        state.withLock { memory in
             memory.entries.append(entry)
             if memory.entries.count > maxMemoryEntries {
                 memory.entries.removeFirst(memory.entries.count - maxMemoryEntries)
             }
-            return memory.generation
-        }
-        if let line {
-            ioQueue.async { [self] in
-                let (currentGen, hook) = state.withLock { ($0.generation, $0.beforeDiskWriteHook) }
-                guard currentGen == generation else { return }
-                hook?()
-                appendOnIOQueue(line)
+            if let line {
+                let generation = memory.generation
+                ioQueue.async { [self] in
+                    let (currentGen, hook) = state.withLock { ($0.generation, $0.beforeDiskWriteHook) }
+                    guard currentGen == generation else { return }
+                    hook?()
+                    appendOnIOQueue(line)
+                }
             }
         }
         return entry
@@ -390,19 +390,20 @@ public final class DiagnosticCenter: @unchecked Sendable {
     }
 
     public func clearLogs() {
-        state.withLock {
-            $0.entries.removeAll()
-            $0.generation &+= 1
-        }
-        ioQueue.sync {
-            let fm = FileManager.default
-            try? fm.removeItem(at: activeFileURL)
-            if maxBackups > 0 {
-                for index in 1...maxBackups {
-                    try? fm.removeItem(at: backupURL(index))
+        state.withLock { memory in
+            memory.entries.removeAll()
+            memory.generation &+= 1
+            ioQueue.async { [self] in
+                let fm = FileManager.default
+                try? fm.removeItem(at: activeFileURL)
+                if maxBackups > 0 {
+                    for index in 1...maxBackups {
+                        try? fm.removeItem(at: backupURL(index))
+                    }
                 }
             }
         }
+        ioQueue.sync {}
     }
 
     private func backupURL(_ index: Int) -> URL {

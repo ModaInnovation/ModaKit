@@ -3,7 +3,61 @@ import Foundation
 import ModaAppCore
 import SwiftUI
 import Testing
+import UserNotifications
 @testable import ModaPermissions
+
+private final class PermissionStatusBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [ModaPermissionKind: ModaPermissionStatus]
+
+    init(_ values: [ModaPermissionKind: ModaPermissionStatus]) {
+        self.values = values
+    }
+
+    subscript(_ kind: ModaPermissionKind) -> ModaPermissionStatus {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return values[kind] ?? .denied
+        }
+        set {
+            lock.lock()
+            values[kind] = newValue
+            lock.unlock()
+        }
+    }
+}
+
+private final class ThreadRecordingChecker: @unchecked Sendable {
+    private let lock = NSLock()
+    private(set) var mainThreadCalls = 0
+    private(set) var backgroundThreadCalls = 0
+    var status: ModaPermissionStatus = .denied
+
+    func check(_ kind: ModaPermissionKind) -> ModaPermissionStatus {
+        lock.lock()
+        if Thread.isMainThread {
+            mainThreadCalls += 1
+        } else {
+            backgroundThreadCalls += 1
+        }
+        let current = status
+        lock.unlock()
+        return current
+    }
+
+    func setStatus(_ status: ModaPermissionStatus) {
+        lock.lock()
+        self.status = status
+        lock.unlock()
+    }
+
+    func snapshot() -> (main: Int, background: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (mainThreadCalls, backgroundThreadCalls)
+    }
+}
 
 private func makeLocale(_ language: ModaLanguage) -> ModaLocale {
     let suiteName = "ModaPermissionsTests.locale.\(UUID().uuidString)"
@@ -245,10 +299,10 @@ struct ModaPermissionsTests {
     @Test("PermissionMonitor polls in waitingForGrant, stops on grant, fires callback, activates app, and handles timeout/relaunch")
     @MainActor
     func permissionMonitorReactiveLifecycle() async throws {
-        var liveStatuses: [ModaPermissionKind: ModaPermissionStatus] = [
+        let liveStatuses = PermissionStatusBox([
             .accessibility: .denied,
             .screenCapture: .denied,
-        ]
+        ])
         var grantedEvents: [ModaPermissionKind] = []
         var relaunchEvents: [ModaPermissionKind] = []
         var activateCount = 0
@@ -260,7 +314,7 @@ struct ModaPermissionsTests {
             kinds: [.accessibility, .screenCapture],
             activateAppOnGrant: true,
             screenCaptureRequiresRelaunch: true,
-            checker: { liveStatuses[$0] ?? .denied },
+            checker: { liveStatuses[$0] },
             requester: { kind in
                 requestedKinds.append(kind)
                 return false
@@ -303,6 +357,10 @@ struct ModaPermissionsTests {
 
         liveStatuses[.screenCapture] = .granted
         nc.post(name: NSApplication.didBecomeActiveNotification, object: nil)
+        let relaunchObserved = try await waitUntil(timeout: 2.0) {
+            monitor.status(for: .screenCapture) == .needsRelaunch && !monitor.isPolling
+        }
+        #expect(relaunchObserved)
         #expect(monitor.status(for: .screenCapture) == .needsRelaunch)
         #expect(!monitor.isPolling)
         #expect(relaunchEvents == [.screenCapture])
@@ -462,21 +520,27 @@ struct ModaPermissionsTests {
 
     @Test("Wake and activation re-check already granted permissions to catch silent revocation")
     @MainActor
-    func wakeAndActivationCatchSilentRevocation() {
-        var live: [ModaPermissionKind: ModaPermissionStatus] = [.accessibility: .granted, .screenCapture: .granted]
+    func wakeAndActivationCatchSilentRevocation() async throws {
+        let live = PermissionStatusBox([.accessibility: .granted, .screenCapture: .granted])
         var transitions: [(ModaPermissionKind, ModaPermissionStatus, ModaPermissionStatus)] = []
         let appNC = NotificationCenter(), wsNC = NotificationCenter()
-        let monitor = PermissionMonitor(kinds: [.accessibility, .screenCapture], checker: { live[$0] ?? .denied }, notificationCenter: appNC, workspaceNotificationCenter: wsNC)
+        let monitor = PermissionMonitor(kinds: [.accessibility, .screenCapture], checker: { live[$0] }, notificationCenter: appNC, workspaceNotificationCenter: wsNC)
         monitor.onStatusChanged = { transitions.append(($0, $1, $2)) }
         #expect(monitor.allGranted)
 
         live[.accessibility] = .denied
         appNC.post(name: NSApplication.didBecomeActiveNotification, object: nil)
-        #expect(monitor.status(for: .accessibility) == .denied && !monitor.allGranted)
+        let revokedOnActivate = try await waitUntil(timeout: 2.0) {
+            monitor.status(for: .accessibility) == .denied && !monitor.allGranted
+        }
+        #expect(revokedOnActivate)
 
         live[.screenCapture] = .denied
         wsNC.post(name: NSWorkspace.didWakeNotification, object: nil)
-        #expect(monitor.status(for: .screenCapture) == .denied && transitions.count == 2)
+        let revokedOnWake = try await waitUntil(timeout: 2.0) {
+            monitor.status(for: .screenCapture) == .denied && transitions.count == 2
+        }
+        #expect(revokedOnWake)
         #expect(transitions[0].0 == .accessibility && transitions[0].2 == .denied && transitions[1].0 == .screenCapture && transitions[1].2 == .denied)
     }
 
@@ -497,5 +561,116 @@ struct ModaPermissionsTests {
         #expect(ModaPermissionKind.notifications.currentStatus() == .unknown)
         let fda = ModaPermissionKind.fullDiskAccess.currentStatus()
         #expect(fda == .granted || fda == .denied || fda == .unknown)
+    }
+
+    @Test("PermissionMonitor polls TCC/AX-style checkers off the main thread and skips redundant waiting updates")
+    @MainActor
+    func permissionMonitorProbesOffMainThreadAndDeduplicates() async throws {
+        let recorder = ThreadRecordingChecker()
+        var statusChanges = 0
+        let monitor = PermissionMonitor(
+            kinds: [.accessibility, .fullDiskAccess],
+            checker: { recorder.check($0) }
+        )
+        monitor.onStatusChanged = { _, _, _ in statusChanges += 1 }
+        #expect(recorder.snapshot().background == 0)
+
+        monitor.startPolling(for: .accessibility, interval: 0.03, timeout: 5)
+        #expect(monitor.status(for: .accessibility) == .waitingForGrant)
+        let changesAfterStart = statusChanges
+
+        let probedOffMain = try await waitUntil(timeout: 2.0) {
+            recorder.snapshot().background >= 2
+        }
+        #expect(probedOffMain)
+        #expect(recorder.snapshot().background >= 2)
+        #expect(monitor.status(for: .accessibility) == .waitingForGrant)
+        #expect(statusChanges == changesAfterStart)
+
+        recorder.setStatus(.granted)
+        let granted = try await waitUntil(timeout: 2.0) {
+            monitor.status(for: .accessibility) == .granted && !monitor.isPolling
+        }
+        #expect(granted)
+        monitor.stopPolling()
+    }
+
+    @Test("didBecomeActive coalesces redundant full-kind refreshes when nothing is waiting")
+    @MainActor
+    func activationRefreshIsCoalescedWhenIdle() async throws {
+        let recorder = ThreadRecordingChecker()
+        recorder.setStatus(.granted)
+        let nc = NotificationCenter()
+        let monitor = PermissionMonitor(
+            kinds: [.accessibility, .screenCapture],
+            checker: { recorder.check($0) },
+            notificationCenter: nc
+        )
+        #expect(monitor.allGranted)
+        let baseline = recorder.snapshot()
+
+        nc.post(name: NSApplication.didBecomeActiveNotification, object: nil)
+        nc.post(name: NSApplication.didBecomeActiveNotification, object: nil)
+        nc.post(name: NSApplication.didBecomeActiveNotification, object: nil)
+
+        let firstRefresh = try await waitUntil(timeout: 2.0) {
+            recorder.snapshot().background > baseline.background
+        }
+        #expect(firstRefresh)
+        try await Task.sleep(nanoseconds: 80_000_000)
+        let afterBurst = recorder.snapshot().background
+        #expect(afterBurst - baseline.background <= 4)
+
+        nc.post(name: NSApplication.didBecomeActiveNotification, object: nil)
+        try await Task.sleep(nanoseconds: 80_000_000)
+        #expect(recorder.snapshot().background == afterBurst)
+        #expect(monitor.allGranted)
+    }
+
+    @Test("notifications.currentStatus coalesces in-flight refreshes and respects the cooldown window")
+    @MainActor
+    func notificationStatusRefreshStormIsCoalesced() async throws {
+        ModaPermissionKind.resetNotificationCacheForTesting()
+        defer { ModaPermissionKind.resetNotificationCacheForTesting() }
+
+        final class FetchCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private(set) var count = 0
+            func increment() {
+                lock.lock()
+                count += 1
+                lock.unlock()
+            }
+        }
+
+        let counter = FetchCounter()
+        ModaPermissionKind.setTreatAsBundledAppForTesting(true)
+        ModaPermissionKind.setNotificationRefreshMinimumIntervalForTesting(0.2)
+        ModaPermissionKind.setNotificationSettingsFetcherForTesting { completion in
+            counter.increment()
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.05) {
+                completion(.denied)
+            }
+        }
+
+        for _ in 0..<40 {
+            _ = ModaPermissionKind.notifications.currentStatus()
+        }
+        #expect(ModaPermissionKind.notificationRefreshRequestCountForTesting() == 1)
+        #expect(counter.count == 1)
+
+        let settled = try await waitUntil(timeout: 1.0) {
+            ModaPermissionKind.notifications.currentStatus() == .denied
+        }
+        #expect(settled)
+
+        for _ in 0..<20 {
+            _ = ModaPermissionKind.notifications.currentStatus()
+        }
+        #expect(ModaPermissionKind.notificationRefreshRequestCountForTesting() == 1)
+
+        try await Task.sleep(nanoseconds: 250_000_000)
+        _ = ModaPermissionKind.notifications.currentStatus()
+        #expect(ModaPermissionKind.notificationRefreshRequestCountForTesting() == 2)
     }
 }

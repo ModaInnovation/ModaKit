@@ -391,7 +391,7 @@ struct ModaUpdateConfigurationValidatorTests {
 
     @Test("ModaUpdateView supports optional links for private repos and preserves non-optional call sites")
     @MainActor
-    func modaUpdateViewOptionalLinks() {
+    func modaUpdateViewOptionalLinks() async throws {
         let center = UpdateCenter(bundle: .main)
         let repoURL = URL(string: "https://github.com/ModaInnovation/example")!
         let releasesURL = URL(string: "https://github.com/ModaInnovation/example/releases")!
@@ -417,6 +417,10 @@ struct ModaUpdateConfigurationValidatorTests {
             descriptionHTML: "<ul><li>Private update notes</li></ul>"
         ) { _ in }
         #expect(pendingCenter.hasPendingUpdate)
+        let summaryDeadline = Date().addingTimeInterval(2.0)
+        while pendingCenter.releaseNotesSummary?.isEmpty != false, Date() < summaryDeadline {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
         #expect(pendingCenter.releaseNotesSummary?.isEmpty == false)
         let pendingPrivateView = ModaUpdateView(
             productSuffix: "hub",

@@ -52,6 +52,8 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
     internal static let pendingUpdateRelaunchTimestampKey = "ModaKit.UpdateCenter.pendingRelaunchTimestamp"
     internal static let pendingUpdateRelaunchVersionKey = "ModaKit.UpdateCenter.pendingRelaunchVersion"
     public static let defaultUpdateRelaunchTTL: TimeInterval = 120
+    internal static let progressPublishMinimumInterval: TimeInterval = 0.075
+    internal static let progressPublishMinimumDelta: Double = 0.01
 
     private final class NotificationObserverBox {
         let notificationCenter: NotificationCenter
@@ -79,6 +81,9 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
     private var retryTerminationHandler: (() -> Void)?
     private var expected: UInt64 = 0
     private var received: UInt64 = 0
+    private var lastPublishedProgress: Double?
+    private var lastProgressPublishAt: Date?
+    private var releaseNotesSummaryGeneration = 0
     private var pendingVersion: String?
     private var hasCheckedPendingRelaunch = false
     internal private(set) var isRelaunchPending = false
@@ -119,6 +124,8 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
     @Published public private(set) var releaseNotesSummary: String?
     @Published public private(set) var didRelaunchAfterUpdate = false
     public private(set) var relaunchedFromVersion: String?
+
+    internal var progressClock: () -> Date = Date.init
 
     public var version: String {
         bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
@@ -504,8 +511,7 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
         autoInstallAfterManualClick = false
         guard !isInformationOnly else {
             pendingVersion = nil
-            releaseNotesHTML = nil
-            releaseNotesSummary = nil
+            clearReleaseNotes()
             let message = ModaUpdateLocalization.localized("请前往 GitHub 发布页查看此版本。", in: locale)
             phase = .failed(message)
             onEvent?(.error(message))
@@ -517,8 +523,7 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
         if let descriptionHTML, !descriptionHTML.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             applyReleaseNotes(rawHTML: descriptionHTML)
         } else {
-            releaseNotesHTML = nil
-            releaseNotesSummary = nil
+            clearReleaseNotes()
         }
         if isReadyToInstall {
             phase = .ready
@@ -551,7 +556,7 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
             applyReleaseNotes(rawHTML: rawText)
         } else {
             releaseNotesHTML = nil
-            releaseNotesSummary = Self.summarizeReleaseNotes(plainText: rawText)
+            scheduleReleaseNotesSummary(html: nil, plainText: rawText)
         }
     }
 
@@ -566,8 +571,7 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
         isRelaunchPending = false
         autoInstallAfterManualClick = false
         pendingVersion = nil
-        releaseNotesHTML = nil
-        releaseNotesSummary = nil
+        clearReleaseNotes()
         let info = (error as NSError).userInfo
         let code = info[SPUNoUpdateFoundReasonKey] as? Int32
         switch code.flatMap(SPUNoUpdateFoundReason.init(rawValue:)) {
@@ -600,7 +604,7 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
         self.cancellation = cancellation
         expected = 0
         received = 0
-        progress = nil
+        resetPublishedProgress()
         phase = .downloading
         onEvent?(.downloadStarted)
     }
@@ -612,23 +616,23 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
     public func showDownloadDidReceiveData(ofLength length: UInt64) {
         received += length
         if expected > 0 {
-            progress = min(1, Double(received) / Double(expected))
+            publishProgress(min(1, Double(received) / Double(expected)))
         }
     }
 
     public func showDownloadDidStartExtractingUpdate() {
         cancellation = nil
-        progress = nil
+        resetPublishedProgress()
         phase = .extracting
         onEvent?(.extracting)
     }
 
     public func showExtractionReceivedProgress(_ progress: Double) {
-        self.progress = progress
+        publishProgress(progress)
     }
 
     public func showReady(toInstallAndRelaunch reply: @escaping (SPUUserUpdateChoice) -> Void) {
-        progress = nil
+        resetPublishedProgress()
         choice = reply
         phase = .ready
         onEvent?(.readyToInstall)
@@ -657,8 +661,7 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
         canRetryTermination = false
         isRelaunchPending = false
         pendingVersion = nil
-        releaseNotesHTML = nil
-        releaseNotesSummary = nil
+        clearReleaseNotes()
         phase = .installed
         onEvent?(.installed)
         acknowledgement()
@@ -672,7 +675,7 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
         cancellation = nil
         retryTerminationHandler = nil
         canRetryTermination = false
-        progress = nil
+        resetPublishedProgress()
         blocker = nil
         autoInstallAfterManualClick = false
         clearPendingRelaunchState()
@@ -685,8 +688,7 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
             }
             releaseOperationLease()
             pendingVersion = nil
-            releaseNotesHTML = nil
-            releaseNotesSummary = nil
+            clearReleaseNotes()
             phase = .idle
         case .current, .failed, .installed:
             releaseOperationLease()
@@ -694,8 +696,7 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
         default:
             releaseOperationLease()
             pendingVersion = nil
-            releaseNotesHTML = nil
-            releaseNotesSummary = nil
+            clearReleaseNotes()
             phase = .idle
         }
     }
@@ -709,11 +710,92 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
 
     internal func applyReleaseNotes(rawHTML: String?) {
         releaseNotesHTML = rawHTML
-        releaseNotesSummary = Self.summarizeReleaseNotes(html: rawHTML)
+        scheduleReleaseNotesSummary(html: rawHTML, plainText: nil)
+    }
+
+    private func clearReleaseNotes() {
+        releaseNotesHTML = nil
+        scheduleReleaseNotesSummary(html: nil, plainText: nil)
+    }
+
+    private func scheduleReleaseNotesSummary(html: String?, plainText: String?) {
+        releaseNotesSummaryGeneration += 1
+        let generation = releaseNotesSummaryGeneration
+        let trimmedHTML = html?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let trimmedPlain = plainText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !trimmedHTML.isEmpty || !trimmedPlain.isEmpty else {
+            releaseNotesSummary = nil
+            return
+        }
+        releaseNotesSummary = nil
+        Task.detached(priority: .utility) {
+            let summary: String?
+            if !trimmedHTML.isEmpty {
+                summary = UpdateReleaseNotesSummarizer.summarize(html: html)
+            } else {
+                summary = UpdateReleaseNotesSummarizer.summarize(plainText: plainText)
+            }
+            await MainActor.run { [weak self] in
+                guard let self, self.releaseNotesSummaryGeneration == generation else { return }
+                self.releaseNotesSummary = summary
+            }
+        }
+    }
+
+    private func resetPublishedProgress() {
+        progress = nil
+        lastPublishedProgress = nil
+        lastProgressPublishAt = nil
+    }
+
+    private func publishProgress(_ value: Double) {
+        let clamped = min(1, max(0, value))
+        let now = progressClock()
+        let isInitial = lastPublishedProgress == nil
+        let isBoundary = clamped <= 0 || clamped >= 1
+        if !isInitial && !isBoundary, let lastPublishedProgress {
+            let delta = abs(clamped - lastPublishedProgress)
+            let elapsed = lastProgressPublishAt.map { now.timeIntervalSince($0) } ?? .infinity
+            if delta < Self.progressPublishMinimumDelta && elapsed < Self.progressPublishMinimumInterval {
+                return
+            }
+        }
+        if progress != clamped {
+            progress = clamped
+        }
+        lastPublishedProgress = clamped
+        lastProgressPublishAt = now
     }
 
     // MARK: - Release Notes Sanitization & Summary
 
+    public static func summarizeReleaseNotes(
+        html: String?,
+        maxLines: Int = 6,
+        maxCharacters: Int = 420
+    ) -> String? {
+        UpdateReleaseNotesSummarizer.summarize(html: html, maxLines: maxLines, maxCharacters: maxCharacters)
+    }
+
+    public static func summarizeReleaseNotes(
+        plainText: String?,
+        maxLines: Int = 6,
+        maxCharacters: Int = 420
+    ) -> String? {
+        UpdateReleaseNotesSummarizer.summarize(plainText: plainText, maxLines: maxLines, maxCharacters: maxCharacters)
+    }
+
+    private static func stringEncoding(fromIANAName name: String?) -> String.Encoding? {
+        guard let name, !name.isEmpty else { return nil }
+        let cfEncoding = CFStringConvertIANACharSetNameToEncoding(name as CFString)
+        guard cfEncoding != kCFStringEncodingInvalidId else { return nil }
+        let rawEncoding = CFStringConvertEncodingToNSStringEncoding(cfEncoding)
+        return String.Encoding(rawValue: rawEncoding)
+    }
+}
+
+/// HTML/plain-text release-notes summarizer that can run off the main actor.
+enum UpdateReleaseNotesSummarizer {
     private static let htmlCommentRegex = try! NSRegularExpression(
         pattern: #"<!--[\s\S]*?-->"#,
         options: []
@@ -743,7 +825,7 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
         options: []
     )
 
-    public static func summarizeReleaseNotes(
+    static func summarize(
         html: String?,
         maxLines: Int = 6,
         maxCharacters: Int = 420
@@ -776,10 +858,10 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
             withTemplate: ""
         )
         text = decodeHTMLEntities(text)
-        return summarizeReleaseNotes(plainText: text, maxLines: maxLines, maxCharacters: maxCharacters)
+        return summarize(plainText: text, maxLines: maxLines, maxCharacters: maxCharacters)
     }
 
-    public static func summarizeReleaseNotes(
+    static func summarize(
         plainText: String?,
         maxLines: Int = 6,
         maxCharacters: Int = 420
@@ -849,13 +931,5 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
 
         // Decode &amp; last so double-escaped entities like &amp;lt;tag&amp;gt; are never decoded twice.
         return result.replacingOccurrences(of: "&amp;", with: "&")
-    }
-
-    private static func stringEncoding(fromIANAName name: String?) -> String.Encoding? {
-        guard let name, !name.isEmpty else { return nil }
-        let cfEncoding = CFStringConvertIANACharSetNameToEncoding(name as CFString)
-        guard cfEncoding != kCFStringEncodingInvalidId else { return nil }
-        let rawEncoding = CFStringConvertEncodingToNSStringEncoding(cfEncoding)
-        return String.Encoding(rawValue: rawEncoding)
     }
 }

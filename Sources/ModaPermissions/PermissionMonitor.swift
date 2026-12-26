@@ -17,9 +17,31 @@ public enum ModaPermissionKind: String, CaseIterable, Hashable, Sendable, Identi
 
     public static let notificationsSettingsURL = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension")!
     public static let fullDiskAccessSettingsURL = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")!
+    internal static let notificationRefreshMinimumInterval: TimeInterval = 1.0
     private static let notificationCache = OSAllocatedUnfairLock<(status: ModaPermissionStatus, auth: UNAuthorizationStatus?)>(initialState: (.unknown, nil))
     private static let notificationObservers = OSAllocatedUnfairLock<[UUID: @MainActor () -> Void]>(initialState: [:])
-    private static var isBundledApp: Bool { Bundle.main.bundleURL.pathExtension == "app" && Bundle.main.bundleIdentifier != nil }
+    private static let notificationRefreshState = OSAllocatedUnfairLock<NotificationRefreshState>(initialState: NotificationRefreshState())
+    private static let notificationTestingOverrides = OSAllocatedUnfairLock<NotificationTestingOverrides>(initialState: NotificationTestingOverrides())
+    private static var isBundledApp: Bool {
+        if notificationTestingOverrides.withLock({ $0.treatAsBundledApp }) { return true }
+        return Bundle.main.bundleURL.pathExtension == "app" && Bundle.main.bundleIdentifier != nil
+    }
+
+    private struct NotificationRefreshState {
+        var inFlight = false
+        var lastStartedAt: Date?
+        var requestCount = 0
+    }
+
+    private struct NotificationTestingOverrides {
+        var treatAsBundledApp = false
+        var fetcher: (@escaping @Sendable (UNAuthorizationStatus) -> Void) -> Void = { completion in
+            UNUserNotificationCenter.current().getNotificationSettings { settings in
+                completion(settings.authorizationStatus)
+            }
+        }
+        var minimumInterval: TimeInterval = ModaPermissionKind.notificationRefreshMinimumInterval
+    }
 
     public var id: Self { self }
 
@@ -168,6 +190,26 @@ public enum ModaPermissionKind: String, CaseIterable, Hashable, Sendable, Identi
 
     internal static func resetNotificationCacheForTesting() {
         notificationCache.withLock { $0 = (.unknown, nil) }
+        notificationRefreshState.withLock { $0 = NotificationRefreshState() }
+        notificationTestingOverrides.withLock { $0 = NotificationTestingOverrides() }
+    }
+
+    internal static func setTreatAsBundledAppForTesting(_ enabled: Bool) {
+        notificationTestingOverrides.withLock { $0.treatAsBundledApp = enabled }
+    }
+
+    internal static func setNotificationSettingsFetcherForTesting(
+        _ fetcher: @escaping (@escaping @Sendable (UNAuthorizationStatus) -> Void) -> Void
+    ) {
+        notificationTestingOverrides.withLock { $0.fetcher = fetcher }
+    }
+
+    internal static func setNotificationRefreshMinimumIntervalForTesting(_ interval: TimeInterval) {
+        notificationTestingOverrides.withLock { $0.minimumInterval = max(0, interval) }
+    }
+
+    internal static func notificationRefreshRequestCountForTesting() -> Int {
+        notificationRefreshState.withLock { $0.requestCount }
     }
 
     private static func mapNotificationStatus(_ auth: UNAuthorizationStatus) -> ModaPermissionStatus {
@@ -199,9 +241,24 @@ public enum ModaPermissionKind: String, CaseIterable, Hashable, Sendable, Identi
     }
 
     private static func refreshNotificationStatusAsync() {
-        UNUserNotificationCenter.current().getNotificationSettings { settings in
-            let auth = settings.authorizationStatus
+        let shouldStart = notificationRefreshState.withLock { state -> Bool in
+            if state.inFlight { return false }
+            let minimumInterval = notificationTestingOverrides.withLock { $0.minimumInterval }
+            if let lastStartedAt = state.lastStartedAt,
+               Date().timeIntervalSince(lastStartedAt) < minimumInterval {
+                return false
+            }
+            state.inFlight = true
+            state.lastStartedAt = Date()
+            state.requestCount += 1
+            return true
+        }
+        guard shouldStart else { return }
+
+        let fetcher = notificationTestingOverrides.withLock { $0.fetcher }
+        fetcher { auth in
             updateNotificationCache(status: mapNotificationStatus(auth), auth: auth)
+            notificationRefreshState.withLock { $0.inFlight = false }
         }
     }
 
@@ -267,10 +324,19 @@ public enum ModaPermissionStatus: Equatable, Hashable, Sendable {
     }
 }
 
+private final class PermissionCheckerBox: @unchecked Sendable {
+    let checker: (ModaPermissionKind) -> ModaPermissionStatus
+
+    init(_ checker: @escaping (ModaPermissionKind) -> ModaPermissionStatus) {
+        self.checker = checker
+    }
+}
+
 private final class PermissionPollingResources {
     let notificationCenter: NotificationCenter
     let workspaceNotificationCenter: NotificationCenter
     var pollingTask: Task<Void, Never>?
+    var lifecycleTask: Task<Void, Never>?
     var activeObserver: NSObjectProtocol?
     var wakeObserver: NSObjectProtocol?
     var notificationObserverID: UUID?
@@ -288,8 +354,14 @@ private final class PermissionPollingResources {
         pollingTask = nil
     }
 
+    func stopLifecycleTask() {
+        lifecycleTask?.cancel()
+        lifecycleTask = nil
+    }
+
     func tearDownAll() {
         stopPollingTask()
+        stopLifecycleTask()
         if let activeObserver {
             notificationCenter.removeObserver(activeObserver)
             self.activeObserver = nil
@@ -323,6 +395,7 @@ public final class PermissionMonitor {
     @ObservationIgnored public var onStatusChanged: ((ModaPermissionKind, ModaPermissionStatus, ModaPermissionStatus) -> Void)?
 
     @ObservationIgnored private let checker: (ModaPermissionKind) -> ModaPermissionStatus
+    @ObservationIgnored private let checkerBox: PermissionCheckerBox
     @ObservationIgnored private let requester: (ModaPermissionKind) -> Bool
     @ObservationIgnored private let settingsOpener: (ModaPermissionKind) -> Bool
     @ObservationIgnored private let appActivator: () -> Void
@@ -331,7 +404,19 @@ public final class PermissionMonitor {
 
     @ObservationIgnored private var initialUngrantedKinds: Set<ModaPermissionKind> = []
     @ObservationIgnored private var pollingDeadlines: [ModaPermissionKind: Date] = [:]
-    @ObservationIgnored private var pollingInterval: TimeInterval = 0.8
+    @ObservationIgnored private var pollingInterval: TimeInterval = 1.5
+    @ObservationIgnored private var pollProbeInFlight = false
+    @ObservationIgnored private var pollProbeGeneration = 0
+    @ObservationIgnored private var lifecycleRecheckInFlight = false
+    @ObservationIgnored private var lifecycleRecheckPending = false
+    @ObservationIgnored private var lastLifecycleRecheckAt: Date?
+    @ObservationIgnored private var lifecycleRecheckGeneration = 0
+
+    internal static let lifecycleRecheckMinimumInterval: TimeInterval = 1.0
+    private static let probeQueue = DispatchQueue(
+        label: "com.modainnovation.ModaPermissions.PermissionMonitor.probe",
+        qos: .utility
+    )
 
     public var isPolling: Bool {
         !pollingKinds.isEmpty
@@ -361,7 +446,9 @@ public final class PermissionMonitor {
         self.kinds = uniqueKinds
         self.activateAppOnGrant = activateAppOnGrant
         self.screenCaptureRequiresRelaunch = screenCaptureRequiresRelaunch
-        self.checker = checker ?? { $0.currentStatus() }
+        let resolvedChecker = checker ?? { $0.currentStatus() }
+        self.checker = resolvedChecker
+        self.checkerBox = PermissionCheckerBox(resolvedChecker)
         self.requester = requester ?? { $0.requestAccess() }
         self.settingsOpener = settingsOpener ?? { $0.openSettings() }
         self.appActivator = appActivator ?? { NSApp?.activate(ignoringOtherApps: true) }
@@ -404,9 +491,13 @@ public final class PermissionMonitor {
 
     @discardableResult
     public func refresh(_ kind: ModaPermissionKind) -> ModaPermissionStatus {
+        applyRefresh(kind, raw: checker(kind))
+    }
+
+    @discardableResult
+    private func applyRefresh(_ kind: ModaPermissionKind, raw: ModaPermissionStatus) -> ModaPermissionStatus {
         ensureTracked(kind)
         let previous = statuses[kind] ?? .unknown
-        let raw = checker(kind)
         let resolved = resolveStatus(raw, for: kind, previous: previous)
 
         // While actively polling, stay in `.waitingForGrant` until granted, needsRelaunch, or timeout.
@@ -449,7 +540,7 @@ public final class PermissionMonitor {
     public func request(
         _ kind: ModaPermissionKind,
         startPolling shouldPoll: Bool = true,
-        interval: TimeInterval = 0.8,
+        interval: TimeInterval = 1.5,
         timeout: TimeInterval = 90
     ) -> ModaPermissionStatus {
         ensureTracked(kind)
@@ -478,7 +569,7 @@ public final class PermissionMonitor {
     public func openSettings(
         _ kind: ModaPermissionKind,
         startPolling shouldPoll: Bool = true,
-        interval: TimeInterval = 0.8,
+        interval: TimeInterval = 1.5,
         timeout: TimeInterval = 90
     ) -> Bool {
         ensureTracked(kind)
@@ -492,7 +583,7 @@ public final class PermissionMonitor {
 
     public func startPolling(
         for kind: ModaPermissionKind,
-        interval: TimeInterval = 0.8,
+        interval: TimeInterval = 1.5,
         timeout: TimeInterval = 90
     ) {
         ensureTracked(kind)
@@ -689,22 +780,71 @@ public final class PermissionMonitor {
     private func installLifecycleObservers() {
         installActiveObserverIfNeeded()
         guard resources.wakeObserver == nil else { return }
-        resources.wakeObserver = resources.workspaceNotificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.handleLifecycleRecheck() } }
+        resources.wakeObserver = resources.workspaceNotificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.handleWakeRecheck() } }
     }
 
     private func installActiveObserverIfNeeded() {
         guard resources.activeObserver == nil else { return }
-        resources.activeObserver = resources.notificationCenter.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.handleLifecycleRecheck() } }
+        resources.activeObserver = resources.notificationCenter.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.handleActivationRecheck() } }
     }
 
-    private func handleLifecycleRecheck() {
+    private func handleActivationRecheck() {
+        scheduleLifecycleRecheck(force: !pollingKinds.isEmpty)
+    }
+
+    private func handleWakeRecheck() {
+        scheduleLifecycleRecheck(force: true)
+    }
+
+    private func scheduleLifecycleRecheck(force: Bool) {
+        if lifecycleRecheckInFlight {
+            lifecycleRecheckPending = true
+            return
+        }
+        if !force,
+           pollingKinds.isEmpty,
+           let lastLifecycleRecheckAt,
+           Date().timeIntervalSince(lastLifecycleRecheckAt) < Self.lifecycleRecheckMinimumInterval {
+            return
+        }
+        startLifecycleRecheck()
+    }
+
+    private func startLifecycleRecheck() {
+        lifecycleRecheckInFlight = true
+        lifecycleRecheckPending = false
+        lastLifecycleRecheckAt = Date()
+        lifecycleRecheckGeneration += 1
+        let generation = lifecycleRecheckGeneration
+        let kindsToProbe = kinds
+        resources.lifecycleTask = Task { [weak self] in
+            guard let self else { return }
+            let probed = await self.probeStatusesOffMain(kindsToProbe)
+            guard self.lifecycleRecheckGeneration == generation else { return }
+            self.applyLifecycleProbeResults(probed)
+            self.lifecycleRecheckInFlight = false
+            if self.lifecycleRecheckPending {
+                self.scheduleLifecycleRecheck(force: !self.pollingKinds.isEmpty)
+            }
+        }
+    }
+
+    private func applyLifecycleProbeResults(_ probed: [ModaPermissionKind: ModaPermissionStatus]) {
         let polled = pollingKinds
-        if !polled.isEmpty { pollTick() }
-        for kind in kinds where !polled.contains(kind) { _ = refresh(kind) }
+        if !polled.isEmpty {
+            applyPollResults(probed, now: Date(), kinds: Array(polled))
+        }
+        for kind in kinds where !polled.contains(kind) {
+            if let raw = probed[kind] {
+                _ = applyRefresh(kind, raw: raw)
+            }
+        }
     }
 
     private func restartPollingLoop() {
         resources.pollingTask?.cancel()
+        pollProbeGeneration += 1
+        pollProbeInFlight = false
         let sleepNanos = UInt64(max(0.02, pollingInterval) * 1_000_000_000)
         resources.pollingTask = Task { [weak self] in
             while !Task.isCancelled {
@@ -714,7 +854,7 @@ public final class PermissionMonitor {
                     break
                 }
                 guard let self, !Task.isCancelled else { break }
-                self.pollTick()
+                await self.pollTick()
                 if self.pollingKinds.isEmpty {
                     break
                 }
@@ -722,13 +862,35 @@ public final class PermissionMonitor {
         }
     }
 
-    internal func pollTick(now: Date = Date()) {
+    internal func pollTick(now: Date = Date()) async {
         guard !pollingKinds.isEmpty else {
             tearDownPollingResources()
             return
         }
-        for kind in Array(pollingKinds) {
-            let status = refresh(kind)
+        if pollProbeInFlight {
+            return
+        }
+        pollProbeInFlight = true
+        let generation = pollProbeGeneration
+        let kindsToProbe = Array(pollingKinds)
+        let probed = await probeStatusesOffMain(kindsToProbe)
+        guard pollProbeGeneration == generation else { return }
+        pollProbeInFlight = false
+        applyPollResults(probed, now: now, kinds: kindsToProbe)
+    }
+
+    private func applyPollResults(
+        _ probed: [ModaPermissionKind: ModaPermissionStatus],
+        now: Date,
+        kinds: [ModaPermissionKind]
+    ) {
+        guard !pollingKinds.isEmpty else {
+            tearDownPollingResources()
+            return
+        }
+        for kind in kinds where pollingKinds.contains(kind) {
+            guard let raw = probed[kind] else { continue }
+            let status = applyRefresh(kind, raw: raw)
             if status == .granted || status == .needsRelaunch {
                 continue
             }
@@ -738,7 +900,25 @@ public final class PermissionMonitor {
         }
     }
 
+    private func probeStatusesOffMain(
+        _ kinds: [ModaPermissionKind]
+    ) async -> [ModaPermissionKind: ModaPermissionStatus] {
+        let box = checkerBox
+        return await withCheckedContinuation { continuation in
+            Self.probeQueue.async {
+                var results: [ModaPermissionKind: ModaPermissionStatus] = [:]
+                results.reserveCapacity(kinds.count)
+                for kind in kinds {
+                    results[kind] = box.checker(kind)
+                }
+                continuation.resume(returning: results)
+            }
+        }
+    }
+
     private func tearDownPollingResources() {
         resources.stopPollingTask()
+        pollProbeGeneration += 1
+        pollProbeInFlight = false
     }
 }

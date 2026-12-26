@@ -246,6 +246,52 @@ struct ModaAppCoreTests {
         #expect(!AppLaunch.hasPendingRelaunch(defaults: defaults))
     }
 
+    @Test("claimInstanceAsync waits out lock contention without blocking the main actor")
+    @MainActor
+    func claimInstanceAsyncDoesNotBlockMainActorDuringContention() async throws {
+        let bundleID = "com.modainnovation.test.asyncclaim.\(UUID().uuidString)"
+        let caches = try #require(FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first)
+        let lockDirectory = caches.appendingPathComponent(bundleID, isDirectory: true)
+        let lockURL = lockDirectory.appendingPathComponent("instance.lock")
+        try FileManager.default.createDirectory(at: lockDirectory, withIntermediateDirectories: true)
+        defer {
+            AppLaunch.releaseAllLocks()
+            try? FileManager.default.removeItem(at: lockDirectory)
+        }
+
+        let suite = "ModaLaunchAsyncClaim.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let holderFD = try #require(AppLaunch.interactive.acquireLock(at: lockURL) {})
+        AppLaunch.markPendingRelaunch(defaults: defaults)
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.15) {
+            AppLaunch.releaseLock(holderFD)
+        }
+
+        var mainTicks = 0
+        let ticker = Task { @MainActor in
+            for _ in 0..<6 {
+                try? await Task.sleep(nanoseconds: 20_000_000)
+                mainTicks += 1
+            }
+        }
+        let started = ContinuousClock.now
+        let claimed = await AppLaunch.interactive.claimInstanceAsync(
+            bundleIdentifier: bundleID,
+            defaults: defaults,
+            retryTimeout: 1.0,
+            retryInterval: 0.02
+        )
+        let elapsed = started.duration(to: .now)
+        await ticker.value
+
+        #expect(claimed)
+        #expect(mainTicks >= 3, "Main actor stalled while claimInstanceAsync waited on the lock")
+        #expect(elapsed < .seconds(1))
+        #expect(!AppLaunch.hasPendingRelaunch(defaults: defaults))
+    }
+
     @Test("LoginItemController updates status and records registration errors")
     @MainActor
     func loginItemControllerLifecycle() {

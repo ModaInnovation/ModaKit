@@ -210,7 +210,7 @@ public enum DiagnosticBundleExporter {
     ) throws {
         let resolvedHome = homeDirectory ?? center.homeDirectory
         let resolvedEnv = environment ?? DiagnosticEnvironment.current(homeDirectory: resolvedHome)
-        let logs = center.recentLogs(maxBytes: maxLogBytes)
+        let logs = center.recentLogsSynchronously(maxBytes: maxLogBytes)
         let sections = extraSectionsProvider?() ?? []
         let attachments = extraAttachmentsProvider?() ?? []
         try exportArchive(

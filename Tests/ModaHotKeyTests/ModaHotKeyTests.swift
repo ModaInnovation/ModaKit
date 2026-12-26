@@ -3,6 +3,7 @@ import Carbon.HIToolbox
 import Foundation
 import ModaAppCore
 import ModaDesign
+import os
 import Testing
 @testable import ModaHotKey
 
@@ -733,10 +734,11 @@ struct ModaHotKeyTests {
     @Test("Multiple CarbonHotKeyBackends share one dispatcher without swallowing sibling or external keys")
     @MainActor
     func multiCenterCarbonDispatcherDoesNotSwallowKeys() throws {
-        var installCount = 0, removeCount = 0
+        let installCount = OSAllocatedUnfairLock(initialState: 0)
+        let removeCount = OSAllocatedUnfairLock(initialState: 0)
         let dispatcher = CarbonHotKeyDispatcher(
-            installEventHandler: { _ in installCount += 1; return (noErr, nil) },
-            removeEventHandler: { _ in removeCount += 1 }
+            installEventHandler: { _ in installCount.withLock { $0 += 1 }; return (noErr, nil) },
+            removeEventHandler: { _ in removeCount.withLock { $0 += 1 } }
         )
         let backendA = CarbonHotKeyBackend(signature: 0x4D44_4B59, dispatcher: dispatcher, registerHotKey: { _, _, _ in (noErr, nil) }, unregisterHotKey: { _ in })
         let backendB = CarbonHotKeyBackend(signature: 0x4D44_4B59, dispatcher: dispatcher, registerHotKey: { _, _, _ in (noErr, nil) }, unregisterHotKey: { _ in })
@@ -753,7 +755,7 @@ struct ModaHotKeyTests {
 
         let carbonIDA = try #require(backendA.registeredCarbonID(for: comboA.id))
         let carbonIDB = try #require(backendB.registeredCarbonID(for: comboB.id))
-        #expect(installCount == 1 && dispatcher.registeredBackendCount == 2 && carbonIDA != carbonIDB)
+        #expect(installCount.withLock { $0 } == 1 && dispatcher.registeredBackendCount == 2 && carbonIDA != carbonIDB)
         #expect(dispatcher.dispatch(signature: 0x4D44_4B59, id: carbonIDA) == noErr)
         #expect(dispatcher.dispatch(signature: 0x4D44_4B59, id: carbonIDB) == noErr)
         #expect(firedA == [.capture] && firedB == [.pause])
@@ -761,10 +763,10 @@ struct ModaHotKeyTests {
         #expect(dispatcher.dispatch(signature: 0x4F54_4852, id: carbonIDA) == OSStatus(eventNotHandledErr))
 
         centerB.unregisterAll()
-        #expect(removeCount == 0 && dispatcher.hasInstalledHandler)
+        #expect(removeCount.withLock { $0 } == 0 && dispatcher.hasInstalledHandler)
         #expect(dispatcher.dispatch(signature: 0x4D44_4B59, id: carbonIDA) == noErr && firedA == [.capture, .capture])
         centerA.unregisterAll()
-        #expect(removeCount == 1 && !dispatcher.hasInstalledHandler)
+        #expect(removeCount.withLock { $0 } == 1 && !dispatcher.hasInstalledHandler)
     }
 
     @Test("KeyCombo.translatedKeyName guards UInt16 range and returns valid key caps")
@@ -782,10 +784,11 @@ struct ModaHotKeyTests {
     @Test("CarbonHotKeyBackend deinit cleans up hotkeys and handler, and HotKeyCenter keeps trailing closure")
     @MainActor
     func carbonBackendDeinitAndTrailingClosure() {
-        var removeCount = 0, unregisterCount = 0
+        let removeCount = OSAllocatedUnfairLock(initialState: 0)
+        var unregisterCount = 0
         let dispatcher = CarbonHotKeyDispatcher(
             installEventHandler: { _ in (noErr, nil) },
-            removeEventHandler: { _ in removeCount += 1 }
+            removeEventHandler: { _ in removeCount.withLock { $0 += 1 } }
         )
         weak var weakBackend: CarbonHotKeyBackend?
         do {
@@ -800,7 +803,7 @@ struct ModaHotKeyTests {
             _ = backend.register(SampleAction.capture.defaultCombo!)
             #expect(dispatcher.registeredBackendCount == 1 && dispatcher.hasInstalledHandler)
         }
-        #expect(weakBackend == nil && unregisterCount == 1 && removeCount == 1)
+        #expect(weakBackend == nil && unregisterCount == 1 && removeCount.withLock { $0 } == 1)
         #expect(dispatcher.registeredBackendCount == 0 && !dispatcher.hasInstalledHandler)
 
         let suite = "ModaHotKeyTests.trailing.\(UUID().uuidString)"
@@ -819,11 +822,11 @@ struct ModaHotKeyTests {
         defer { defaults.removePersistentDomain(forName: suiteName) }
         let backend = MockHotKeyBackend(), wsNC = NotificationCenter(), inputNC = NotificationCenter()
         let combo = SampleAction.capture.defaultCombo!
-        var layoutLabel = "A"
+        let layoutLabel = OSAllocatedUnfairLock(initialState: "A")
         let center = HotKeyCenter<SampleAction>(
             defaults: defaults, defaultBindings: [.capture: combo], backend: backend,
             workspaceNotificationCenter: wsNC, inputSourceNotificationCenter: inputNC,
-            keyNameTranslator: { Int($0) == kVK_ANSI_A ? layoutLabel : nil }
+            keyNameTranslator: { Int($0) == kVK_ANSI_A ? layoutLabel.withLock { $0 } : nil }
         )
         center.start(); defer { center.unregisterAll() }
         #expect(backend.registerCalls.count == 1 && backend.unregisterCalls.isEmpty)
@@ -831,7 +834,7 @@ struct ModaHotKeyTests {
         wsNC.post(name: NSWorkspace.didWakeNotification, object: nil)
         #expect(backend.unregisterCalls.count == 1 && backend.registerCalls.count == 2)
 
-        layoutLabel = "Q"
+        layoutLabel.withLock { $0 = "Q" }
         inputNC.post(name: Notification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String), object: nil)
         #expect(center.bindings[.capture]?.name == "Q" && backend.unregisterCalls.count == 2 && backend.registerCalls.count == 3)
 

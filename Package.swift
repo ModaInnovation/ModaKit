@@ -13,6 +13,12 @@ if let archive = ProcessInfo.processInfo.environment["MODA_SPARKLE_ARCHIVE"], !a
     )
 }
 
+/// Complete concurrency checking while remaining in Swift 5 language mode so the
+/// seven downstream Moda apps keep their current source-compatible call sites.
+let strictConcurrency: [SwiftSetting] = [
+    .enableUpcomingFeature("StrictConcurrency"),
+]
+
 let package = Package(
     name: "ModaKit",
     defaultLocalization: "en",
@@ -33,61 +39,75 @@ let package = Package(
             dependencies: ["ModaAppCore"],
             resources: [
                 .process("Resources"),
-            ]
+            ],
+            swiftSettings: strictConcurrency
         ),
         .target(
-            name: "ModaAppCore"
+            name: "ModaAppCore",
+            swiftSettings: strictConcurrency
         ),
         .target(
             name: "ModaUpdate",
-            dependencies: ["ModaDesign", "ModaAppCore", "Sparkle"]
+            dependencies: ["ModaDesign", "ModaAppCore", "Sparkle"],
+            swiftSettings: strictConcurrency
         ),
         .target(
             name: "ModaHotKey",
-            dependencies: ["ModaDesign", "ModaAppCore"]
+            dependencies: ["ModaDesign", "ModaAppCore"],
+            swiftSettings: strictConcurrency
         ),
         .target(
             name: "ModaPermissions",
-            dependencies: ["ModaDesign", "ModaAppCore"]
+            dependencies: ["ModaDesign", "ModaAppCore"],
+            swiftSettings: strictConcurrency
         ),
         .target(
             name: "ModaDiagnostics",
-            dependencies: ["ModaDesign", "ModaAppCore"]
+            dependencies: ["ModaDesign", "ModaAppCore"],
+            swiftSettings: strictConcurrency
         ),
         .target(
             name: "ModaHub",
-            dependencies: ["ModaAppCore"]
+            dependencies: ["ModaAppCore"],
+            swiftSettings: strictConcurrency
         ),
         .testTarget(
             name: "ModaDesignTests",
-            dependencies: ["ModaDesign", "ModaAppCore"]
+            dependencies: ["ModaDesign", "ModaAppCore"],
+            swiftSettings: strictConcurrency
         ),
         .testTarget(
             name: "ModaAppCoreTests",
-            dependencies: ["ModaAppCore"]
+            dependencies: ["ModaAppCore"],
+            swiftSettings: strictConcurrency
         ),
         .testTarget(
             name: "ModaUpdateTests",
-            dependencies: ["ModaUpdate", "ModaAppCore"]
+            dependencies: ["ModaUpdate", "ModaAppCore"],
+            swiftSettings: strictConcurrency
         ),
         .testTarget(
             name: "ModaHotKeyTests",
-            dependencies: ["ModaHotKey", "ModaAppCore", "ModaDesign"]
+            dependencies: ["ModaHotKey", "ModaAppCore", "ModaDesign"],
+            swiftSettings: strictConcurrency
         ),
         .testTarget(
             name: "ModaPermissionsTests",
-            dependencies: ["ModaPermissions", "ModaAppCore"]
+            dependencies: ["ModaPermissions", "ModaAppCore"],
+            swiftSettings: strictConcurrency
         ),
         .testTarget(
             name: "ModaDiagnosticsTests",
-            dependencies: ["ModaDiagnostics", "ModaAppCore", "ModaDesign", "ModaUpdate"]
+            dependencies: ["ModaDiagnostics", "ModaAppCore", "ModaDesign"],
+            swiftSettings: strictConcurrency
         ),
         .testTarget(
             name: "ModaHubTests",
             dependencies: ["ModaHub", "ModaAppCore"],
             resources: [
                 .process("Fixtures"),
-            ]
+            ],
+            swiftSettings: strictConcurrency
         ),
     ],
     swiftLanguageModes: [.v5]

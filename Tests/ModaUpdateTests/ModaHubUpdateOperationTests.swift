@@ -44,7 +44,9 @@ struct ModaHubUpdateOperationTests {
         // A dup stands in for the copy a child process holds between fork and exec.
         let descriptor = try #require((0..<getdtablesize()).first { fd in
             var path = [CChar](repeating: 0, count: Int(MAXPATHLEN))
-            return fcntl(fd, F_GETPATH, &path) == 0 && String(cString: path).hasSuffix(url.lastPathComponent)
+            guard fcntl(fd, F_GETPATH, &path) == 0 else { return false }
+            let decoded = String(decoding: path.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
+            return decoded.hasSuffix(url.lastPathComponent)
         })
         let shared = dup(descriptor)
         defer { close(shared) }

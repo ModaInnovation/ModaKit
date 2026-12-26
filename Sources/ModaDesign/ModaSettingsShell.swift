@@ -151,7 +151,7 @@ public final class ModaSettingsWindow: NSWindow {
         )
     }
 
-    deinit {
+    isolated deinit {
         for observer in observers {
             NotificationCenter.default.removeObserver(observer)
         }

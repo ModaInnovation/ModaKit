@@ -18,7 +18,11 @@ public enum ModaPermissionKind: String, CaseIterable, Hashable, Sendable, Identi
     public static let notificationsSettingsURL = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension")!
     public static let fullDiskAccessSettingsURL = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")!
     private static let notificationCache = OSAllocatedUnfairLock<(status: ModaPermissionStatus, auth: UNAuthorizationStatus?)>(initialState: (.unknown, nil))
-    private static let notificationObservers = OSAllocatedUnfairLock<[UUID: @MainActor () -> Void]>(initialState: [:])
+    private struct NotificationStatusObserver: @unchecked Sendable {
+        let handler: @MainActor () -> Void
+    }
+
+    private static let notificationObservers = OSAllocatedUnfairLock<[UUID: NotificationStatusObserver]>(initialState: [:])
     private static var isBundledApp: Bool { Bundle.main.bundleURL.pathExtension == "app" && Bundle.main.bundleIdentifier != nil }
 
     public var id: Self { self }
@@ -132,6 +136,7 @@ public enum ModaPermissionKind: String, CaseIterable, Hashable, Sendable, Identi
                 }
                 return false
             }
+            let openerBox = NotificationSettingsOpener(opener)
             UNUserNotificationCenter.current().getNotificationSettings { settings in
                 let auth = settings.authorizationStatus
                 let mapped = Self.mapNotificationStatus(auth)
@@ -140,8 +145,8 @@ public enum ModaPermissionKind: String, CaseIterable, Hashable, Sendable, Identi
                     switch auth {
                     case .authorized, .provisional, .ephemeral: break
                     case .notDetermined: Self.requestNotificationAuthorization()
-                    case .denied: _ = opener(Self.notificationsSettingsURL)
-                    @unknown default: _ = opener(Self.notificationsSettingsURL)
+                    case .denied: _ = openerBox.opener(Self.notificationsSettingsURL)
+                    @unknown default: _ = openerBox.opener(Self.notificationsSettingsURL)
                     }
                 }
             }
@@ -154,7 +159,8 @@ public enum ModaPermissionKind: String, CaseIterable, Hashable, Sendable, Identi
 
     internal static func addNotificationStatusObserver(_ handler: @escaping @MainActor () -> Void) -> UUID {
         let id = UUID()
-        notificationObservers.withLock { $0[id] = handler }
+        let observer = NotificationStatusObserver(handler: handler)
+        notificationObservers.withLock { $0[id] = observer }
         return id
     }
 
@@ -188,7 +194,7 @@ public enum ModaPermissionKind: String, CaseIterable, Hashable, Sendable, Identi
         let callbacks = notificationObservers.withLock { Array($0.values) }
         guard !callbacks.isEmpty else { return }
         Task { @MainActor in
-            for callback in callbacks { callback() }
+            for callback in callbacks { callback.handler() }
         }
     }
 
@@ -740,5 +746,13 @@ public final class PermissionMonitor {
 
     private func tearDownPollingResources() {
         resources.stopPollingTask()
+    }
+}
+
+private struct NotificationSettingsOpener: @unchecked Sendable {
+    let opener: @MainActor (URL) -> Bool
+
+    init(_ opener: @escaping @MainActor (URL) -> Bool) {
+        self.opener = opener
     }
 }

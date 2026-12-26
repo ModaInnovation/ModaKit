@@ -33,7 +33,7 @@ public final class WindowActivationCoordinator {
         }
     }
 
-    deinit {
+    isolated deinit {
         for entry in windows.values {
             NotificationCenter.default.removeObserver(entry.closeObserver)
         }

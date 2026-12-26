@@ -1,5 +1,5 @@
 import AppKit
-import ObjectiveC
+@preconcurrency import ObjectiveC
 
 private enum ModaMenuAssociatedKeys {
     static let target: StaticString = "ModaKit.ModaMenuClosureTarget"
@@ -26,10 +26,12 @@ public struct ModaMenuItemSpec {
     public let isEnabledProvider: (@MainActor () -> Bool)?
     public let submenu: ModaMenuSpec?, action: (@MainActor () -> Void)?
 
-    public static let separator = ModaMenuItemSpec(
-        title: "", keyEquivalent: "", modifiers: [], icon: nil,
-        isEnabled: false, isSeparator: true, isEnabledProvider: nil, submenu: nil, action: nil
-    )
+    public static var separator: ModaMenuItemSpec {
+        ModaMenuItemSpec(
+            title: "", keyEquivalent: "", modifiers: [], icon: nil,
+            isEnabled: false, isSeparator: true, isEnabledProvider: nil, submenu: nil, action: nil
+        )
+    }
     public static func item(
         _ title: String, keyEquivalent: String = "", modifiers: NSEvent.ModifierFlags = [.command],
         icon: NSImage? = nil, isEnabled: Bool = true,

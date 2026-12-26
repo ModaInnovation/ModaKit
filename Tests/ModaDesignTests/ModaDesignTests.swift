@@ -129,7 +129,7 @@ struct ModaDesignTests {
     }
 
     @MainActor
-    private final class MenuCaptureBox {
+    fileprivate final class MenuCaptureBox {
         var items: [(title: String, state: NSControl.StateValue, isEnabled: Bool)] = []
         var matched: (target: AnyObject, action: Selector, item: NSMenuItem)?
     }
@@ -145,19 +145,7 @@ struct ModaDesignTests {
         _ = NSApplication.shared
         let box = MenuCaptureBox()
 
-        @MainActor
-        func recordMenu(_ menu: NSMenu) {
-            menu.delegate?.menuNeedsUpdate?(menu)
-            box.items = menu.items
-                .filter { !$0.isSeparatorItem }
-                .map { ($0.title, $0.state, $0.isEnabled) }
-            if let selectTitle,
-               let item = menu.items.first(where: { $0.title == selectTitle }),
-               let target = item.target,
-               let action = item.action {
-                box.matched = (target, action, item)
-            }
-        }
+        let recorder = MenuCaptureRecorder(box: box, selectTitle: selectTitle)
 
         var cleanup: (() -> Void)?
         if let implClass: AnyClass = NSClassFromString("NSCocoaMenuImpl") {
@@ -173,7 +161,7 @@ struct ModaDesignTests {
                     AnyObject, NSMenu, CGPoint, CGFloat, NSView?, AnyObject?, NSFont?, CGRect, UInt64, AnyObject?
                 ) -> Void = { _, menu, _, _, _, _, _, _, _, _ in
                     MainActor.assumeIsolated {
-                        recordMenu(menu)
+                        recorder.record(menu)
                     }
                 }
                 let replacementIMP = imp_implementationWithBlock(block)
@@ -190,9 +178,10 @@ struct ModaDesignTests {
                 object: nil,
                 queue: .main
             ) { note in
+                let boxedNote = UncheckedNotificationNote(note)
                 MainActor.assumeIsolated {
-                    guard let menu = note.object as? NSMenu else { return }
-                    recordMenu(menu)
+                    guard let menu = boxedNote.note.object as? NSMenu else { return }
+                    recorder.record(menu)
                     if let escape = NSEvent.keyEvent(
                         with: .keyDown,
                         location: .zero,
@@ -317,6 +306,7 @@ struct ModaDesignTests {
     }
 
     @Test("Segmented picker arrow keys stop at both ends")
+    @MainActor
     func segmentedPickerNeighbor() {
         let options = ["a", "b", "c"]
         #expect(ModaSegmentedPicker<String>.neighbor(of: "a", in: options, delta: 1) == "b")
@@ -354,6 +344,7 @@ struct ModaDesignTests {
     }
 
     @Test("Sidebar selected text, accent text, and prominent buttons meet WCAG AA contrast in Light, Dark, and High Contrast")
+    @MainActor
     func wcagContrastForSidebarAndAccents() throws {
         let darkSidebarTypical: (r: CGFloat, g: CGFloat, b: CGFloat) = (0x30 / 255.0, 0x32 / 255.0, 0x3A / 255.0)
         let darkSidebarBright: (r: CGFloat, g: CGFloat, b: CGFloat) = (0x40 / 255.0, 0x43 / 255.0, 0x4E / 255.0)
@@ -937,6 +928,38 @@ struct ModaDesignTests {
                 let edge = Double(try #require(trailing) + 1) / scale
                 #expect(abs(edge - 500) < 2, "\(language) row \(row) ends at \(edge)")
             }
+        }
+    }
+}
+
+private struct UncheckedNotificationNote: @unchecked Sendable {
+    let note: Notification
+
+    init(_ note: Notification) {
+        self.note = note
+    }
+}
+
+@MainActor
+private final class MenuCaptureRecorder: @unchecked Sendable {
+    let box: ModaDesignTests.MenuCaptureBox
+    let selectTitle: String?
+
+    init(box: ModaDesignTests.MenuCaptureBox, selectTitle: String?) {
+        self.box = box
+        self.selectTitle = selectTitle
+    }
+
+    func record(_ menu: NSMenu) {
+        menu.delegate?.menuNeedsUpdate?(menu)
+        box.items = menu.items
+            .filter { !$0.isSeparatorItem }
+            .map { ($0.title, $0.state, $0.isEnabled) }
+        if let selectTitle,
+           let item = menu.items.first(where: { $0.title == selectTitle }),
+           let target = item.target,
+           let action = item.action {
+            box.matched = (target, action, item)
         }
     }
 }

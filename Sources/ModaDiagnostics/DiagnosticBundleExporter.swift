@@ -357,11 +357,12 @@ public enum DiagnosticBundleExporter {
         let attachments = extraAttachmentsProvider?() ?? []
 
         do {
+            let logs = await center.recentLogsAsync()
             let exportedURL = try await exportArchiveAsync(
-                center: center,
                 environment: resolvedEnv,
-                extraSectionsProvider: { sections },
-                extraAttachmentsProvider: { attachments },
+                logText: logs,
+                sections: sections,
+                attachments: attachments,
                 reportMarkdown: reportMarkdown,
                 to: url,
                 homeDirectory: resolvedHome

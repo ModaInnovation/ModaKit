@@ -105,7 +105,7 @@ public struct ModaSegmentedPicker<Value: Hashable>: View {
         return .handled
     }
 
-    static func neighbor(of value: Value, in options: [Value], delta: Int) -> Value? {
+    nonisolated static func neighbor(of value: Value, in options: [Value], delta: Int) -> Value? {
         guard let index = options.firstIndex(of: value), options.indices.contains(index + delta) else { return nil }
         return options[index + delta]
     }

@@ -272,7 +272,7 @@ public enum AppLaunch: Equatable, Sendable {
     public func acquireLockAsync(
         at url: URL, retryTimeout: TimeInterval = defaultRelaunchLockRetryTimeout,
         retryInterval: TimeInterval = defaultRelaunchLockRetryInterval,
-        shouldContinueRetrying: (@Sendable () -> Bool)? = nil, reopen: () -> Void
+        shouldContinueRetrying: (@Sendable () -> Bool)? = nil, reopen: @escaping @Sendable () -> Void
     ) async -> Int32? {
         guard !Task.isCancelled else { return nil }
         if let fd = tryOpenExclusiveLock(at: url) { return fd }
@@ -288,6 +288,7 @@ public enum AppLaunch: Equatable, Sendable {
         (interval.isFinite && interval > 0) ? max(0.005, min(interval, 1.0)) : defaultRelaunchLockRetryInterval
     }
 
+    @MainActor
     private func retryOpenExclusiveLockAsync(at url: URL, retryTimeout: TimeInterval, retryInterval: TimeInterval, shouldContinue: () -> Bool) async -> Int32? {
         guard retryTimeout.isFinite && retryTimeout > 0 else { return nil }
         let maxStep = Self.sanitizedRetryInterval(retryInterval)

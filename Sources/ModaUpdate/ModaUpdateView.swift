@@ -141,7 +141,7 @@ public struct ModaUpdateView: View {
                 ) {
                     Toggle(
                         ModaUpdateLocalization.localized("每天自动检测更新", in: locale),
-                        isOn: Binding(get: { center.automatic }, set: center.setAutomatic)
+                        isOn: Binding(get: { center.automatic }, set: { center.setAutomatic($0) })
                     )
                     .labelsHidden()
                     .accessibilityLabel(ModaUpdateLocalization.localized("每天自动检测更新", in: locale))

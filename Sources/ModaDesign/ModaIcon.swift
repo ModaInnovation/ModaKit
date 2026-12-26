@@ -154,7 +154,7 @@ private struct ModaIconShape: Shape {
 }
 
 public struct ModaIcon: View {
-    public static let gridSize: CGFloat = 24
+    nonisolated public static let gridSize: CGFloat = 24
     public let name: ModaIconName
     public let size: CGFloat
     public let strokeWidth: CGFloat

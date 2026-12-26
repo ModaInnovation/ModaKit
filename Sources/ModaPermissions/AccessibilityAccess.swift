@@ -170,7 +170,7 @@ public enum AccessibilityAccess: Equatable, Hashable, Sendable {
                 return check(target: bundleID, prompt: true) ?? false
             }
         } else {
-            let promptKey = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+            let promptKey = "AXTrustedCheckOptionPrompt"
             return AXIsProcessTrustedWithOptions([promptKey: true] as CFDictionary)
         }
     }
@@ -189,7 +189,7 @@ public enum AccessibilityAccess: Equatable, Hashable, Sendable {
 
     private static func check(target: String?, prompt: Bool = false) -> Bool? {
         guard let target, !target.isEmpty, let targetKey else { return nil }
-        let promptKey = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+        let promptKey = "AXTrustedCheckOptionPrompt"
         let options: [String: Any] = [
             targetKey: target,
             promptKey: prompt,

@@ -19,7 +19,7 @@ public struct ActionStyle: ButtonStyle {
     @Environment(\.accessibilityReduceMotion) private var reducedMotion
     @ViewState private var hovered = false
 
-    public init(
+    public nonisolated init(
         prominent: Bool = false,
         destructive: Bool = false,
         size: Size? = nil

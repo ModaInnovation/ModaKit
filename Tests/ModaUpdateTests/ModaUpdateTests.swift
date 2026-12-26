@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Foundation
 import ModaAppCore
 import Sparkle
@@ -10,6 +11,22 @@ private func makeLocale(_ language: ModaLanguage) -> ModaLocale {
     let defaults = UserDefaults(suiteName: suiteName)!
     defaults.set(language.rawValue, forKey: ModaLocale.defaultsKey)
     return ModaLocale(defaults: defaults, preferredLanguages: { ["en-US"] })
+}
+
+@MainActor
+private func waitUntil(
+    timeout: TimeInterval = 2.0,
+    pollIntervalNanoseconds: UInt64 = 10_000_000,
+    condition: @MainActor () -> Bool
+) async throws -> Bool {
+    let deadline = Date().addingTimeInterval(timeout)
+    while !condition() {
+        if Date() >= deadline {
+            return false
+        }
+        try await Task.sleep(nanoseconds: pollIntervalNanoseconds)
+    }
+    return true
 }
 
 @Suite("ModaUpdate")
@@ -69,7 +86,7 @@ struct ModaUpdateTests {
 
     @Test("Manual update trigger chains into install when ready")
     @MainActor
-    func manualUpdateChainsIntoInstallOnReady() {
+    func manualUpdateChainsIntoInstallOnReady() async throws {
         let center = UpdateCenter(bundle: .main)
         var foundChoice: SPUUserUpdateChoice?
         center.applyFoundUpdate(
@@ -81,7 +98,10 @@ struct ModaUpdateTests {
         #expect(center.phase == .available("1.4.0"))
         #expect(center.availableVersion == "1.4.0")
         #expect(center.hasPendingUpdate)
-        #expect(center.releaseNotesSummary?.contains("• Faster launch") == true)
+        let summarized = try await waitUntil {
+            center.releaseNotesSummary?.contains("• Faster launch") == true
+        }
+        #expect(summarized)
 
         // User explicitly clicks "Update Now" -> sets autoInstallAfterManualClick.
         center.install()
@@ -120,7 +140,7 @@ struct ModaUpdateTests {
 
     @Test("Extracts and sanitizes HTML and plain-text release notes summaries without double-decoding entities")
     @MainActor
-    func releaseNotesSanitizationAndSummary() {
+    func releaseNotesSanitizationAndSummary() async throws {
         let html = """
         <style>body { color: red; }</style>
         <script>alert('xss')</script>
@@ -158,6 +178,10 @@ struct ModaUpdateTests {
             mimeType: "text/html"
         )
         #expect(center.releaseNotesHTML == html)
+        let htmlSummaryReady = try await waitUntil {
+            center.releaseNotesSummary == summary
+        }
+        #expect(htmlSummaryReady)
         #expect(center.releaseNotesSummary == summary)
 
         // Plain-text release notes also work cleanly.
@@ -167,6 +191,10 @@ struct ModaUpdateTests {
             mimeType: "text/plain"
         )
         #expect(center.releaseNotesHTML == nil)
+        let plainSummaryReady = try await waitUntil {
+            center.releaseNotesSummary == "Line one\nLine two"
+        }
+        #expect(plainSummaryReady)
         #expect(center.releaseNotesSummary == "Line one\nLine two")
     }
 
@@ -523,7 +551,7 @@ struct ModaUpdateTests {
 
     @Test("Strips head, title, and HTML comments and clears stale release notes when newer update omits them")
     @MainActor
-    func releaseNotesHeadTitleCommentsAndStaleClear() {
+    func releaseNotesHeadTitleCommentsAndStaleClear() async throws {
         let html = """
         <!DOCTYPE html>
         <!-- multi-line
@@ -546,6 +574,10 @@ struct ModaUpdateTests {
         let center = UpdateCenter(bundle: .main)
         center.applyFoundUpdate(version: "1.0.0", descriptionHTML: "<p>Old notes</p>") { _ in }
         #expect(center.releaseNotesHTML == "<p>Old notes</p>")
+        let oldNotesReady = try await waitUntil {
+            center.releaseNotesSummary == "Old notes"
+        }
+        #expect(oldNotesReady)
         #expect(center.releaseNotesSummary == "Old notes")
 
         center.applyFoundUpdate(version: "1.1.0", descriptionHTML: "   \n  ") { _ in }
@@ -562,5 +594,55 @@ struct ModaUpdateTests {
         #expect(center.availableVersion == nil)
         #expect(center.releaseNotesHTML == nil)
         #expect(center.releaseNotesSummary == nil)
+    }
+
+    @Test("Sparkle download and extraction progress coalesce small chunks while publishing 0% and 100% immediately")
+    @MainActor
+    func sparkleProgressUpdatesAreCoalesced() {
+        let center = UpdateCenter(bundle: .main)
+        var now = Date(timeIntervalSince1970: 1_700_000_000)
+        center.progressClock = { now }
+
+        var published: [Double?] = []
+        let cancellable = center.$progress.sink { published.append($0) }
+        defer { cancellable.cancel() }
+
+        center.showDownloadInitiated {}
+        center.showDownloadDidReceiveExpectedContentLength(10_000)
+        center.showDownloadDidReceiveData(ofLength: 0)
+        #expect(center.progress == 0)
+
+        let afterInitial = published.count
+        for _ in 0..<40 {
+            center.showDownloadDidReceiveData(ofLength: 1)
+        }
+        #expect(center.progress == 0)
+        #expect(published.count == afterInitial)
+
+        now = now.addingTimeInterval(0.08)
+        center.showDownloadDidReceiveData(ofLength: 1)
+        #expect(center.progress == 0.0041)
+
+        center.showDownloadDidReceiveData(ofLength: 200)
+        #expect(center.progress == 0.0241)
+
+        center.showDownloadDidReceiveData(ofLength: 9_759)
+        #expect(center.progress == 1.0)
+
+        center.showDownloadDidStartExtractingUpdate()
+        #expect(center.progress == nil)
+        center.showExtractionReceivedProgress(0)
+        #expect(center.progress == 0)
+
+        now = now.addingTimeInterval(0.01)
+        center.showExtractionReceivedProgress(0.004)
+        #expect(center.progress == 0)
+
+        now = now.addingTimeInterval(0.08)
+        center.showExtractionReceivedProgress(0.006)
+        #expect(center.progress == 0.006)
+
+        center.showExtractionReceivedProgress(1)
+        #expect(center.progress == 1)
     }
 }

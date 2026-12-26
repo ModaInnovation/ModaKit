@@ -127,6 +127,21 @@ struct ModaIconAndControlsTests {
         }
     }
 
+    @Test("ModaIconName.cgPath returns a cached immutable path for repeated lookups")
+    func iconPathCaching() {
+        for name in ModaIconName.allCases {
+            let first = name.cgPath
+            let second = name.cgPath
+            #expect(first === second, "Icon \(name.rawValue) should reuse the cached CGPath")
+            #expect(!first.isEmpty)
+            #expect(first.boundingBoxOfPath == second.boundingBoxOfPath)
+        }
+        #expect(ModaIconName.search.cgPath !== ModaIconName.x.cgPath)
+        #expect(ModaTheme.accent == Color(nsColor: ModaTheme.nsAccent))
+        #expect(ModaTheme.surfaceWindow == ModaTheme.canvas)
+        #expect(ModaTheme.accentFill == Color(nsColor: ModaTheme.nsAccentFill))
+    }
+
     @Test("ModaSearchField supports localized placeholders, Esc-to-clear, and compact height")
     @MainActor
     func searchFieldBehaviorAndLayout() {

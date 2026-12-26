@@ -272,13 +272,35 @@ public struct URLProductIndexSource: ProductIndexSource {
         if response.expectedContentLength > 0 {
             data.reserveCapacity(min(Int(response.expectedContentLength), maxResponseBytes))
         }
+        try await Self.appendChunkedResponse(from: bytes, into: &data, maxResponseBytes: maxResponseBytes)
+        return data
+    }
+
+    /// Reads `URLSession.AsyncBytes` in fixed-size buffers so large indexes avoid per-byte `Data.append`.
+    /// Preserves the inclusive `maxResponseBytes` cap: a payload of exactly that size is accepted,
+    /// and the first extra byte fails with `URLError.dataLengthExceedsMaximum`.
+    internal static let responseReadChunkSize = 16 * 1024
+
+    internal static func appendChunkedResponse(
+        from bytes: URLSession.AsyncBytes,
+        into data: inout Data,
+        maxResponseBytes: Int
+    ) async throws {
+        var chunk = [UInt8]()
+        chunk.reserveCapacity(responseReadChunkSize)
         for try await byte in bytes {
-            if data.count >= maxResponseBytes {
+            if data.count + chunk.count >= maxResponseBytes {
                 throw URLError(.dataLengthExceedsMaximum)
             }
-            data.append(byte)
+            chunk.append(byte)
+            if chunk.count == responseReadChunkSize {
+                data.append(contentsOf: chunk)
+                chunk.removeAll(keepingCapacity: true)
+            }
         }
-        return data
+        if !chunk.isEmpty {
+            data.append(contentsOf: chunk)
+        }
     }
 }
 

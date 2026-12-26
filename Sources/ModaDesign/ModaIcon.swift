@@ -12,6 +12,19 @@ public enum ModaIconName: String, CaseIterable, Hashable, Sendable {
 
     /// Vector path drawn strictly on a `0 0 24 24` y-down Lucide wireframe grid.
     public var cgPath: CGPath {
+        Self.cachedCGPaths[self] ?? makeCGPath()
+    }
+
+    private static let cachedCGPaths: [ModaIconName: CGPath] = {
+        var paths: [ModaIconName: CGPath] = [:]
+        paths.reserveCapacity(ModaIconName.allCases.count)
+        for name in ModaIconName.allCases {
+            paths[name] = name.makeCGPath()
+        }
+        return paths
+    }()
+
+    private func makeCGPath() -> CGPath {
         let p = CGMutablePath()
         switch self {
         case .search: p.circ(11, 11, 7.5); p.line(20.5, 20.5, 16.3, 16.3)

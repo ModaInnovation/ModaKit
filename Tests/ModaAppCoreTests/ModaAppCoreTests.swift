@@ -474,6 +474,77 @@ struct ModaAppCoreTests {
         #expect(zh.localized("共享键") == "From Domain A")
     }
 
+    @Test("ModaLocale merged lookup preserves precedence, overwrite, and cache invalidation")
+    func localeMergedLookupCachingAndPrecedence() {
+        let suiteName = "ModaKitLocaleCache.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let domainEarly = "aaa_ModaLocaleCache.\(UUID().uuidString)"
+        let domainLate = "zzz_ModaLocaleCache.\(UUID().uuidString)"
+        defer {
+            ModaLocale.clearRegisteredTranslations(for: domainEarly)
+            ModaLocale.clearRegisteredTranslations(for: domainLate)
+        }
+
+        ModaLocale.registerTranslations(
+            [
+                "缓存共享键": "From Early Domain",
+                "仅早期域": "Early Only",
+                "通用": "Should Not Override Built-in",
+            ],
+            for: domainEarly
+        )
+        ModaLocale.registerTranslations(
+            [
+                "缓存共享键": "From Late Domain",
+                "仅晚期域": "Late Only",
+            ],
+            for: domainLate
+        )
+
+        let locale = ModaLocale(defaults: defaults, preferredLanguages: { ["en-US"] }, observeSystemLocaleChanges: false)
+        locale.preference = .english
+
+        #expect(locale.localized("缓存共享键") == "From Early Domain")
+        #expect(locale.localized("仅早期域") == "Early Only")
+        #expect(locale.localized("仅晚期域") == "Late Only")
+        #expect(locale.localized("通用") == "General")
+        #expect(locale.localized("缓存共享键", table: ["缓存共享键": "From Explicit Table"]) == "From Explicit Table")
+        #expect(locale.localized("缺失键") == "缺失键")
+
+        locale.preference = .chinese
+        #expect(locale.localized("缓存共享键") == "缓存共享键")
+        locale.preference = .english
+
+        ModaLocale.registerTranslations(
+            ["缓存共享键": "Ignored Without Overwrite"],
+            for: domainEarly,
+            overwrite: false
+        )
+        #expect(locale.localized("缓存共享键") == "From Early Domain")
+
+        ModaLocale.registerTranslations(
+            [
+                "缓存共享键": "Early Domain Overwritten",
+                "仅早期域": "Early Only Updated",
+            ],
+            for: domainEarly,
+            overwrite: true
+        )
+        #expect(locale.localized("缓存共享键") == "Early Domain Overwritten")
+        #expect(locale.localized("仅早期域") == "Early Only Updated")
+        #expect(locale.localized("仅晚期域") == "Late Only")
+
+        ModaLocale.clearRegisteredTranslations(for: domainEarly)
+        #expect(locale.localized("缓存共享键") == "From Late Domain")
+        #expect(locale.localized("仅早期域") == "仅早期域")
+        #expect(locale.localized("仅晚期域") == "Late Only")
+
+        #expect(locale.localized("缓存共享键") == "From Late Domain")
+        #expect(tr("通用") == ModaLocale.shared.localized("通用"))
+    }
+
     @Test("ModaClientUserAgent builds low-entropy client UAs without importing ModaUpdate or Sparkle")
     func clientUserAgentReuseFromAppCore() throws {
         let suiteName = "ModaAppCoreTests.ua.\(UUID().uuidString)"

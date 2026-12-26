@@ -1223,6 +1223,73 @@ struct ModaHubTests {
         #expect(request.timeoutInterval == 9)
     }
 
+    @Test("URLProductIndexSource reads chunked bodies and enforces the inclusive byte cap")
+    func urlProductIndexSourceChunkedReadAndSizeLimit() async throws {
+        let host = "index-chunk-\(UUID().uuidString.lowercased()).example.invalid"
+        defer { StubIndexURLProtocol.unregister(host: host) }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StubIndexURLProtocol.self]
+        let session = URLSession(configuration: config)
+
+        let chunkSize = URLProductIndexSource.responseReadChunkSize
+        let multiChunkPayload = Data((0..<(chunkSize + 128)).map { UInt8($0 % 251) })
+        StubIndexURLProtocol.register(host: host) { _ in
+            .data(
+                statusCode: 200,
+                headers: ["Content-Type": "application/json"],
+                chunks: [
+                    Data(multiChunkPayload.prefix(chunkSize)),
+                    Data(multiChunkPayload.suffix(128)),
+                ]
+            )
+        }
+        let multiChunkSource = URLProductIndexSource(
+            url: URL(string: "https://\(host)/multi-chunk")!,
+            session: session,
+            maxResponseBytes: multiChunkPayload.count
+        )
+        let fetched = try await multiChunkSource.fetchIndexData()
+        #expect(fetched == multiChunkPayload)
+
+        let exactCapPayload = Data(repeating: 0x63, count: 256)
+        StubIndexURLProtocol.register(host: host) { _ in
+            .data(
+                statusCode: 200,
+                headers: [:],
+                chunks: [Data(exactCapPayload.prefix(100)), Data(exactCapPayload.suffix(156))]
+            )
+        }
+        let exactCapSource = URLProductIndexSource(
+            url: URL(string: "https://\(host)/exact-cap")!,
+            session: session,
+            maxResponseBytes: 256
+        )
+        #expect(try await exactCapSource.fetchIndexData() == exactCapPayload)
+
+        StubIndexURLProtocol.register(host: host) { _ in
+            .data(
+                statusCode: 200,
+                headers: [:],
+                chunks: [
+                    Data(repeating: 0x64, count: chunkSize),
+                    Data(repeating: 0x65, count: 8),
+                ]
+            )
+        }
+        let overflowSource = URLProductIndexSource(
+            url: URL(string: "https://\(host)/chunk-overflow")!,
+            session: session,
+            maxResponseBytes: chunkSize + 4
+        )
+        do {
+            _ = try await overflowSource.fetchIndexData()
+            Issue.record("Chunked body exceeding maxResponseBytes was accepted")
+        } catch let error as URLError {
+            #expect(error.code == .dataLengthExceedsMaximum)
+        }
+    }
+
     @Test("Shares a unique operation owner lock between Hub and Sparkle callers")
     func operationLock() throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("ModaHubLock-\(UUID().uuidString)")

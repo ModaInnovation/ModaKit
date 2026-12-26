@@ -166,6 +166,7 @@ public struct ModaSlider: View {
     @Environment(\.isEnabled) private var enabled
     @Environment(\.controlSize) private var controlSize
     @SwiftUI.State private var isDragging = false
+    @SwiftUI.State private var trackWidth: CGFloat = 0
 
     public var accessibilityLabelText: String {
         customAccessibilityLabel ?? ModaDesignLocalization.localized("滑块", in: locale)
@@ -235,25 +236,30 @@ public struct ModaSlider: View {
     public var body: some View {
         let clamped = Self.clampedValue(value, in: bounds, step: step), ratio = Self.fraction(for: clamped, in: bounds)
         let thumb: CGFloat = isSmall ? 12 : 14
-        GeometryReader { proxy in
-            let usable = max(proxy.size.width - thumb, 0)
-            ZStack(alignment: .leading) {
-                Capsule().fill(ModaTheme.surfaceWell).overlay(Capsule().strokeBorder(ModaTheme.separator, lineWidth: 0.5)).frame(height: 4)
-                Capsule().fill(ModaTheme.accentFill).frame(width: min(max(usable * ratio + thumb / 2, 0), proxy.size.width), height: 4)
-                Circle().fill(Color.white).overlay(Circle().strokeBorder(ModaTheme.accentFill, lineWidth: 1.5))
-                    .shadow(color: .black.opacity(0.18), radius: 1.5, y: 0.75)
-                    .frame(width: thumb, height: thumb).offset(x: usable * ratio)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity).contentShape(Rectangle())
-            .gesture(DragGesture(minimumDistance: 0)
-                .onChanged { g in
-                    guard enabled, usable > 0 else { return }
-                    if !isDragging { isDragging = true; onEditingChanged?(true) }
-                    value = Self.value(forFraction: (g.location.x - thumb / 2) / usable, in: bounds, step: step)
-                }
-                .onEnded { _ in guard isDragging else { return }; isDragging = false; onEditingChanged?(false) })
+        let usable = max(trackWidth - thumb, 0)
+        ZStack(alignment: .leading) {
+            Capsule().fill(ModaTheme.surfaceWell).overlay(Capsule().strokeBorder(ModaTheme.separator, lineWidth: 0.5)).frame(height: 4)
+            Capsule().fill(ModaTheme.accentFill).frame(width: min(max(usable * ratio + thumb / 2, 0), trackWidth), height: 4)
+            Circle().fill(Color.white).overlay(Circle().strokeBorder(ModaTheme.accentFill, lineWidth: 1.5))
+                .shadow(color: .black.opacity(0.18), radius: 1.5, y: 0.75)
+                .frame(width: thumb, height: thumb).offset(x: usable * ratio)
         }
-        .frame(height: isSmall ? 16 : 20).compositingGroup().opacity(enabled ? 1 : 0.45)
+        .frame(maxWidth: .infinity)
+        .frame(height: isSmall ? 16 : 20)
+        .contentShape(Rectangle())
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { newWidth in
+            trackWidth = newWidth
+        }
+        .gesture(DragGesture(minimumDistance: 0)
+            .onChanged { g in
+                guard enabled, usable > 0 else { return }
+                if !isDragging { isDragging = true; onEditingChanged?(true) }
+                value = Self.value(forFraction: (g.location.x - thumb / 2) / usable, in: bounds, step: step)
+            }
+            .onEnded { _ in guard isDragging else { return }; isDragging = false; onEditingChanged?(false) })
+        .compositingGroup().opacity(enabled ? 1 : 0.45)
         .focusable(enabled, interactions: .activate)
         .onKeyPress(.leftArrow) { adjust(-1) }.onKeyPress(.rightArrow) { adjust(1) }
         .accessibilityElement(children: .ignore).accessibilityLabel(accessibilityLabelText).accessibilityValue(valueFormatter(clamped))

@@ -1,5 +1,6 @@
 import AppKit
 import Carbon.HIToolbox
+import Combine
 import Foundation
 import ModaAppCore
 import ModaDesign
@@ -844,5 +845,71 @@ struct ModaHotKeyTests {
         #expect(backend.registerCalls.count == regWhileSuspended)
         center.resumeRegistrations()
         #expect(backend.registerCalls.count == regWhileSuspended + 1)
+    }
+
+    @Test("Live recording modifier updates stay off HotKeyCenter.objectWillChange")
+    @MainActor
+    func recordingModifierUpdatesDoNotInvalidateHotKeyCenter() throws {
+        let suiteName = "ModaHotKeyTests.recordingIsolation.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let backend = MockHotKeyBackend()
+        let center = HotKeyCenter<SampleAction>(
+            defaults: defaults,
+            storageKey: "shortcuts",
+            locale: makeLocale(.english),
+            backend: backend
+        )
+        center.start()
+        defer { center.unregisterAll() }
+
+        var centerChangeCount = 0
+        var recordingChangeCount = 0
+        let centerSink = center.objectWillChange.sink { _ in
+            centerChangeCount += 1
+        }
+        let recordingSink = center.recordingState.objectWillChange.sink { _ in
+            recordingChangeCount += 1
+        }
+        defer {
+            centerSink.cancel()
+            recordingSink.cancel()
+        }
+
+        center.beginRecording(.capture)
+        #expect(center.editing == .capture)
+        let changesAfterBegin = centerChangeCount
+        #expect(changesAfterBegin > 0)
+
+        let flagsEvent = try #require(
+            NSEvent.keyEvent(
+                with: .flagsChanged,
+                location: .zero,
+                modifierFlags: [.command, .option],
+                timestamp: 0,
+                windowNumber: 0,
+                context: nil,
+                characters: "",
+                charactersIgnoringModifiers: "",
+                isARepeat: false,
+                keyCode: UInt16(kVK_Command)
+            )
+        )
+        #expect(center.handleRecordedEvent(flagsEvent))
+        #expect(center.recordingModifiers == [.command, .option])
+        #expect(center.recordingState.modifiers == [.command, .option])
+        #expect(centerChangeCount == changesAfterBegin)
+        #expect(recordingChangeCount > 0)
+
+        let recordingChangesAfterFlags = recordingChangeCount
+        #expect(center.handleRecordedEvent(flagsEvent))
+        #expect(centerChangeCount == changesAfterBegin)
+        #expect(recordingChangeCount == recordingChangesAfterFlags)
+
+        center.cancelRecording()
+        #expect(center.recordingModifiers.isEmpty)
+        #expect(center.editing == nil)
+        #expect(centerChangeCount > changesAfterBegin)
     }
 }

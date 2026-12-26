@@ -6,21 +6,36 @@ private typealias ViewState<Value> = SwiftUI.State<Value>
 
 private struct ModaWaitingPulseDot: View {
     @Environment(\.accessibilityReduceMotion) private var reducedMotion
-    @ViewState private var pulsing = false
 
     var body: some View {
         Circle()
             .fill(ModaTheme.accentFill)
             .frame(width: 7, height: 7)
-            .scaleEffect(reducedMotion ? 1.0 : (pulsing ? 1.15 : 0.78))
-            .opacity(reducedMotion ? 0.9 : (pulsing ? 1.0 : 0.45))
-            .onAppear {
-                guard !reducedMotion else { return }
-                withAnimation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true)) {
-                    pulsing = true
-                }
-            }
+            .modifier(ModaWaitingPulseModifier(reducedMotion: reducedMotion))
             .accessibilityHidden(true)
+    }
+}
+
+/// Drives the waiting pulse with `phaseAnimator` so repeated `onAppear` passes cannot stack
+/// `repeatForever` animations. Reduce Motion keeps a static, slightly emphasized dot.
+private struct ModaWaitingPulseModifier: ViewModifier {
+    let reducedMotion: Bool
+
+    func body(content: Content) -> some View {
+        if reducedMotion {
+            content
+                .scaleEffect(1.0)
+                .opacity(0.9)
+        } else {
+            content
+                .phaseAnimator([false, true]) { view, pulsing in
+                    view
+                        .scaleEffect(pulsing ? 1.15 : 0.78)
+                        .opacity(pulsing ? 1.0 : 0.45)
+                } animation: { _ in
+                    .easeInOut(duration: 0.9)
+                }
+        }
     }
 }
 

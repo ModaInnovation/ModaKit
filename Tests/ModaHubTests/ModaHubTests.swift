@@ -23,6 +23,47 @@ private final class SpyArchitectureReader: ProductArchitectureReading, @unchecke
     }
 }
 
+private final class MutableTestClock: @unchecked Sendable {
+    var now: Date
+    init(_ now: Date) { self.now = now }
+}
+
+private final class ThreadSpyArchitectureReader: ProductArchitectureReading, @unchecked Sendable {
+    let result: [ProductArchitecture]
+    private let recorded = OSAllocatedUnfairLock<(paths: [String], sawMain: Bool)>(initialState: ([], false))
+
+    init(result: [ProductArchitecture]) { self.result = result }
+
+    var inspectedPaths: [String] { recorded.withLock { $0.paths } }
+    var sawMainThread: Bool { recorded.withLock { $0.sawMain } }
+
+    func architectures(for executableURL: URL) -> [ProductArchitecture] {
+        recorded.withLock {
+            $0.paths.append(executableURL.path)
+            if Thread.isMainThread { $0.sawMain = true }
+        }
+        return result
+    }
+}
+
+private final class ThreadSpySignatureInspector: ProductSignatureInspecting, @unchecked Sendable {
+    let result: ProductSignatureInspection
+    private let recorded = OSAllocatedUnfairLock<(paths: [String], sawMain: Bool)>(initialState: ([], false))
+
+    init(result: ProductSignatureInspection) { self.result = result }
+
+    var inspectedPaths: [String] { recorded.withLock { $0.paths } }
+    var sawMainThread: Bool { recorded.withLock { $0.sawMain } }
+
+    func inspect(appURL: URL) -> ProductSignatureInspection {
+        recorded.withLock {
+            $0.paths.append(appURL.path)
+            if Thread.isMainThread { $0.sawMain = true }
+        }
+        return result
+    }
+}
+
 private final class SpySignatureInspector: ProductSignatureInspecting, @unchecked Sendable {
     let result: ProductSignatureInspection
     private let recorded = OSAllocatedUnfairLock<[String]>(initialState: [])
@@ -1066,6 +1107,73 @@ struct ModaHubTests {
         #expect(discoverer.discover().count == 2)
     }
 
+    @Test("discoverAsync inspects off the main thread and reuses a short-TTL cache")
+    @MainActor
+    func discoverAsyncCacheAndOffMainThread() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ModaHubAsyncApps-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let firstApp = root.appendingPathComponent("modaBar.app")
+        let secondApp = root.appendingPathComponent("modaShot.app")
+        try writeAppBundle(at: firstApp, bundleID: "com.modainnovation.modabar", version: "1.0.0", build: "1", executable: "modaBar")
+        try writeAppBundle(at: secondApp, bundleID: "com.modainnovation.modashot", version: "1.0.0", build: "1", executable: "modaShot")
+
+        let archSpy = ThreadSpyArchitectureReader(result: [.arm64])
+        let sigSpy = ThreadSpySignatureInspector(result: ProductSignatureInspection(
+            status: .selfSigned,
+            notarization: .notNotarized
+        ))
+        let clock = MutableTestClock(Date(timeIntervalSince1970: 1_700_000_000))
+        let discoverer = InstalledProductDiscoverer(
+            searchPaths: [root],
+            architectureReader: archSpy,
+            signatureInspector: sigSpy,
+            now: { clock.now },
+            inspectionCacheTTL: 30,
+            inspectionConcurrency: 2
+        )
+
+        let first = await discoverer.discoverAsync(productIDsByBundleID: [:], onlyKnownProducts: false)
+        #expect(first.count == 2)
+        #expect(archSpy.inspectedPaths.count == 2)
+        #expect(sigSpy.inspectedPaths.count == 2)
+        #expect(!archSpy.sawMainThread)
+        #expect(!sigSpy.sawMainThread)
+
+        let cached = await discoverer.discoverAsync(productIDsByBundleID: [:], onlyKnownProducts: false)
+        #expect(cached.count == 2)
+        #expect(archSpy.inspectedPaths.count == 2)
+        #expect(sigSpy.inspectedPaths.count == 2)
+
+        let bypassed = await discoverer.discoverAsync(
+            productIDsByBundleID: [:],
+            onlyKnownProducts: false,
+            bypassCache: true
+        )
+        #expect(bypassed.count == 2)
+        #expect(archSpy.inspectedPaths.count == 4)
+        #expect(sigSpy.inspectedPaths.count == 4)
+
+        discoverer.clearInspectionCache()
+        let afterClear = await discoverer.discoverAsync()
+        #expect(afterClear.count == 2)
+        #expect(sigSpy.inspectedPaths.count == 6)
+
+        try writeAppBundle(at: firstApp, bundleID: "com.modainnovation.modabar", version: "1.0.1", build: "2", executable: "modaBar")
+        let afterVersionChange = await discoverer.discoverAsync()
+        #expect(afterVersionChange.contains { $0.bundleID == "com.modainnovation.modabar" && $0.version == "1.0.1" })
+        #expect(sigSpy.inspectedPaths.count == 7)
+
+        clock.now = clock.now.addingTimeInterval(31)
+        let afterTTL = await discoverer.discoverAsync()
+        #expect(afterTTL.count == 2)
+        #expect(sigSpy.inspectedPaths.count == 9)
+
+        // Synchronous discover() stays uncached and source-compatible.
+        let syncCountBefore = sigSpy.inspectedPaths.count
+        #expect(discoverer.discover().count == 2)
+        #expect(sigSpy.inspectedPaths.count == syncCountBefore + 2)
+    }
+
     @Test("Deduplicates duplicate bundleIDs in discover(products:) keeping the first productID")
     func discoversProductsDeduplicatesDuplicateBundleIDs() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("ModaHubDupes-\(UUID().uuidString)")
@@ -1221,6 +1329,73 @@ struct ModaHubTests {
         let request = try #require(StubIndexURLProtocol.lastRequest(for: host))
         #expect(request.value(forHTTPHeaderField: "User-Agent") == expectedUA)
         #expect(request.timeoutInterval == 9)
+    }
+
+    @Test("URLProductIndexSource reads chunked bodies and enforces the inclusive byte cap")
+    func urlProductIndexSourceChunkedReadAndSizeLimit() async throws {
+        let host = "index-chunk-\(UUID().uuidString.lowercased()).example.invalid"
+        defer { StubIndexURLProtocol.unregister(host: host) }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StubIndexURLProtocol.self]
+        let session = URLSession(configuration: config)
+
+        let chunkSize = URLProductIndexSource.responseReadChunkSize
+        let multiChunkPayload = Data((0..<(chunkSize + 128)).map { UInt8($0 % 251) })
+        StubIndexURLProtocol.register(host: host) { _ in
+            .data(
+                statusCode: 200,
+                headers: ["Content-Type": "application/json"],
+                chunks: [
+                    Data(multiChunkPayload.prefix(chunkSize)),
+                    Data(multiChunkPayload.suffix(128)),
+                ]
+            )
+        }
+        let multiChunkSource = URLProductIndexSource(
+            url: URL(string: "https://\(host)/multi-chunk")!,
+            session: session,
+            maxResponseBytes: multiChunkPayload.count
+        )
+        let fetched = try await multiChunkSource.fetchIndexData()
+        #expect(fetched == multiChunkPayload)
+
+        let exactCapPayload = Data(repeating: 0x63, count: 256)
+        StubIndexURLProtocol.register(host: host) { _ in
+            .data(
+                statusCode: 200,
+                headers: [:],
+                chunks: [Data(exactCapPayload.prefix(100)), Data(exactCapPayload.suffix(156))]
+            )
+        }
+        let exactCapSource = URLProductIndexSource(
+            url: URL(string: "https://\(host)/exact-cap")!,
+            session: session,
+            maxResponseBytes: 256
+        )
+        #expect(try await exactCapSource.fetchIndexData() == exactCapPayload)
+
+        StubIndexURLProtocol.register(host: host) { _ in
+            .data(
+                statusCode: 200,
+                headers: [:],
+                chunks: [
+                    Data(repeating: 0x64, count: chunkSize),
+                    Data(repeating: 0x65, count: 8),
+                ]
+            )
+        }
+        let overflowSource = URLProductIndexSource(
+            url: URL(string: "https://\(host)/chunk-overflow")!,
+            session: session,
+            maxResponseBytes: chunkSize + 4
+        )
+        do {
+            _ = try await overflowSource.fetchIndexData()
+            Issue.record("Chunked body exceeding maxResponseBytes was accepted")
+        } catch let error as URLError {
+            #expect(error.code == .dataLengthExceedsMaximum)
+        }
     }
 
     @Test("Shares a unique operation owner lock between Hub and Sparkle callers")

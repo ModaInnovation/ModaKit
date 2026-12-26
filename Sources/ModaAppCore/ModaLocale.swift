@@ -152,16 +152,38 @@ public final class ModaLocale: @unchecked Sendable {
         language == .chinese ? zh : en
     }
 
-    private static let moduleTranslations = OSAllocatedUnfairLock<[String: [String: String]]>(initialState: [:])
+    private struct ModuleTranslationState: Sendable {
+        var tables: [String: [String: String]] = [:]
+        /// Pre-merged English lookup. First match in alphabetically sorted domain order wins,
+        /// matching the previous linear scan of `storage.keys.sorted()`.
+        var mergedEnglish: [String: String] = [:]
+    }
+
+    private static let moduleTranslations = OSAllocatedUnfairLock<ModuleTranslationState>(
+        initialState: ModuleTranslationState()
+    )
+
+    private static func rebuildMergedEnglishLocked(_ state: inout ModuleTranslationState) {
+        var merged: [String: String] = [:]
+        merged.reserveCapacity(state.tables.values.reduce(0) { $0 + $1.count })
+        for domain in state.tables.keys.sorted() {
+            guard let table = state.tables[domain] else { continue }
+            for (key, value) in table where merged[key] == nil {
+                merged[key] = value
+            }
+        }
+        state.mergedEnglish = merged
+    }
 
     public static func registerTranslations(
         _ translations: [String: String],
         for domain: String,
         overwrite: Bool = false
     ) {
-        moduleTranslations.withLock { storage in
-            guard overwrite || storage[domain] == nil else { return }
-            storage[domain] = translations
+        moduleTranslations.withLock { state in
+            guard overwrite || state.tables[domain] == nil else { return }
+            state.tables[domain] = translations
+            rebuildMergedEnglishLocked(&state)
         }
     }
 
@@ -169,16 +191,22 @@ public final class ModaLocale: @unchecked Sendable {
     /// so direct `tr(_:)` / `ModaLocale.localized(_:)` lookups translate immediately even before
     /// a module's views or controllers are instantiated.
     public static func registerModuleLocalizations(_ modules: [ModaModuleLocalization]) {
-        moduleTranslations.withLock { storage in
-            for module in modules where storage[module.domain] == nil {
-                storage[module.domain] = module.english
+        moduleTranslations.withLock { state in
+            var mutated = false
+            for module in modules where state.tables[module.domain] == nil {
+                state.tables[module.domain] = module.english
+                mutated = true
+            }
+            if mutated {
+                rebuildMergedEnglishLocked(&state)
             }
         }
     }
 
     internal static func clearRegisteredTranslations(for domain: String) {
-        moduleTranslations.withLock { storage in
-            _ = storage.removeValue(forKey: domain)
+        moduleTranslations.withLock { state in
+            guard state.tables.removeValue(forKey: domain) != nil else { return }
+            rebuildMergedEnglishLocked(&state)
         }
     }
 
@@ -206,14 +234,7 @@ public final class ModaLocale: @unchecked Sendable {
         if let value = Self.builtInEnglish[key] {
             return value
         }
-        if let value = Self.moduleTranslations.withLock({ storage -> String? in
-            for domain in storage.keys.sorted() {
-                if let match = storage[domain]?[key] {
-                    return match
-                }
-            }
-            return nil
-        }) {
+        if let value = Self.moduleTranslations.withLock({ $0.mergedEnglish[key] }) {
             return value
         }
         return key

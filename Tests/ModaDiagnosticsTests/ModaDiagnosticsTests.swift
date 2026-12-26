@@ -203,16 +203,16 @@ struct ModaDiagnosticsTests {
         #expect(errorsAndWarnings.map { $0.fields["seq"] } == ["30", "35"])
 
         // File rotation respects maxBackups = 2
-        center.flush()
+        center.flushSynchronously()
         let fm = FileManager.default
         #expect(fm.fileExists(atPath: dir.appendingPathComponent("modakit-test.log").path))
         #expect(fm.fileExists(atPath: dir.appendingPathComponent("modakit-test.log.1").path))
         #expect(fm.fileExists(atPath: dir.appendingPathComponent("modakit-test.log.2").path))
         #expect(!fm.fileExists(atPath: dir.appendingPathComponent("modakit-test.log.3").path))
-        #expect(center.totalDiskBytes() <= 1024 * 3 + 512)
+        #expect(center.totalDiskBytesSynchronously() <= 1024 * 3 + 512)
 
         // Newline-aligned JSONL truncation
-        let truncated = center.recentLogs(maxBytes: 480)
+        let truncated = center.recentLogsSynchronously(maxBytes: 480)
         #expect(truncated.utf8.count <= 480)
         #expect(!truncated.contains("SECRET_QUERY"))
         #expect(!truncated.contains("/Users/Jane Doe"))
@@ -244,7 +244,7 @@ struct ModaDiagnosticsTests {
         for i in 0..<20 {
             zeroCenter.info(category: "rot", event: "step", fields: ["seq": String(i), "pad": String(repeating: "a", count: 80)])
         }
-        zeroCenter.flush()
+        zeroCenter.flushSynchronously()
         #expect(fm.fileExists(atPath: zeroBackupDir.appendingPathComponent("zero.log").path))
         #expect(!fm.fileExists(atPath: zeroBackupDir.appendingPathComponent("zero.log.1").path))
 
@@ -943,7 +943,7 @@ struct ModaDiagnosticsTests {
 
         // Test byte limits that slice into every byte offset (lead, cont1, cont2) of a 3-byte UTF-8 sequence.
         for maxBytes in [1, 2, 3, 4, 5, 7, 8, 10, 11, 12, 16] {
-            let truncated = center.recentLogs(maxBytes: maxBytes)
+            let truncated = center.recentLogsSynchronously(maxBytes: maxBytes)
             #expect(truncated.utf8.count <= maxBytes)
             #expect(!truncated.contains("\u{FFFD}"), "Broken UTF-8 replacement character at maxBytes=\(maxBytes)")
             #expect(singleLine.hasSuffix(truncated))
@@ -994,7 +994,7 @@ struct ModaDiagnosticsTests {
 
         let center = DiagnosticCenter(directoryURL: dir, fileName: "secrets.log", homeDirectory: home)
         center.error(category: "auth", event: "dump", fields: ["detail": (allSecrets + [envLine]).joined(separator: " "), "pem": pem])
-        let persistedLogs = center.recentLogs()
+        let persistedLogs = center.recentLogsSynchronously()
         for secret in allSecrets { #expect(!persistedLogs.contains(secret)) }
         #expect(!persistedLogs.contains("real_SecretValue_9876") && !persistedLogs.contains("MIIEowIBAAKCAQEAtestkeypayload"))
 
@@ -1040,18 +1040,67 @@ struct ModaDiagnosticsTests {
         let center = DiagnosticCenter(directoryURL: dir, fileName: "clear-race.log", maxMemoryEntries: 50)
         DispatchQueue.concurrentPerform(iterations: 40) { idx in
             center.info(category: "race", event: "tick", fields: ["i": String(idx)])
-            if idx % 10 == 0 { center.clearLogs() }
+            if idx % 10 == 0 { center.clearLogsAndWait() }
         }
-        center.clearLogs()
-        #expect(center.recentLogs().isEmpty)
+        center.clearLogsAndWait()
+        #expect(center.recentLogsSynchronously().isEmpty)
         center.info(category: "after", event: "sentinel", fields: ["ok": "true"])
-        center.flush()
-        let logs = center.recentLogs()
+        center.flushSynchronously()
+        let logs = center.recentLogsSynchronously()
         #expect(logs.contains("sentinel") && !logs.contains("tick"))
         for line in logs.split(separator: "\n") {
             let entry = try JSONDecoder().decode(DiagnosticLogEntry.self, from: Data(line.utf8))
             #expect(entry.event == "sentinel")
         }
+    }
+
+    @available(*, deprecated, message: "Exercises the deprecated clearLogs() compatibility path.")
+    @Test("record sanitizes immediately, preserves order, and async flush/read/clear stay off the caller")
+    @MainActor
+    func diagnosticCenterAsyncIOAndRingIntegrity() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let center = DiagnosticCenter(
+            directoryURL: dir,
+            fileName: "async-io.log",
+            maxMemoryEntries: 8,
+            homeDirectory: "/Users/Jane Doe"
+        )
+
+        for index in 0..<10 {
+            let entry = center.record(
+                level: index == 9 ? .error : .info,
+                category: "scan",
+                event: "step",
+                fields: [
+                    "seq": String(index),
+                    "detail": "token ghp_1234567890abcdefghij1234567890abcd in /Users/Jane Doe/file",
+                ]
+            )
+            #expect(entry.fields["detail"]?.contains("ghp_") != true)
+            #expect(entry.fields["detail"]?.contains("/Users/Jane Doe") != true)
+        }
+
+        let memory = center.recentEntries()
+        #expect(memory.map { $0.fields["seq"] } == ["2", "3", "4", "5", "6", "7", "8", "9"])
+        #expect(center.recentErrors().map { $0.fields["seq"] } == ["9"])
+
+        let clearStarted = ContinuousClock.now
+        center.clearLogs()
+        #expect(clearStarted.duration(to: .now) < .milliseconds(50))
+        #expect(center.recentEntries().isEmpty)
+
+        center.info(category: "after", event: "kept", fields: ["seq": "ok"])
+        await center.flushAsync()
+        let logs = await center.recentLogsAsync()
+        #expect(logs.contains("kept"))
+        #expect(!logs.contains("ghp_"))
+        #expect(await center.totalDiskBytesAsync() > 0)
+
+        await center.clearLogsAsync()
+        #expect(center.recentEntries().isEmpty)
+        #expect((await center.recentLogsAsync()).isEmpty)
+        #expect(await center.totalDiskBytesAsync() == 0)
     }
 
     @Test("exportArchiveAsync(center:) flushes delayed background writes before exporting")

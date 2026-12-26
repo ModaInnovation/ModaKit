@@ -204,6 +204,7 @@ public struct ModaFeedbackView: View {
     @ViewState private var isExporting = false
     @ViewState private var showDetails: Bool
     @ViewState private var showDiagnosticBreakdown = false
+    @ViewState private var cachedErrorCount = 0
     @Environment(\.dismiss) private var dismiss
 
     public init(
@@ -248,9 +249,8 @@ public struct ModaFeedbackView: View {
     }
 
     public var body: some View {
-        let errorCount = center.recentErrors().count
-        let errorDetail: String? = errorCount > 0
-            ? ModaDiagnosticsLocalization.format("近期 %ld 条错误", in: locale, errorCount)
+        let errorDetail: String? = cachedErrorCount > 0
+            ? ModaDiagnosticsLocalization.format("近期 %ld 条错误", in: locale, cachedErrorCount)
             : nil
 
         VStack(alignment: .leading, spacing: 0) {
@@ -517,6 +517,9 @@ public struct ModaFeedbackView: View {
         .background(ModaTheme.surfaceWindow)
         .foregroundStyle(ModaTheme.textPrimary)
         .tint(ModaTheme.accentFill)
+        .onAppear {
+            cachedErrorCount = center.recentErrors().count
+        }
     }
 
     private var inputBackground: some View {

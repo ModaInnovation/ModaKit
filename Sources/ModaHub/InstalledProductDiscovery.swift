@@ -336,22 +336,32 @@ public struct InstalledProductDiscoverer: Sendable {
         URL(fileURLWithPath: "/Applications", isDirectory: true),
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications", isDirectory: true),
     ]
+    public static let defaultInspectionCacheTTL: TimeInterval = 30
+    public static let defaultInspectionConcurrency = 4
 
     public let searchPaths: [URL]
     public let architectureReader: any ProductArchitectureReading
     public let signatureInspector: any ProductSignatureInspecting
     public let now: @Sendable () -> Date
+    public let inspectionCacheTTL: TimeInterval
+    public let inspectionConcurrency: Int
+    private let inspectionCache: InspectionCache
 
     public init(
         searchPaths: [URL] = InstalledProductDiscoverer.defaultSearchPaths,
         architectureReader: any ProductArchitectureReading = SystemProductArchitectureReader(),
         signatureInspector: any ProductSignatureInspecting = SystemProductSignatureInspector(),
-        now: (@Sendable () -> Date)? = nil
+        now: (@Sendable () -> Date)? = nil,
+        inspectionCacheTTL: TimeInterval = InstalledProductDiscoverer.defaultInspectionCacheTTL,
+        inspectionConcurrency: Int = InstalledProductDiscoverer.defaultInspectionConcurrency
     ) {
         self.searchPaths = searchPaths
         self.architectureReader = architectureReader
         self.signatureInspector = signatureInspector
         self.now = now ?? { Date() }
+        self.inspectionCacheTTL = max(0, inspectionCacheTTL)
+        self.inspectionConcurrency = max(1, inspectionConcurrency)
+        self.inspectionCache = InspectionCache()
     }
 
     /// Finds all applications in `searchPaths` by their bundle metadata.
@@ -366,43 +376,11 @@ public struct InstalledProductDiscoverer: Sendable {
         productIDsByBundleID: [String: String],
         onlyKnownProducts: Bool = true
     ) -> [Installation] {
-        if onlyKnownProducts && productIDsByBundleID.isEmpty {
-            return []
-        }
-        let appURLs = searchPaths.flatMap(Self.applicationURLs(in:))
-        var seenPaths = Set<String>()
-        return appURLs.compactMap { appURL in
-            let path = appURL.standardizedFileURL.path
-            guard seenPaths.insert(path).inserted,
-                  let metadata = Self.metadata(for: appURL),
-                  !metadata.bundleID.isEmpty else {
-                return nil
-            }
-
-            let matchedProductID = productIDsByBundleID[metadata.bundleID]
-            if onlyKnownProducts && matchedProductID == nil {
-                return nil
-            }
-
-            let executableURL = metadata.executableURL
-                ?? appURL.appendingPathComponent("Contents/MacOS/\(appURL.deletingPathExtension().lastPathComponent)")
-            let architectures = architectureReader.architectures(for: executableURL)
-            let signature = signatureInspector.inspect(appURL: appURL)
-            return Installation(
-                productID: matchedProductID,
-                bundleID: metadata.bundleID,
-                appPath: appURL,
-                version: metadata.version,
-                build: metadata.build,
-                architectures: architectures,
-                signatureStatus: signature.status,
-                notarizationStatus: signature.notarization,
-                signingIdentifier: signature.signingIdentifier,
-                teamIdentifier: signature.teamIdentifier,
-                detectedAt: now()
-            )
-        }
-        .sorted { $0.appPath.path.localizedStandardCompare($1.appPath.path) == .orderedAscending }
+        discoverSynchronously(
+            productIDsByBundleID: productIDsByBundleID,
+            onlyKnownProducts: onlyKnownProducts,
+            useCache: false
+        )
     }
 
     public func discover(
@@ -414,6 +392,187 @@ public struct InstalledProductDiscoverer: Sendable {
             uniquingKeysWith: { first, _ in first }
         )
         return discover(productIDsByBundleID: map, onlyKnownProducts: onlyKnownProducts)
+    }
+
+    /// Enumerates applications and inspects signatures off the caller's executor.
+    /// Repeated refreshes reuse a short-TTL cache keyed by path, version, build, and modification date.
+    public func discoverAsync() async -> [Installation] {
+        await discoverAsync(productIDsByBundleID: [:], onlyKnownProducts: false)
+    }
+
+    public func discoverAsync(
+        productIDsByBundleID: [String: String],
+        onlyKnownProducts: Bool = true,
+        bypassCache: Bool = false
+    ) async -> [Installation] {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(
+                    returning: self.discoverSynchronously(
+                        productIDsByBundleID: productIDsByBundleID,
+                        onlyKnownProducts: onlyKnownProducts,
+                        useCache: !bypassCache
+                    )
+                )
+            }
+        }
+    }
+
+    public func discoverAsync(
+        products: [ProductDescriptor],
+        onlyKnownProducts: Bool = true,
+        bypassCache: Bool = false
+    ) async -> [Installation] {
+        let map = Dictionary(
+            products.map { ($0.bundleID, $0.productID) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        return await discoverAsync(
+            productIDsByBundleID: map,
+            onlyKnownProducts: onlyKnownProducts,
+            bypassCache: bypassCache
+        )
+    }
+
+    public func clearInspectionCache() {
+        inspectionCache.removeAll()
+    }
+
+    private func discoverSynchronously(
+        productIDsByBundleID: [String: String],
+        onlyKnownProducts: Bool,
+        useCache: Bool
+    ) -> [Installation] {
+        if onlyKnownProducts && productIDsByBundleID.isEmpty {
+            return []
+        }
+        let candidates = scanCandidates(
+            productIDsByBundleID: productIDsByBundleID,
+            onlyKnownProducts: onlyKnownProducts
+        )
+        let installations: [Installation]
+        if useCache && candidates.count > 1 && inspectionConcurrency > 1 {
+            installations = inspectConcurrently(candidates, useCache: true)
+        } else {
+            installations = candidates.compactMap { inspect($0, useCache: useCache) }
+        }
+        return installations.sorted {
+            $0.appPath.path.localizedStandardCompare($1.appPath.path) == .orderedAscending
+        }
+    }
+
+    private struct ScanCandidate: Sendable {
+        let appURL: URL
+        let metadata: BundleMetadata
+        let productID: String?
+        let executableURL: URL
+    }
+
+    private func scanCandidates(
+        productIDsByBundleID: [String: String],
+        onlyKnownProducts: Bool
+    ) -> [ScanCandidate] {
+        let appURLs = searchPaths.flatMap(Self.applicationURLs(in:))
+        var seenPaths = Set<String>()
+        return appURLs.compactMap { appURL in
+            let path = appURL.standardizedFileURL.path
+            guard seenPaths.insert(path).inserted,
+                  let metadata = Self.metadata(for: appURL),
+                  !metadata.bundleID.isEmpty else {
+                return nil
+            }
+            let matchedProductID = productIDsByBundleID[metadata.bundleID]
+            if onlyKnownProducts && matchedProductID == nil {
+                return nil
+            }
+            let executableURL = metadata.executableURL
+                ?? appURL.appendingPathComponent("Contents/MacOS/\(appURL.deletingPathExtension().lastPathComponent)")
+            return ScanCandidate(
+                appURL: appURL,
+                metadata: metadata,
+                productID: matchedProductID,
+                executableURL: executableURL
+            )
+        }
+    }
+
+    private func inspectConcurrently(_ candidates: [ScanCandidate], useCache: Bool) -> [Installation] {
+        let box = OSAllocatedUnfairLock(initialState: [Installation]())
+        let semaphore = DispatchSemaphore(value: inspectionConcurrency)
+        let group = DispatchGroup()
+        let queue = DispatchQueue.global(qos: .userInitiated)
+        for candidate in candidates {
+            group.enter()
+            queue.async {
+                semaphore.wait()
+                defer {
+                    semaphore.signal()
+                    group.leave()
+                }
+                if let installation = self.inspect(candidate, useCache: useCache) {
+                    box.withLock { $0.append(installation) }
+                }
+            }
+        }
+        group.wait()
+        return box.withLock { $0 }
+    }
+
+    private func inspect(_ candidate: ScanCandidate, useCache: Bool) -> Installation? {
+        let cacheKey = Self.cacheKey(for: candidate)
+        if useCache, let cached = inspectionCache.value(for: cacheKey, now: now(), ttl: inspectionCacheTTL) {
+            return Installation(
+                productID: candidate.productID,
+                bundleID: candidate.metadata.bundleID,
+                appPath: candidate.appURL,
+                version: candidate.metadata.version,
+                build: candidate.metadata.build,
+                architectures: cached.architectures,
+                signatureStatus: cached.signature.status,
+                notarizationStatus: cached.signature.notarization,
+                signingIdentifier: cached.signature.signingIdentifier,
+                teamIdentifier: cached.signature.teamIdentifier,
+                detectedAt: now()
+            )
+        }
+
+        let architectures = architectureReader.architectures(for: candidate.executableURL)
+        let signature = signatureInspector.inspect(appURL: candidate.appURL)
+        if useCache {
+            inspectionCache.store(
+                CachedInspection(architectures: architectures, signature: signature, cachedAt: now()),
+                for: cacheKey
+            )
+        }
+        return Installation(
+            productID: candidate.productID,
+            bundleID: candidate.metadata.bundleID,
+            appPath: candidate.appURL,
+            version: candidate.metadata.version,
+            build: candidate.metadata.build,
+            architectures: architectures,
+            signatureStatus: signature.status,
+            notarizationStatus: signature.notarization,
+            signingIdentifier: signature.signingIdentifier,
+            teamIdentifier: signature.teamIdentifier,
+            detectedAt: now()
+        )
+    }
+
+    private static func cacheKey(for candidate: ScanCandidate) -> String {
+        let path = candidate.appURL.standardizedFileURL.path
+        let modified = modificationTimestamp(for: candidate.appURL)
+        return "\(path)|\(candidate.metadata.version)|\(candidate.metadata.build)|\(modified)"
+    }
+
+    private static func modificationTimestamp(for appURL: URL) -> TimeInterval {
+        let infoURL = appURL.appendingPathComponent("Contents/Info.plist")
+        let values = try? infoURL.resourceValues(forKeys: [.contentModificationDateKey])
+        if let date = values?.contentModificationDate {
+            return date.timeIntervalSince1970
+        }
+        let appValues = try? appURL.resourceValues(forKeys: [.contentModificationDateKey])
+        return appValues?.contentModificationDate?.timeIntervalSince1970 ?? 0
     }
 
     private struct BundleMetadata {
@@ -459,5 +618,35 @@ public struct InstalledProductDiscoverer: Sendable {
             }
         }
         return result
+    }
+}
+
+private struct CachedInspection: Sendable {
+    let architectures: [ProductArchitecture]
+    let signature: ProductSignatureInspection
+    let cachedAt: Date
+}
+
+private final class InspectionCache: @unchecked Sendable {
+    private let storage = OSAllocatedUnfairLock<[String: CachedInspection]>(initialState: [:])
+
+    func value(for key: String, now: Date, ttl: TimeInterval) -> CachedInspection? {
+        storage.withLock { entries in
+            guard let cached = entries[key] else { return nil }
+            let age = now.timeIntervalSince(cached.cachedAt)
+            guard age >= 0, age <= ttl else {
+                entries.removeValue(forKey: key)
+                return nil
+            }
+            return cached
+        }
+    }
+
+    func store(_ value: CachedInspection, for key: String) {
+        storage.withLock { $0[key] = value }
+    }
+
+    func removeAll() {
+        storage.withLock { $0.removeAll() }
     }
 }

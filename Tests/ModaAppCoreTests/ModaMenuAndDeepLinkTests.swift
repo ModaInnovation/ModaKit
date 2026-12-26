@@ -360,14 +360,16 @@ struct ModaMenuAndDeepLinkTests {
             #expect(ProcessInfo.processInfo.systemUptime - start < 0.25)
         }
 
-        // Public sync claimInstance accepts explicit retryTimeout while keeping 3.0s default.
+        // Compatibility path: claimInstance(at:) still acquires immediately when the lock is free.
         let syncID = "com.modainnovation.test.sync.\(UUID().uuidString)"
-        defer {
-            if let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first {
-                try? FileManager.default.removeItem(at: caches.appendingPathComponent(syncID, isDirectory: true))
-            }
-        }
-        #expect(AppLaunch.interactive.claimInstance(bundleIdentifier: syncID, defaults: defaults, retryTimeout: 0.1))
+        let syncDirectory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent(syncID, isDirectory: true)
+        try FileManager.default.createDirectory(at: syncDirectory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: syncDirectory) }
+        #expect(AppLaunch.interactive.claimInstance(
+            at: syncDirectory.appendingPathComponent("instance.lock"),
+            reopen: {}
+        ))
         AppLaunch.releaseAllLocks()
     }
 

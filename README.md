@@ -25,7 +25,7 @@ Add `ModaKit` to your `Package.swift` and depend only on the products you need:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/ModaInnovation/ModaKit.git", from: "0.6.0"),
+    .package(url: "https://github.com/ModaInnovation/ModaKit.git", from: "0.6.1"),
 ],
 targets: [
     .executableTarget(

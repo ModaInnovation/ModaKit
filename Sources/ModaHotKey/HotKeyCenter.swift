@@ -484,6 +484,18 @@ private final class HotKeySystemObserverBox {
     isolated deinit { stop() }
 }
 
+/// Transient shortcut-recording modifiers. Kept off `HotKeyCenter.objectWillChange` so
+/// live `flagsChanged` updates only invalidate the active recorder, not every hotkey row.
+@MainActor
+internal final class HotKeyRecordingSessionState: ObservableObject {
+    @Published private(set) var modifiers: NSEvent.ModifierFlags = []
+
+    func setModifiers(_ flags: NSEvent.ModifierFlags) {
+        guard modifiers != flags else { return }
+        modifiers = flags
+    }
+}
+
 @MainActor
 public final class HotKeyCenter<Action: HotKeyAction>: ObservableObject {
     @Published public private(set) var bindings: [Action: KeyCombo]
@@ -491,7 +503,11 @@ public final class HotKeyCenter<Action: HotKeyAction>: ObservableObject {
     @Published public var editing: Action?
     @Published public var message: String = ""
     @Published public private(set) var messageAction: Action?
-    @Published public private(set) var recordingModifiers: NSEvent.ModifierFlags = []
+    /// Live modifier preview while recording. Updates publish on `recordingState`, not this object.
+    public private(set) var recordingModifiers: NSEvent.ModifierFlags {
+        get { recordingState.modifiers }
+        set { recordingState.setModifiers(newValue) }
+    }
 
     public var perform: ((Action) -> Void)?
     public var onFailure: ((Action?, KeyCombo?, HotKeyFailureReason) -> Void)?
@@ -513,6 +529,7 @@ public final class HotKeyCenter<Action: HotKeyAction>: ObservableObject {
     private var suspensionCount = 0
     private var recordingSessionID: UUID?
     private weak var recordingAnchorView: NSView?
+    internal let recordingState = HotKeyRecordingSessionState()
 
     public var isSuspended: Bool {
         suspensionCount > 0

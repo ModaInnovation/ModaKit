@@ -425,6 +425,7 @@ public struct ModaSettingsContainer<ID: Hashable, Content: View>: View {
                 width: sidebarWidth,
                 onSelect: onSelect
             )
+            .animation(ModaMotion.animation(ModaMotion.quick, reducedMotion: reducedMotion), value: selection)
 
             Rectangle()
                 .fill(ModaTheme.separator)
@@ -448,6 +449,7 @@ public struct ModaSettingsContainer<ID: Hashable, Content: View>: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.top, ModaSettingsLayout.titleBarHeight)
                 .padding(.bottom, 10)
+                .animation(ModaMotion.animation(ModaMotion.quick, reducedMotion: reducedMotion), value: selection)
 
                 ScrollViewReader { proxy in
                     ScrollView {
@@ -478,7 +480,6 @@ public struct ModaSettingsContainer<ID: Hashable, Content: View>: View {
         .foregroundStyle(ModaTheme.textPrimary)
         .tint(ModaTheme.accentFill)
         .ignoresSafeArea()
-        .animation(ModaMotion.animation(ModaMotion.quick, reducedMotion: reducedMotion), value: selection)
     }
 }
 

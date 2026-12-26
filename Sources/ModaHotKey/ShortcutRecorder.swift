@@ -272,14 +272,43 @@ private struct ManagedShortcutRecorderView<Action: HotKeyAction>: View {
 
     var body: some View {
         let isRecording = center.editing == action
+        Group {
+            if isRecording {
+                ActiveManagedShortcutRecorderView(
+                    action: action,
+                    center: center,
+                    recordingState: center.recordingState,
+                    allowClear: allowClear,
+                    allowReset: allowReset,
+                    showsInlineError: showsInlineError,
+                    anchorBox: anchorBox
+                )
+            } else {
+                managedRecorderContent(
+                    isRecording: false,
+                    activeModifiers: []
+                )
+            }
+        }
+        .onDisappear {
+            if center.editing == action {
+                center.cancelRecording()
+            }
+        }
+    }
+
+    private func managedRecorderContent(
+        isRecording: Bool,
+        activeModifiers: NSEvent.ModifierFlags
+    ) -> RecorderControlContent {
         let showsActionMessage = (isRecording || center.messageAction == action) && !center.message.isEmpty
-        RecorderControlContent(
+        return RecorderControlContent(
             title: action.title,
             currentCombo: center.bindings[action],
             defaultCombo: center.defaultCombo(for: action),
             isFailed: center.failed.contains(action),
             isRecording: isRecording,
-            activeModifiers: isRecording ? center.recordingModifiers : [],
+            activeModifiers: activeModifiers,
             activeError: showsActionMessage ? center.message : "",
             allowClear: allowClear,
             allowReset: allowReset,
@@ -304,11 +333,104 @@ private struct ManagedShortcutRecorderView<Action: HotKeyAction>: View {
                 _ = center.reset(action)
             }
         )
-        .onDisappear {
-            if center.editing == action {
-                center.cancelRecording()
+    }
+}
+
+/// Observes live modifier updates only while this action is the active recorder.
+private struct ActiveManagedShortcutRecorderView<Action: HotKeyAction>: View {
+    let action: Action
+    @ObservedObject var center: HotKeyCenter<Action>
+    @ObservedObject var recordingState: HotKeyRecordingSessionState
+    let allowClear: Bool
+    let allowReset: Bool
+    let showsInlineError: Bool
+    let anchorBox: RecorderAnchorBox
+
+    var body: some View {
+        let showsActionMessage = (center.editing == action || center.messageAction == action) && !center.message.isEmpty
+        RecorderControlContent(
+            title: action.title,
+            currentCombo: center.bindings[action],
+            defaultCombo: center.defaultCombo(for: action),
+            isFailed: center.failed.contains(action),
+            isRecording: true,
+            activeModifiers: recordingState.modifiers,
+            activeError: showsActionMessage ? center.message : "",
+            allowClear: allowClear,
+            allowReset: allowReset,
+            showsInlineError: showsInlineError,
+            locale: center.locale,
+            anchorBox: anchorBox,
+            onToggleRecording: {
+                if center.editing == action {
+                    center.cancelRecording()
+                } else {
+                    center.beginRecording(action, anchorView: anchorBox.view)
+                }
+            },
+            onClear: {
+                if center.editing == action {
+                    center.cancelRecording()
+                } else {
+                    center.assign(nil, to: action)
+                }
+            },
+            onReset: {
+                _ = center.reset(action)
             }
-        }
+        )
+    }
+}
+
+/// Type-erases the generic `Action` of a managed recorder while keeping `ShortcutRecorder`
+/// a non-generic public type. The erased body is a concrete `ManagedShortcutRecorderView`.
+@MainActor
+private class ManagedRecorderBox {
+    func makeView() -> AnyView {
+        AnyView(EmptyView())
+    }
+}
+
+@MainActor
+private final class ConcreteManagedRecorderBox<Action: HotKeyAction>: ManagedRecorderBox {
+    let action: Action
+    let center: HotKeyCenter<Action>
+    let allowClear: Bool
+    let allowReset: Bool
+    let showsInlineError: Bool
+
+    init(
+        action: Action,
+        center: HotKeyCenter<Action>,
+        allowClear: Bool,
+        allowReset: Bool,
+        showsInlineError: Bool
+    ) {
+        self.action = action
+        self.center = center
+        self.allowClear = allowClear
+        self.allowReset = allowReset
+        self.showsInlineError = showsInlineError
+    }
+
+    override func makeView() -> AnyView {
+        AnyView(
+            ManagedShortcutRecorderView(
+                action: action,
+                center: center,
+                allowClear: allowClear,
+                allowReset: allowReset,
+                showsInlineError: showsInlineError
+            )
+        )
+    }
+}
+
+private struct ManagedRecorderHost: View {
+    let box: ManagedRecorderBox
+
+    var body: some View {
+        box.makeView()
     }
 }
 
@@ -511,7 +633,12 @@ private struct StandaloneShortcutRecorderView: View {
 }
 
 public struct ShortcutRecorder: View {
-    private let contentBuilder: () -> AnyView
+    private enum Content {
+        case standalone(StandaloneShortcutRecorderView)
+        case managed(ManagedRecorderHost)
+    }
+
+    private let content: Content
     private let disappearHandler: @MainActor () -> Void
 
     public init(
@@ -528,23 +655,21 @@ public struct ShortcutRecorder: View {
         onError: ((String) -> Void)? = nil
     ) {
         ModaHotKeyLocalization.register()
-        self.contentBuilder = {
-            AnyView(
-                StandaloneShortcutRecorderView(
-                    combo: combo,
-                    title: title,
-                    defaultCombo: defaultCombo,
-                    isFailed: isFailed,
-                    allowClear: allowClear,
-                    allowReset: allowReset,
-                    showsInlineError: showsInlineError,
-                    policy: policy,
-                    locale: locale,
-                    validate: validate,
-                    onError: onError
-                )
+        self.content = .standalone(
+            StandaloneShortcutRecorderView(
+                combo: combo,
+                title: title,
+                defaultCombo: defaultCombo,
+                isFailed: isFailed,
+                allowClear: allowClear,
+                allowReset: allowReset,
+                showsInlineError: showsInlineError,
+                policy: policy,
+                locale: locale,
+                validate: validate,
+                onError: onError
             )
-        }
+        )
         self.disappearHandler = {}
     }
 
@@ -557,9 +682,9 @@ public struct ShortcutRecorder: View {
         showsInlineError: Bool = true
     ) {
         ModaHotKeyLocalization.register()
-        self.contentBuilder = {
-            AnyView(
-                ManagedShortcutRecorderView(
+        self.content = .managed(
+            ManagedRecorderHost(
+                box: ConcreteManagedRecorderBox(
                     action: action,
                     center: center,
                     allowClear: allowClear,
@@ -567,7 +692,7 @@ public struct ShortcutRecorder: View {
                     showsInlineError: showsInlineError
                 )
             )
-        }
+        )
         self.disappearHandler = {
             if center.editing == action {
                 center.cancelRecording()
@@ -575,8 +700,14 @@ public struct ShortcutRecorder: View {
         }
     }
 
+    @ViewBuilder
     public var body: some View {
-        contentBuilder()
+        switch content {
+        case .standalone(let view):
+            view
+        case .managed(let host):
+            host
+        }
     }
 
     @MainActor

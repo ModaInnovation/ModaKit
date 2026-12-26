@@ -1,4 +1,3 @@
-import AppKit
 import ModaAppCore
 import ModaDesign
 import SwiftUI
@@ -8,6 +7,14 @@ private typealias ViewState<Value> = SwiftUI.State<Value>
 private struct FeedbackBannerState: Equatable {
     let tone: ModaBannerTone
     let message: String
+}
+
+private enum FeedbackInputField: Hashable {
+    case title
+    case summary
+    case steps
+    case expected
+    case actual
 }
 
 public struct ModaDiagnosticsSection: View {
@@ -47,7 +54,7 @@ public struct ModaDiagnosticsSection: View {
                 "bubble.left.and.exclamationmark.bubble.right",
                 detail: ModaDiagnosticsLocalization.localized("反馈问题或提供改进建议，诊断信息会自动脱敏。", in: locale)
             ) {
-                HStack(spacing: ModaSpacing.xs) {
+                HStack(alignment: .center, spacing: ModaSpacing.xs) {
                     Button(ModaDiagnosticsLocalization.localized("反馈问题…", in: locale)) {
                         if let onOpenFeedbackSheet {
                             onOpenFeedbackSheet()
@@ -78,38 +85,35 @@ public struct ModaDiagnosticsSection: View {
                         Link(ModaDiagnosticsLocalization.localized("提交 GitHub Issue", in: locale), destination: config.issueURL)
                     } label: {
                         Image(systemName: "ellipsis")
-                            .font(.system(size: 13, weight: .medium))
-                            .frame(width: 24, height: 24)
+                            .font(.system(size: 13, weight: .semibold))
+                            .accessibilityHidden(true)
                     }
-                    .tint(ModaTheme.textSecondary)
-                    .menuStyle(.borderlessButton)
+                    .menuStyle(.button)
                     .menuIndicator(.hidden)
-                    .frame(width: 28, height: 28)
-                    .background(ModaTheme.surfaceWell, in: RoundedRectangle(cornerRadius: ModaRadius.control, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: ModaRadius.control, style: .continuous)
-                            .strokeBorder(ModaTheme.separator, lineWidth: 0.75)
-                    )
+                    .buttonStyle(ActionStyle())
+                    .fixedSize()
                     .accessibilityLabel(ModaDiagnosticsLocalization.localized("更多操作", in: locale))
                     .help(ModaDiagnosticsLocalization.localized("更多操作", in: locale))
                 }
             }
 
             if isExporting {
+                ModaSettingsDivider()
                 ModaInlineBanner(
                     tone: .info,
                     message: ModaDiagnosticsLocalization.localized("正在导出诊断包…", in: locale),
                     locale: locale
                 )
-                .padding(.bottom, ModaSpacing.sm)
+                .padding(.vertical, ModaSpacing.sm)
             } else if let banner {
+                ModaSettingsDivider()
                 ModaInlineBanner(
                     tone: banner.tone,
                     message: banner.message,
                     locale: locale,
                     onDismiss: { self.banner = nil }
                 )
-                .padding(.bottom, ModaSpacing.sm)
+                .padding(.vertical, ModaSpacing.sm)
             }
         }
         .sheet(isPresented: $showingFeedbackSheet) {
@@ -205,7 +209,9 @@ public struct ModaFeedbackView: View {
     @ViewState private var showDetails: Bool
     @ViewState private var showDiagnosticBreakdown = false
     @ViewState private var cachedErrorCount = 0
+    @FocusState private var focusedField: FeedbackInputField?
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reducedMotion
 
     public init(
         config: FeedbackConfig,
@@ -264,12 +270,16 @@ public struct ModaFeedbackView: View {
                     .foregroundStyle(ModaTheme.textSecondary)
             }
             .padding(.horizontal, 22)
-            .padding(.top, 20)
+            .padding(.top, 18)
             .padding(.bottom, 14)
+
+            Rectangle()
+                .fill(ModaTheme.separator)
+                .frame(height: 0.75)
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    ModaSettingsCard(paddingHorizontal: 14, paddingVertical: 6) {
+                    ModaSettingsCard(paddingHorizontal: 14, paddingVertical: 0) {
                         ModaSettingRow(ModaDiagnosticsLocalization.localized("类型", in: locale)) {
                             ModaMenuPicker(
                                 ModaDiagnosticsLocalization.localized("类型", in: locale),
@@ -282,7 +292,7 @@ public struct ModaFeedbackView: View {
 
                         ModaSettingsDivider()
 
-                        VStack(alignment: .leading, spacing: 10) {
+                        VStack(alignment: .leading, spacing: 12) {
                             fieldBlock(label: ModaDiagnosticsLocalization.localized("问题标题", in: locale)) {
                                 TextField(
                                     ModaDiagnosticsLocalization.localized("简述遇到的问题或建议", in: locale),
@@ -290,9 +300,10 @@ public struct ModaFeedbackView: View {
                                 )
                                 .textFieldStyle(.plain)
                                 .font(ModaTypography.body)
+                                .focused($focusedField, equals: .title)
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 8)
-                                .background(inputBackground)
+                                .background(inputBackground(focused: focusedField == .title))
                                 .accessibilityLabel(ModaDiagnosticsLocalization.localized("问题标题", in: locale))
                             }
 
@@ -305,14 +316,21 @@ public struct ModaFeedbackView: View {
                                 .textFieldStyle(.plain)
                                 .font(ModaTypography.body)
                                 .lineLimit(3...6)
+                                .focused($focusedField, equals: .summary)
+                                .frame(maxWidth: .infinity, alignment: .topLeading)
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 8)
-                                .background(inputBackground)
+                                .background(inputBackground(focused: focusedField == .summary))
                                 .accessibilityLabel(ModaDiagnosticsLocalization.localized("问题描述", in: locale))
                             }
 
-                            DisclosureGroup(isExpanded: $showDetails) {
-                                VStack(alignment: .leading, spacing: 10) {
+                            disclosureButton(
+                                title: ModaDiagnosticsLocalization.localized("补充详细排查信息（可选）", in: locale),
+                                isExpanded: $showDetails
+                            )
+
+                            if showDetails {
+                                VStack(alignment: .leading, spacing: 12) {
                                     fieldBlock(label: ModaDiagnosticsLocalization.localized("复现步骤", in: locale)) {
                                         TextField(
                                             ModaDiagnosticsLocalization.localized("复现步骤", in: locale),
@@ -322,9 +340,11 @@ public struct ModaFeedbackView: View {
                                         .textFieldStyle(.plain)
                                         .font(ModaTypography.body)
                                         .lineLimit(2...5)
+                                        .focused($focusedField, equals: .steps)
+                                        .frame(maxWidth: .infinity, minHeight: 52, alignment: .topLeading)
                                         .padding(.horizontal, 10)
                                         .padding(.vertical, 8)
-                                        .background(inputBackground)
+                                        .background(inputBackground(focused: focusedField == .steps))
                                         .accessibilityLabel(ModaDiagnosticsLocalization.localized("复现步骤", in: locale))
                                     }
 
@@ -338,11 +358,14 @@ public struct ModaFeedbackView: View {
                                             .textFieldStyle(.plain)
                                             .font(ModaTypography.body)
                                             .lineLimit(2...4)
+                                            .focused($focusedField, equals: .expected)
+                                            .frame(maxWidth: .infinity, minHeight: 52, alignment: .topLeading)
                                             .padding(.horizontal, 10)
                                             .padding(.vertical, 8)
-                                            .background(inputBackground)
+                                            .background(inputBackground(focused: focusedField == .expected))
                                             .accessibilityLabel(ModaDiagnosticsLocalization.localized("预期结果", in: locale))
                                         }
+                                        .frame(maxWidth: .infinity, alignment: .leading)
 
                                         fieldBlock(label: ModaDiagnosticsLocalization.localized("实际结果", in: locale)) {
                                             TextField(
@@ -353,25 +376,22 @@ public struct ModaFeedbackView: View {
                                             .textFieldStyle(.plain)
                                             .font(ModaTypography.body)
                                             .lineLimit(2...4)
+                                            .focused($focusedField, equals: .actual)
+                                            .frame(maxWidth: .infinity, minHeight: 52, alignment: .topLeading)
                                             .padding(.horizontal, 10)
                                             .padding(.vertical, 8)
-                                            .background(inputBackground)
+                                            .background(inputBackground(focused: focusedField == .actual))
                                             .accessibilityLabel(ModaDiagnosticsLocalization.localized("实际结果", in: locale))
                                         }
+                                        .frame(maxWidth: .infinity, alignment: .leading)
                                     }
                                 }
-                                .padding(.top, 8)
-                            } label: {
-                                Text(ModaDiagnosticsLocalization.localized("补充详细排查信息（可选）", in: locale))
-                                    .font(.system(size: 12.5, weight: .medium))
-                                    .foregroundStyle(ModaTheme.textSecondary)
                             }
-                            .padding(.top, 2)
                         }
-                        .padding(.vertical, 10)
+                        .padding(.vertical, 12)
                     }
 
-                    ModaSettingsCard(paddingHorizontal: 14, paddingVertical: 4) {
+                    ModaSettingsCard(paddingHorizontal: 14, paddingVertical: 0) {
                         ModaSettingRow(
                             ModaDiagnosticsLocalization.localized("附带脱敏诊断信息", in: locale),
                             detail: ModaDiagnosticsLocalization.localized("包含环境摘要、近期错误日志与应用诊断状态。", in: locale)
@@ -387,51 +407,63 @@ public struct ModaFeedbackView: View {
                         if includesAnyDiagnostics.wrappedValue {
                             ModaSettingsDivider()
 
-                            DisclosureGroup(isExpanded: $showDiagnosticBreakdown) {
-                                VStack(alignment: .leading, spacing: 0) {
-                                    ModaSettingRow(ModaDiagnosticsLocalization.localized("包含环境信息", in: locale)) {
-                                        Toggle(
-                                            ModaDiagnosticsLocalization.localized("包含环境信息", in: locale),
-                                            isOn: $draft.includeEnvironment
-                                        )
-                                        .labelsHidden()
-                                        .accessibilityLabel(ModaDiagnosticsLocalization.localized("包含环境信息", in: locale))
-                                    }
+                            disclosureButton(
+                                title: ModaDiagnosticsLocalization.localized("自定义附带内容", in: locale),
+                                isExpanded: $showDiagnosticBreakdown,
+                                minHeight: ModaSettingsLayout.rowMinHeight
+                            )
 
+                            if showDiagnosticBreakdown {
+                                ModaSettingsDivider()
+
+                                ModaSettingRow(ModaDiagnosticsLocalization.localized("包含环境信息", in: locale)) {
+                                    Toggle(
+                                        ModaDiagnosticsLocalization.localized("包含环境信息", in: locale),
+                                        isOn: $draft.includeEnvironment
+                                    )
+                                    .labelsHidden()
+                                    .accessibilityLabel(ModaDiagnosticsLocalization.localized("包含环境信息", in: locale))
+                                }
+
+                                ModaSettingsDivider()
+
+                                ModaSettingRow(
+                                    ModaDiagnosticsLocalization.localized("包含最近错误日志", in: locale),
+                                    detail: errorDetail
+                                ) {
+                                    Toggle(
+                                        ModaDiagnosticsLocalization.localized("包含最近错误日志", in: locale),
+                                        isOn: $draft.includeRecentErrors
+                                    )
+                                    .labelsHidden()
+                                    .accessibilityLabel(ModaDiagnosticsLocalization.localized("包含最近错误日志", in: locale))
+                                }
+
+                                if extraSectionsProvider != nil {
                                     ModaSettingsDivider()
 
-                                    ModaSettingRow(
-                                        ModaDiagnosticsLocalization.localized("包含最近错误日志", in: locale),
-                                        detail: errorDetail
-                                    ) {
+                                    ModaSettingRow(ModaDiagnosticsLocalization.localized("包含应用诊断快照", in: locale)) {
                                         Toggle(
-                                            ModaDiagnosticsLocalization.localized("包含最近错误日志", in: locale),
-                                            isOn: $draft.includeRecentErrors
+                                            ModaDiagnosticsLocalization.localized("包含应用诊断快照", in: locale),
+                                            isOn: $draft.includeExtraSections
                                         )
                                         .labelsHidden()
-                                        .accessibilityLabel(ModaDiagnosticsLocalization.localized("包含最近错误日志", in: locale))
-                                    }
-
-                                    if extraSectionsProvider != nil {
-                                        ModaSettingsDivider()
-
-                                        ModaSettingRow(ModaDiagnosticsLocalization.localized("包含应用诊断快照", in: locale)) {
-                                            Toggle(
-                                                ModaDiagnosticsLocalization.localized("包含应用诊断快照", in: locale),
-                                                isOn: $draft.includeExtraSections
-                                            )
-                                            .labelsHidden()
-                                            .accessibilityLabel(ModaDiagnosticsLocalization.localized("包含应用诊断快照", in: locale))
-                                        }
+                                        .accessibilityLabel(ModaDiagnosticsLocalization.localized("包含应用诊断快照", in: locale))
                                     }
                                 }
-                                .padding(.top, 4)
-                            } label: {
-                                Text(ModaDiagnosticsLocalization.localized("自定义附带内容", in: locale))
-                                    .font(.system(size: 12, weight: .medium))
-                                    .foregroundStyle(ModaTheme.textSecondary)
                             }
-                            .padding(.vertical, 8)
+                        }
+
+                        ModaSettingsDivider()
+
+                        ModaSettingRow(
+                            ModaDiagnosticsLocalization.localized("诊断包", in: locale),
+                            detail: ModaDiagnosticsLocalization.localized("打包脱敏后的环境信息、错误日志与诊断快照，便于离线排查。", in: locale)
+                        ) {
+                            Button(ModaDiagnosticsLocalization.localized("导出诊断包…", in: locale), action: exportBundle)
+                                .buttonStyle(ActionStyle())
+                                .disabled(isPresentingExportPanel || isExporting)
+                                .accessibilityLabel(ModaDiagnosticsLocalization.localized("导出诊断包…", in: locale))
                         }
                     }
 
@@ -451,6 +483,7 @@ public struct ModaFeedbackView: View {
                     }
                 }
                 .padding(.horizontal, 22)
+                .padding(.top, 14)
                 .padding(.bottom, 16)
             }
             .scrollBounceBehavior(.basedOnSize)
@@ -459,7 +492,7 @@ public struct ModaFeedbackView: View {
                 .fill(ModaTheme.separator)
                 .frame(height: 0.75)
 
-            HStack(spacing: ModaSpacing.sm) {
+            HStack(alignment: .center, spacing: ModaSpacing.sm) {
                 if showsCloseButton {
                     Button(locale.localized("关闭")) {
                         if let onDismiss {
@@ -475,17 +508,18 @@ public struct ModaFeedbackView: View {
                 Spacer(minLength: ModaSpacing.sm)
 
                 Menu {
-                    Button(ModaDiagnosticsLocalization.localized("导出诊断包…", in: locale), action: exportBundle)
-                        .disabled(isPresentingExportPanel || isExporting)
-
                     Button(ModaDiagnosticsLocalization.localized("复制报告", in: locale), action: copyReport)
 
                     Button(ModaDiagnosticsLocalization.localized("复制环境信息", in: locale), action: copyEnvironmentInfo)
 
                     if config.supportEmail != nil {
-                        Divider()
                         Button(ModaDiagnosticsLocalization.localized("发送邮件", in: locale), action: openEmail)
                     }
+
+                    Divider()
+
+                    Button(ModaDiagnosticsLocalization.localized("导出诊断包…", in: locale), action: exportBundle)
+                        .disabled(isPresentingExportPanel || isExporting)
                 } label: {
                     HStack(spacing: 4) {
                         Text(ModaDiagnosticsLocalization.localized("更多", in: locale))
@@ -493,18 +527,11 @@ public struct ModaFeedbackView: View {
                             .font(.system(size: 10, weight: .semibold))
                             .accessibilityHidden(true)
                     }
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(ModaTheme.textPrimary)
-                    .padding(.horizontal, 12)
-                    .frame(height: 28)
-                    .background(ModaTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: ModaRadius.control, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: ModaRadius.control, style: .continuous)
-                            .strokeBorder(ModaTheme.separator, lineWidth: 0.75)
-                    )
                 }
-                .menuStyle(.borderlessButton)
+                .menuStyle(.button)
                 .menuIndicator(.hidden)
+                .buttonStyle(ActionStyle())
+                .fixedSize()
                 .accessibilityLabel(ModaDiagnosticsLocalization.localized("更多操作", in: locale))
 
                 Button(ModaDiagnosticsLocalization.localized("提交 GitHub Issue", in: locale), action: openGitHubIssue)
@@ -513,7 +540,7 @@ public struct ModaFeedbackView: View {
             .padding(.horizontal, 22)
             .padding(.vertical, 14)
         }
-        .frame(minWidth: 540, idealWidth: 580, minHeight: 440, idealHeight: 520)
+        .frame(minWidth: 540, idealWidth: 580, minHeight: 500, idealHeight: 620)
         .background(ModaTheme.surfaceWindow)
         .foregroundStyle(ModaTheme.textPrimary)
         .tint(ModaTheme.accentFill)
@@ -522,11 +549,22 @@ public struct ModaFeedbackView: View {
         }
     }
 
-    private var inputBackground: some View {
+    private func inputBackground(focused: Bool) -> some View {
         let shape = RoundedRectangle(cornerRadius: ModaRadius.control, style: .continuous)
         return shape
             .fill(ModaTheme.surfaceWindow)
-            .overlay(shape.strokeBorder(ModaTheme.separator, lineWidth: 0.75))
+            .overlay(
+                shape.strokeBorder(
+                    focused ? ModaTheme.selectedBorder : ModaTheme.separator,
+                    lineWidth: focused ? 1.25 : 0.75
+                )
+            )
+            .overlay(
+                shape.strokeBorder(
+                    focused ? ModaTheme.accent.opacity(0.35) : Color.clear,
+                    lineWidth: focused ? 3 : 0
+                )
+            )
     }
 
     private func fieldBlock<Content: View>(
@@ -539,6 +577,41 @@ public struct ModaFeedbackView: View {
                 .foregroundStyle(ModaTheme.textSecondary)
             content()
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func disclosureButton(
+        title: String,
+        isExpanded: Binding<Bool>,
+        minHeight: CGFloat = 28
+    ) -> some View {
+        Button {
+            if reducedMotion {
+                isExpanded.wrappedValue.toggle()
+            } else {
+                withAnimation(ModaMotion.quick) {
+                    isExpanded.wrappedValue.toggle()
+                }
+            }
+        } label: {
+            HStack(spacing: ModaSpacing.sm) {
+                Text(title)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(ModaTheme.textSecondary)
+                    .multilineTextAlignment(.leading)
+                Spacer(minLength: ModaSpacing.sm)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(ModaTheme.textTertiary)
+                    .rotationEffect(.degrees(isExpanded.wrappedValue ? 90 : 0))
+                    .accessibilityHidden(true)
+            }
+            .frame(maxWidth: .infinity, minHeight: minHeight, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(isExpanded.wrappedValue ? .isSelected : [])
     }
 
     @MainActor

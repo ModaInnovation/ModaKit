@@ -1,5 +1,5 @@
 import AppKit
-import CoreGraphics
+@preconcurrency import CoreGraphics
 import SwiftUI
 
 public enum ModaIconName: String, CaseIterable, Hashable, Sendable {
@@ -12,14 +12,18 @@ public enum ModaIconName: String, CaseIterable, Hashable, Sendable {
 
     /// Vector path drawn strictly on a `0 0 24 24` y-down Lucide wireframe grid.
     public var cgPath: CGPath {
-        Self.cachedCGPaths[self] ?? makeCGPath()
+        Self.cachedCGPaths[self]?.path ?? makeCGPath()
     }
 
-    private static let cachedCGPaths: [ModaIconName: CGPath] = {
-        var paths: [ModaIconName: CGPath] = [:]
+    private struct CachedIconPath: @unchecked Sendable {
+        let path: CGPath
+    }
+
+    private static let cachedCGPaths: [ModaIconName: CachedIconPath] = {
+        var paths: [ModaIconName: CachedIconPath] = [:]
         paths.reserveCapacity(ModaIconName.allCases.count)
         for name in ModaIconName.allCases {
-            paths[name] = name.makeCGPath()
+            paths[name] = CachedIconPath(path: name.makeCGPath())
         }
         return paths
     }()
@@ -167,7 +171,7 @@ private struct ModaIconShape: Shape {
 }
 
 public struct ModaIcon: View {
-    public static let gridSize: CGFloat = 24
+    nonisolated public static let gridSize: CGFloat = 24
     public let name: ModaIconName
     public let size: CGFloat
     public let strokeWidth: CGFloat

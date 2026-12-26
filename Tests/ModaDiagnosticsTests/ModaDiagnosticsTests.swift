@@ -2,9 +2,18 @@ import AppKit
 import Foundation
 import ModaAppCore
 import ModaDesign
-import ModaUpdate
 import Testing
 @testable import ModaDiagnostics
+
+/// Mirrors `ModaUpdate.UpdateEvent` case labels so diagnostics tests can cover
+/// `recordUpdateEvent` / `updateEventHandler` without compiling Sparkle.
+private enum UpdateEventMirror {
+    case started
+    case updateAvailable(String)
+    case blocked(String)
+    case error(String)
+    case startFailed(String)
+}
 
 private func makeLocale(_ language: ModaLanguage) -> ModaLocale {
     let suiteName = "ModaDiagnosticsTests.locale.\(UUID().uuidString)"
@@ -239,8 +248,8 @@ struct ModaDiagnosticsTests {
         #expect(fm.fileExists(atPath: zeroBackupDir.appendingPathComponent("zero.log").path))
         #expect(!fm.fileExists(atPath: zeroBackupDir.appendingPathComponent("zero.log.1").path))
 
-        // Seamless ModaUpdate.UpdateEvent integration
-        let updateHandler: (UpdateEvent) -> Void = center.updateEventHandler()
+        // Mirror ModaUpdate.UpdateEvent case labels without depending on ModaUpdate/Sparkle.
+        let updateHandler: (UpdateEventMirror) -> Void = center.updateEventHandler()
         updateHandler(.started)
         updateHandler(.updateAvailable("0.8.0"))
         updateHandler(.blocked("Recording in progress"))

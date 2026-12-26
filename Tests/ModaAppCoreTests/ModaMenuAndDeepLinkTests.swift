@@ -315,17 +315,17 @@ struct ModaMenuAndDeepLinkTests {
         #expect(mainTicks >= 3)
 
         // Cancelled task returns nil quickly without reopening.
-        var reopenedOnCancel = false
+        let reopenedOnCancel = OSAllocatedUnfairLock(initialState: false)
         let waiter = Task {
-            await AppLaunch.interactive.acquireLockAsync(at: lockURL, retryTimeout: 2.0, retryInterval: 0.05) {
-                reopenedOnCancel = true
+            await AppLaunch.interactive.acquireLockAsync(at: lockURL, retryTimeout: 2.0, retryInterval: 0.05) { @Sendable in
+                reopenedOnCancel.withLock { $0 = true }
             }
         }
         try? await Task.sleep(nanoseconds: 25_000_000)
         waiter.cancel()
         let cancelledFD = await waiter.value
         #expect(cancelledFD == nil)
-        #expect(!reopenedOnCancel)
+        #expect(!reopenedOnCancel.withLock { $0 })
 
         // Pre-cancelled claimInstanceAsync suppresses onReopenFailure and does not acquire/leak lock.
         AppLaunch.releaseAllLocks()
@@ -355,7 +355,7 @@ struct ModaMenuAndDeepLinkTests {
         for badTimeout in [Double.nan, .infinity, -1.0] {
             let start = ProcessInfo.processInfo.systemUptime
             let syncFD = AppLaunch.background.acquireLock(at: busyURL, retryTimeout: badTimeout, retryInterval: .nan, reopen: {})
-            let asyncFD = await AppLaunch.background.acquireLockAsync(at: busyURL, retryTimeout: badTimeout, retryInterval: .infinity, reopen: {})
+            let asyncFD = await AppLaunch.background.acquireLockAsync(at: busyURL, retryTimeout: badTimeout, retryInterval: .infinity, reopen: { @Sendable in })
             #expect(syncFD == nil && asyncFD == nil)
             #expect(ProcessInfo.processInfo.systemUptime - start < 0.25)
         }
@@ -381,7 +381,7 @@ struct ModaMenuAndDeepLinkTests {
 
         let center = NotificationCenter()
         let prefsLock = LockedLanguages(["zh-Hans"])
-        var notifications = 0
+        let notifications = OSAllocatedUnfairLock(initialState: 0)
 
         let token: NSObjectProtocol
         weak var weakLocale: ModaLocale?
@@ -394,7 +394,7 @@ struct ModaMenuAndDeepLinkTests {
             )
             weakLocale = locale
             token = center.addObserver(forName: ModaLocale.changedNotification, object: locale, queue: nil) { _ in
-                notifications += 1
+                notifications.withLock { $0 += 1 }
             }
             #expect(locale.language == .chinese)
 
@@ -402,20 +402,20 @@ struct ModaMenuAndDeepLinkTests {
             prefsLock.set(["en-US"])
             center.post(name: NSLocale.currentLocaleDidChangeNotification, object: nil)
             #expect(locale.language == .english)
-            #expect(notifications == 1)
+            #expect(notifications.withLock { $0 } == 1)
 
             // Posting again with no change does not fire duplicate notification.
             center.post(name: NSLocale.currentLocaleDidChangeNotification, object: nil)
-            #expect(notifications == 1)
+            #expect(notifications.withLock { $0 } == 1)
 
             // Pinned preference ignores system locale change notification.
             locale.preference = .chinese
             #expect(locale.language == .chinese)
-            let countBeforePinned = notifications
+            let countBeforePinned = notifications.withLock { $0 }
             prefsLock.set(["en-US"])
             center.post(name: NSLocale.currentLocaleDidChangeNotification, object: nil)
             #expect(locale.language == .chinese)
-            #expect(notifications == countBeforePinned)
+            #expect(notifications.withLock { $0 } == countBeforePinned)
         }
         center.removeObserver(token)
         #expect(weakLocale == nil)
@@ -432,9 +432,9 @@ struct ModaMenuAndDeepLinkTests {
             notificationCenter: center,
             observeSystemLocaleChanges: false
         )
-        var observedSnap: (ModaLanguage, ModaLanguage)?
+        let observedSnap = OSAllocatedUnfairLock<(ModaLanguage, ModaLanguage)?>(initialState: nil)
         let atomicToken = center.addObserver(forName: ModaLocale.changedNotification, object: atomicLocale, queue: nil) { _ in
-            observedSnap = atomicLocale.snapshot
+            observedSnap.withLock { $0 = atomicLocale.snapshot }
         }
         defer { center.removeObserver(atomicToken) }
         let tracked = OSAllocatedUnfairLock(initialState: false)
@@ -446,7 +446,7 @@ struct ModaMenuAndDeepLinkTests {
         }
         atomicLocale.preference = .english
         #expect(tracked.withLock { $0 })
-        #expect(observedSnap?.0 == .english && observedSnap?.1 == .english)
+        #expect(observedSnap.withLock { $0?.0 == .english && $0?.1 == .english })
 
         // Concurrent read/write/refresh stress test.
         let stressLocale = ModaLocale(

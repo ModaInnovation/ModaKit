@@ -19,7 +19,11 @@ public enum ModaPermissionKind: String, CaseIterable, Hashable, Sendable, Identi
     public static let fullDiskAccessSettingsURL = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")!
     internal static let notificationRefreshMinimumInterval: TimeInterval = 1.0
     private static let notificationCache = OSAllocatedUnfairLock<(status: ModaPermissionStatus, auth: UNAuthorizationStatus?)>(initialState: (.unknown, nil))
-    private static let notificationObservers = OSAllocatedUnfairLock<[UUID: @MainActor () -> Void]>(initialState: [:])
+    private struct NotificationStatusObserver: @unchecked Sendable {
+        let handler: @MainActor () -> Void
+    }
+
+    private static let notificationObservers = OSAllocatedUnfairLock<[UUID: NotificationStatusObserver]>(initialState: [:])
     private static let notificationRefreshState = OSAllocatedUnfairLock<NotificationRefreshState>(initialState: NotificationRefreshState())
     private static let notificationTestingOverrides = OSAllocatedUnfairLock<NotificationTestingOverrides>(initialState: NotificationTestingOverrides())
     private static var isBundledApp: Bool {
@@ -27,15 +31,15 @@ public enum ModaPermissionKind: String, CaseIterable, Hashable, Sendable, Identi
         return Bundle.main.bundleURL.pathExtension == "app" && Bundle.main.bundleIdentifier != nil
     }
 
-    private struct NotificationRefreshState {
+    private struct NotificationRefreshState: Sendable {
         var inFlight = false
         var lastStartedAt: Date?
         var requestCount = 0
     }
 
-    private struct NotificationTestingOverrides {
+    private struct NotificationTestingOverrides: @unchecked Sendable {
         var treatAsBundledApp = false
-        var fetcher: (@escaping @Sendable (UNAuthorizationStatus) -> Void) -> Void = { completion in
+        var fetcher: @Sendable (@escaping @Sendable (UNAuthorizationStatus) -> Void) -> Void = { completion in
             UNUserNotificationCenter.current().getNotificationSettings { settings in
                 completion(settings.authorizationStatus)
             }
@@ -154,6 +158,7 @@ public enum ModaPermissionKind: String, CaseIterable, Hashable, Sendable, Identi
                 }
                 return false
             }
+            let openerBox = NotificationSettingsOpener(opener)
             UNUserNotificationCenter.current().getNotificationSettings { settings in
                 let auth = settings.authorizationStatus
                 let mapped = Self.mapNotificationStatus(auth)
@@ -162,8 +167,8 @@ public enum ModaPermissionKind: String, CaseIterable, Hashable, Sendable, Identi
                     switch auth {
                     case .authorized, .provisional, .ephemeral: break
                     case .notDetermined: Self.requestNotificationAuthorization()
-                    case .denied: _ = opener(Self.notificationsSettingsURL)
-                    @unknown default: _ = opener(Self.notificationsSettingsURL)
+                    case .denied: _ = openerBox.opener(Self.notificationsSettingsURL)
+                    @unknown default: _ = openerBox.opener(Self.notificationsSettingsURL)
                     }
                 }
             }
@@ -176,7 +181,8 @@ public enum ModaPermissionKind: String, CaseIterable, Hashable, Sendable, Identi
 
     internal static func addNotificationStatusObserver(_ handler: @escaping @MainActor () -> Void) -> UUID {
         let id = UUID()
-        notificationObservers.withLock { $0[id] = handler }
+        let observer = NotificationStatusObserver(handler: handler)
+        notificationObservers.withLock { $0[id] = observer }
         return id
     }
 
@@ -199,7 +205,7 @@ public enum ModaPermissionKind: String, CaseIterable, Hashable, Sendable, Identi
     }
 
     internal static func setNotificationSettingsFetcherForTesting(
-        _ fetcher: @escaping (@escaping @Sendable (UNAuthorizationStatus) -> Void) -> Void
+        _ fetcher: @escaping @Sendable (@escaping @Sendable (UNAuthorizationStatus) -> Void) -> Void
     ) {
         notificationTestingOverrides.withLock { $0.fetcher = fetcher }
     }
@@ -230,7 +236,7 @@ public enum ModaPermissionKind: String, CaseIterable, Hashable, Sendable, Identi
         let callbacks = notificationObservers.withLock { Array($0.values) }
         guard !callbacks.isEmpty else { return }
         Task { @MainActor in
-            for callback in callbacks { callback() }
+            for callback in callbacks { callback.handler() }
         }
     }
 
@@ -920,5 +926,13 @@ public final class PermissionMonitor {
         resources.stopPollingTask()
         pollProbeGeneration += 1
         pollProbeInFlight = false
+    }
+}
+
+private struct NotificationSettingsOpener: @unchecked Sendable {
+    let opener: @MainActor (URL) -> Bool
+
+    init(_ opener: @escaping @MainActor (URL) -> Bool) {
+        self.opener = opener
     }
 }

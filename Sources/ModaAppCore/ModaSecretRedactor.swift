@@ -14,9 +14,9 @@ public struct ModaSecretMatch: Equatable, Hashable, Sendable {
 }
 
 public enum ModaSecretRedactor {
-    private struct Rule {
-        let category: ModaSecretCategory, markers: [StaticString], ci: Bool, regex: NSRegularExpression, valGroup: Int?, check: ((String) -> Bool)?
-        init(_ c: ModaSecretCategory, _ m: [StaticString], ci: Bool = false, _ p: String, _ g: Int? = nil, _ v: ((String) -> Bool)? = nil) {
+    private struct Rule: @unchecked Sendable {
+        let category: ModaSecretCategory, markers: [StaticString], ci: Bool, regex: NSRegularExpression, valGroup: Int?, check: (@Sendable (String) -> Bool)?
+        init(_ c: ModaSecretCategory, _ m: [StaticString], ci: Bool = false, _ p: String, _ g: Int? = nil, _ v: (@Sendable (String) -> Bool)? = nil) {
             category = c; markers = m; self.ci = ci; valGroup = g; check = v; regex = compile(p)
         }
     }
@@ -210,7 +210,7 @@ public enum ModaSecretRedactor {
         return false
     }
 
-    private static func isValidOpenAIPayload(_ payload: String) -> Bool {
+    @Sendable private static func isValidOpenAIPayload(_ payload: String) -> Bool {
         guard isValidLegacyOpenAIPayload(payload) else { return false }
         guard payload.contains("-") || payload.contains("_") else { return true }
         return payload.split(whereSeparator: { $0 == "-" || $0 == "_" }).contains { part in
@@ -224,7 +224,7 @@ public enum ModaSecretRedactor {
         }
     }
 
-    private static func isValidLegacyOpenAIPayload(_ payload: String) -> Bool {
+    @Sendable private static func isValidLegacyOpenAIPayload(_ payload: String) -> Bool {
         guard payload.count >= 20, !isUUID(payload) else { return false }
         var hasL = false, digits = 0
         for b in payload.utf8 {
@@ -234,7 +234,7 @@ public enum ModaSecretRedactor {
         return hasL && digits >= 2 && shannonEntropy(payload) >= 3.0
     }
 
-    private static func isValidBearerToken(_ token: String) -> Bool {
+    @Sendable private static func isValidBearerToken(_ token: String) -> Bool {
         guard token.count >= 12, !isPlaceholderValue(token) else { return false }
         var hasL = false, hasU = false, hasD = false, hasSym = false, hasOther = false
         for b in token.utf8 {

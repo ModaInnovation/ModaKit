@@ -2,6 +2,7 @@ import AppKit
 import Combine
 import Foundation
 import ModaAppCore
+import os
 import Sparkle
 import Testing
 @testable import ModaUpdate
@@ -314,20 +315,20 @@ struct ModaUpdateTests {
         // 4. Successor instance detects relaunch, posts notification, and triggers reopen callback.
         let newCenter = UpdateCenter(bundle: .main, defaults: defaults, notificationCenter: customCenter)
         var reopenedCount = 0
-        var receivedNotification = false
+        let receivedNotification = OSAllocatedUnfairLock(initialState: false)
         let notifToken = NotificationCenter.default.addObserver(
             forName: UpdateCenter.didRelaunchAfterUpdateNotification,
             object: newCenter,
             queue: nil
         ) { _ in
-            receivedNotification = true
+            receivedNotification.withLock { $0 = true }
         }
         defer { NotificationCenter.default.removeObserver(notifToken) }
         newCenter.reopenAfterUpdateExecutor = { reopenedCount += 1 }
 
         let handled = newCenter.handlePendingUpdateRelaunchIfNeeded(now: t0.addingTimeInterval(3), scheduleReopen: false)
         #expect(handled)
-        #expect(receivedNotification)
+        #expect(receivedNotification.withLock { $0 })
         #expect(newCenter.didRelaunchAfterUpdate)
         #expect(newCenter.relaunchedFromVersion == oldCenter.version)
 

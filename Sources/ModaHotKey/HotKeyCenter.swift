@@ -41,8 +41,8 @@ public protocol HotKeyRegistrationBackend: AnyObject {
 internal final class CarbonHotKeyDispatcher {
     static let shared = CarbonHotKeyDispatcher()
 
-    typealias HandlerInstaller = (@escaping (OSType, UInt32) -> OSStatus) -> (OSStatus, EventHandlerRef?, AnyObject?)
-    typealias HandlerRemover = (EventHandlerRef?) -> Void
+    typealias HandlerInstaller = (@escaping @Sendable (OSType, UInt32) -> OSStatus) -> (OSStatus, EventHandlerRef?, AnyObject?)
+    typealias HandlerRemover = @Sendable (EventHandlerRef?) -> Void
 
     private struct BackendEntry {
         weak var owner: AnyObject?
@@ -110,7 +110,7 @@ internal final class CarbonHotKeyDispatcher {
     }
 
     init(
-        installEventHandler: ((@escaping (OSType, UInt32) -> OSStatus) -> (OSStatus, EventHandlerRef?))? = nil,
+        installEventHandler: ((@escaping @Sendable (OSType, UInt32) -> OSStatus) -> (OSStatus, EventHandlerRef?))? = nil,
         removeEventHandler: HandlerRemover? = nil
     ) {
         if let installEventHandler {
@@ -120,7 +120,7 @@ internal final class CarbonHotKeyDispatcher {
             }
         } else {
             self.installEventHandler = { callback in
-                final class Box { let cb: (OSType, UInt32) -> OSStatus; init(_ cb: @escaping (OSType, UInt32) -> OSStatus) { self.cb = cb } }
+                final class Box: @unchecked Sendable { let cb: @Sendable (OSType, UInt32) -> OSStatus; init(_ cb: @escaping @Sendable (OSType, UInt32) -> OSStatus) { self.cb = cb } }
                 let box = Box(callback)
                 var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
                 var ref: EventHandlerRef?
@@ -368,6 +368,7 @@ internal func isMouseEventInsideAnchor(_ event: NSEvent, anchorView: NSView?) ->
     return anchor.bounds.contains(localPoint)
 }
 
+@MainActor
 internal final class LocalKeyEventMonitor {
     private var token: Any?
     private var observers: [NSObjectProtocol] = []
@@ -377,17 +378,14 @@ internal final class LocalKeyEventMonitor {
         self.notificationCenter = notificationCenter
     }
 
-    @MainActor
     var isActive: Bool {
         token != nil || !observers.isEmpty
     }
 
-    @MainActor
     var observerCount: Int {
         observers.count
     }
 
-    @MainActor
     func start(
         onFocusLost: (@MainActor () -> Void)? = nil,
         handler: @escaping @MainActor (NSEvent) -> NSEvent?
@@ -399,13 +397,14 @@ internal final class LocalKeyEventMonitor {
         }
 
         if let onFocusLost {
+            let lostFocus = FocusLostHandler(onFocusLost)
             let resignKey = notificationCenter.addObserver(
                 forName: NSWindow.didResignKeyNotification,
                 object: nil,
                 queue: .main
             ) { _ in
                 MainActor.assumeIsolated {
-                    onFocusLost()
+                    lostFocus.handler()
                 }
             }
             let resignActive = notificationCenter.addObserver(
@@ -414,14 +413,13 @@ internal final class LocalKeyEventMonitor {
                 queue: .main
             ) { _ in
                 MainActor.assumeIsolated {
-                    onFocusLost()
+                    lostFocus.handler()
                 }
             }
             observers = [resignKey, resignActive]
         }
     }
 
-    @MainActor
     func stop() {
         if let token {
             NSEvent.removeMonitor(token)
@@ -435,22 +433,25 @@ internal final class LocalKeyEventMonitor {
         }
     }
 
-    deinit {
+    isolated deinit {
         for observer in observers {
             notificationCenter.removeObserver(observer)
         }
-        guard let token else { return }
-        if Thread.isMainThread {
+        if let token {
             NSEvent.removeMonitor(token)
-        } else {
-            nonisolated(unsafe) let captured = token
-            DispatchQueue.main.async {
-                NSEvent.removeMonitor(captured)
-            }
         }
     }
 }
 
+private struct FocusLostHandler: @unchecked Sendable {
+    let handler: @MainActor () -> Void
+
+    init(_ handler: @escaping @MainActor () -> Void) {
+        self.handler = handler
+    }
+}
+
+@MainActor
 private final class HotKeySystemObserverBox {
     let workspaceNotificationCenter: NotificationCenter, inputSourceNotificationCenter: NotificationCenter
     var wakeObserver: NSObjectProtocol?, inputSourceObserver: NSObjectProtocol?
@@ -462,10 +463,16 @@ private final class HotKeySystemObserverBox {
 
     func start(onWake: @escaping @MainActor () -> Void, onInputSourceChanged: @escaping @MainActor () -> Void) {
         if wakeObserver == nil {
-            wakeObserver = workspaceNotificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { _ in MainActor.assumeIsolated(onWake) }
+            let wake = FocusLostHandler(onWake)
+            wakeObserver = workspaceNotificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { _ in
+                MainActor.assumeIsolated { wake.handler() }
+            }
         }
         if inputSourceObserver == nil {
-            inputSourceObserver = inputSourceNotificationCenter.addObserver(forName: Notification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String), object: nil, queue: .main) { _ in MainActor.assumeIsolated(onInputSourceChanged) }
+            let inputSource = FocusLostHandler(onInputSourceChanged)
+            inputSourceObserver = inputSourceNotificationCenter.addObserver(forName: Notification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String), object: nil, queue: .main) { _ in
+                MainActor.assumeIsolated { inputSource.handler() }
+            }
         }
     }
 
@@ -474,7 +481,7 @@ private final class HotKeySystemObserverBox {
         if let inputSourceObserver { inputSourceNotificationCenter.removeObserver(inputSourceObserver); self.inputSourceObserver = nil }
     }
 
-    deinit { stop() }
+    isolated deinit { stop() }
 }
 
 /// Transient shortcut-recording modifiers. Kept off `HotKeyCenter.objectWillChange` so
@@ -648,24 +655,12 @@ public final class HotKeyCenter<Action: HotKeyAction>: ObservableObject {
         )
     }
 
-    deinit {
+    isolated deinit {
         let id = ObjectIdentifier(self)
-        let session = recordingSessionID
-        if Thread.isMainThread {
-            MainActor.assumeIsolated {
-                if let session {
-                    HotKeyRecordingCoordinator.shared.endSession(session)
-                }
-                HotKeyRecordingCoordinator.shared.unregister(id: id)
-            }
-        } else {
-            DispatchQueue.main.async {
-                if let session {
-                    HotKeyRecordingCoordinator.shared.endSession(session)
-                }
-                HotKeyRecordingCoordinator.shared.unregister(id: id)
-            }
+        if let session = recordingSessionID {
+            HotKeyRecordingCoordinator.shared.endSession(session)
         }
+        HotKeyRecordingCoordinator.shared.unregister(id: id)
     }
 
     public func start() {

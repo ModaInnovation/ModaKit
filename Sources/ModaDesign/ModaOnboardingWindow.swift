@@ -141,7 +141,7 @@ public final class ModaOnboardingWindowController: NSWindowController {
     @available(*, unavailable)
     public required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
-    deinit { for observer in observers { NotificationCenter.default.removeObserver(observer) } }
+    isolated deinit { for observer in observers { NotificationCenter.default.removeObserver(observer) } }
 
     public func present() {
         guard let window else { return }

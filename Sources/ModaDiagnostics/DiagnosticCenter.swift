@@ -66,6 +66,11 @@ public final class DiagnosticCenter: @unchecked Sendable {
 
     private let state = OSAllocatedUnfairLock(initialState: MemoryState())
     private let ioQueue: DispatchQueue
+    /// Serial queue for sanitization, ring-buffer updates, and JSON encoding.
+    /// Kept separate from `ioQueue` so `record()` never waits behind disk writes.
+    private let prepareQueue: DispatchQueue
+    private let prepareQueueKey = DispatchSpecificKey<UInt8>()
+    private let jsonEncoder: JSONEncoder
     private let osLogger: Logger
 
     public var activeFileURL: URL {
@@ -91,12 +96,25 @@ public final class DiagnosticCenter: @unchecked Sendable {
         self.maxFileBytes = max(512, maxFileBytes)
         self.maxBackups = max(0, maxBackups)
         self.homeDirectory = homeDirectory
-        self.ioQueue = DispatchQueue(label: "com.modainnovation.modakit.diagnostics.\(Self.sanitizedSlug(resolvedAppName))", qos: .utility)
+        let slug = Self.sanitizedSlug(resolvedAppName)
+        self.ioQueue = DispatchQueue(label: "com.modainnovation.modakit.diagnostics.\(slug)", qos: .utility)
+        self.prepareQueue = DispatchQueue(label: "com.modainnovation.modakit.diagnostics.prepare.\(slug)", qos: .utility)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        self.jsonEncoder = encoder
 
         let loggerSubsystem = subsystem
             ?? bundle.bundleIdentifier
             ?? "com.modainnovation.\(Self.sanitizedSlug(resolvedAppName))"
         self.osLogger = Logger(subsystem: loggerSubsystem, category: "diagnostics")
+        prepareQueue.setSpecific(key: prepareQueueKey, value: 1)
+    }
+
+    private func onPrepareQueue<T>(_ work: () -> T) -> T {
+        if DispatchQueue.getSpecific(key: prepareQueueKey) != nil {
+            return work()
+        }
+        return prepareQueue.sync(execute: work)
     }
 
     internal func setBeforeDiskWriteHook(_ hook: (@Sendable () -> Void)?) {
@@ -151,46 +169,46 @@ public final class DiagnosticCenter: @unchecked Sendable {
         fields: [String: String] = [:],
         now: Date = Date()
     ) -> DiagnosticLogEntry {
-        let cleanCategory = DiagnosticRedactor.sanitizeValue(category, maxLength: 40, home: homeDirectory)
-        let cleanEvent = DiagnosticRedactor.sanitizeValue(event, maxLength: 64, home: homeDirectory)
-        let cleanFields = DiagnosticRedactor.sanitizeFields(fields, home: homeDirectory)
-        let entry = DiagnosticLogEntry(
-            timestamp: Self.isoString(now),
-            level: level,
-            category: cleanCategory,
-            event: cleanEvent,
-            fields: cleanFields
-        )
+        onPrepareQueue {
+            let cleanCategory = DiagnosticRedactor.sanitizeValue(category, maxLength: 40, home: homeDirectory)
+            let cleanEvent = DiagnosticRedactor.sanitizeValue(event, maxLength: 64, home: homeDirectory)
+            let cleanFields = DiagnosticRedactor.sanitizeFields(fields, home: homeDirectory)
+            let entry = DiagnosticLogEntry(
+                timestamp: Self.isoString(now),
+                level: level,
+                category: cleanCategory,
+                event: cleanEvent,
+                fields: cleanFields
+            )
 
-        switch level {
-        case .info:
-            osLogger.info("[\(cleanCategory, privacy: .public)] \(cleanEvent, privacy: .public)")
-        case .warning:
-            osLogger.warning("[\(cleanCategory, privacy: .public)] \(cleanEvent, privacy: .public)")
-        case .error:
-            osLogger.error("[\(cleanCategory, privacy: .public)] \(cleanEvent, privacy: .public)")
-        }
-
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        let line: Data? = (try? encoder.encode(entry)).map { $0 + Data([0x0A]) }
-
-        state.withLock { memory in
-            memory.entries.append(entry)
-            if memory.entries.count > maxMemoryEntries {
-                memory.entries.removeFirst(memory.entries.count - maxMemoryEntries)
+            switch level {
+            case .info:
+                osLogger.info("[\(cleanCategory, privacy: .public)] \(cleanEvent, privacy: .public)")
+            case .warning:
+                osLogger.warning("[\(cleanCategory, privacy: .public)] \(cleanEvent, privacy: .public)")
+            case .error:
+                osLogger.error("[\(cleanCategory, privacy: .public)] \(cleanEvent, privacy: .public)")
             }
-            if let line {
-                let generation = memory.generation
-                ioQueue.async { [self] in
-                    let (currentGen, hook) = state.withLock { ($0.generation, $0.beforeDiskWriteHook) }
-                    guard currentGen == generation else { return }
-                    hook?()
-                    appendOnIOQueue(line)
+
+            let line: Data? = (try? jsonEncoder.encode(entry)).map { $0 + Data([0x0A]) }
+
+            state.withLock { memory in
+                memory.entries.append(entry)
+                if memory.entries.count > maxMemoryEntries {
+                    memory.entries.removeFirst(memory.entries.count - maxMemoryEntries)
+                }
+                if let line {
+                    let generation = memory.generation
+                    ioQueue.async { [self] in
+                        let (currentGen, hook) = state.withLock { ($0.generation, $0.beforeDiskWriteHook) }
+                        guard currentGen == generation else { return }
+                        hook?()
+                        appendOnIOQueue(line)
+                    }
                 }
             }
+            return entry
         }
-        return entry
     }
 
     @discardableResult
@@ -291,16 +309,31 @@ public final class DiagnosticCenter: @unchecked Sendable {
         }
     }
 
+    /// Waits for pending disk writes. Prefer ``flushAsync()`` on the main thread.
+    @available(*, deprecated, message: "Use flushAsync() to avoid blocking the caller on diagnostic disk I/O.")
     public func flush() {
-        ioQueue.sync {}
+        flushSynchronously()
     }
 
     public func flushAsync() async {
         await withCheckedContinuation { continuation in
-            ioQueue.async {
-                continuation.resume()
+            prepareQueue.async { [self] in
+                ioQueue.async {
+                    continuation.resume()
+                }
             }
         }
+    }
+
+    internal func flushSynchronously() {
+        onPrepareQueue {
+            ioQueue.sync {}
+        }
+    }
+
+    internal func clearLogsAndWait() {
+        enqueueClearLogs()
+        flushSynchronously()
     }
 
     public func recentEntries(
@@ -327,15 +360,25 @@ public final class DiagnosticCenter: @unchecked Sendable {
 
     public func recentLogsAsync(maxBytes: Int = 512 * 1024) async -> String {
         await withCheckedContinuation { continuation in
-            ioQueue.async { [self] in
-                continuation.resume(returning: readRecentLogsOnIOQueue(maxBytes: maxBytes))
+            prepareQueue.async { [self] in
+                ioQueue.async { [self] in
+                    continuation.resume(returning: readRecentLogsOnIOQueue(maxBytes: maxBytes))
+                }
             }
         }
     }
 
+    /// Reads persisted JSONL logs. Prefer ``recentLogsAsync(maxBytes:)`` on the main thread.
+    @available(*, deprecated, message: "Use recentLogsAsync(maxBytes:) to avoid blocking the caller on diagnostic disk I/O.")
     public func recentLogs(maxBytes: Int = 512 * 1024) -> String {
-        ioQueue.sync {
-            readRecentLogsOnIOQueue(maxBytes: maxBytes)
+        recentLogsSynchronously(maxBytes: maxBytes)
+    }
+
+    internal func recentLogsSynchronously(maxBytes: Int = 512 * 1024) -> String {
+        onPrepareQueue {
+            ioQueue.sync {
+                readRecentLogsOnIOQueue(maxBytes: maxBytes)
+            }
         }
     }
 
@@ -371,16 +414,38 @@ public final class DiagnosticCenter: @unchecked Sendable {
         return String(decoding: tail[start...], as: UTF8.self)
     }
 
+    /// Prefer ``totalDiskBytesAsync()`` on the main thread.
+    @available(*, deprecated, message: "Use totalDiskBytesAsync() to avoid blocking the caller on diagnostic disk I/O.")
     public func totalDiskBytes() -> Int {
-        ioQueue.sync {
-            var total = fileSize(activeFileURL)
-            if maxBackups > 0 {
-                for index in 1...maxBackups {
-                    total += fileSize(backupURL(index))
+        totalDiskBytesSynchronously()
+    }
+
+    public func totalDiskBytesAsync() async -> Int {
+        await withCheckedContinuation { continuation in
+            prepareQueue.async { [self] in
+                ioQueue.async { [self] in
+                    continuation.resume(returning: currentDiskBytes())
                 }
             }
-            return total
         }
+    }
+
+    internal func totalDiskBytesSynchronously() -> Int {
+        onPrepareQueue {
+            ioQueue.sync {
+                currentDiskBytes()
+            }
+        }
+    }
+
+    private func currentDiskBytes() -> Int {
+        var total = fileSize(activeFileURL)
+        if maxBackups > 0 {
+            for index in 1...maxBackups {
+                total += fileSize(backupURL(index))
+            }
+        }
+        return total
     }
 
     public func clearMemory() {
@@ -389,21 +454,34 @@ public final class DiagnosticCenter: @unchecked Sendable {
         }
     }
 
+    /// Clears memory and schedules log-file removal without waiting for disk I/O.
+    /// Prefer ``clearLogsAsync()`` when the caller needs the files to be gone.
+    @available(*, deprecated, message: "Use clearLogsAsync() to avoid blocking the caller on diagnostic disk I/O.")
     public func clearLogs() {
-        state.withLock { memory in
-            memory.entries.removeAll()
-            memory.generation &+= 1
-            ioQueue.async { [self] in
-                let fm = FileManager.default
-                try? fm.removeItem(at: activeFileURL)
-                if maxBackups > 0 {
-                    for index in 1...maxBackups {
-                        try? fm.removeItem(at: backupURL(index))
+        enqueueClearLogs()
+    }
+
+    public func clearLogsAsync() async {
+        enqueueClearLogs()
+        await flushAsync()
+    }
+
+    private func enqueueClearLogs() {
+        onPrepareQueue {
+            state.withLock { memory in
+                memory.entries.removeAll()
+                memory.generation &+= 1
+                ioQueue.async { [self] in
+                    let fm = FileManager.default
+                    try? fm.removeItem(at: activeFileURL)
+                    if maxBackups > 0 {
+                        for index in 1...maxBackups {
+                            try? fm.removeItem(at: backupURL(index))
+                        }
                     }
                 }
             }
         }
-        ioQueue.sync {}
     }
 
     private func backupURL(_ index: Int) -> URL {
@@ -459,8 +537,26 @@ public final class DiagnosticCenter: @unchecked Sendable {
     }
 
     public static func isoString(_ date: Date) -> String {
+        isoFormatter.string(from: date)
+    }
+
+    private static let isoFormatter = ISOFormatterBox()
+}
+
+/// `ISO8601DateFormatter` is not `Sendable`; access is serialized with `NSLock`.
+private final class ISOFormatterBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private let formatter: ISO8601DateFormatter
+
+    init() {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        self.formatter = formatter
+    }
+
+    func string(from date: Date) -> String {
+        lock.lock()
+        defer { lock.unlock() }
         return formatter.string(from: date)
     }
 }

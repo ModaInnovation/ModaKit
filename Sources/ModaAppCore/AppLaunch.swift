@@ -57,6 +57,29 @@ public enum AppLaunch: Equatable, Sendable {
         return pending
     }
 
+    /// Recommended startup path. Retries a contended single-instance lock with
+    /// `Task.sleep`, so a relaunch handoff never calls `Thread.sleep` on the main thread.
+    @MainActor
+    public func claimInstanceAsync(
+        bundleIdentifier: String? = Bundle.main.bundleIdentifier,
+        defaults: UserDefaults = .standard,
+        retryTimeout: TimeInterval = defaultRelaunchLockRetryTimeout,
+        retryInterval: TimeInterval = defaultRelaunchLockRetryInterval,
+        onReopenFailure: ((Error) -> Void)? = nil
+    ) async -> Bool {
+        guard let (id, lockURL) = Self.lockFileURL(bundleIdentifier: bundleIdentifier) else { return true }
+        return await claimInstanceAsync(
+            at: lockURL, bundleIdentifier: id, defaults: defaults,
+            runningCopiesProvider: { Self.runningCopies(bundleIdentifier: $0) },
+            reopenCopy: { self.reopenRunningCopy(bundleIdentifier: $0, onFailure: $1) },
+            retryTimeout: retryTimeout, retryInterval: retryInterval, onReopenFailure: onReopenFailure
+        )
+    }
+
+    /// Synchronous single-instance claim. When the lock is contended this may
+    /// `Thread.sleep` on the caller's thread, including the main thread.
+    /// Prefer ``claimInstanceAsync(bundleIdentifier:defaults:retryTimeout:retryInterval:onReopenFailure:)``.
+    @available(*, deprecated, message: "Use claimInstanceAsync(...) so relaunch lock retries do not block the main thread.")
     @MainActor
     public func claimInstance(
         bundleIdentifier: String? = Bundle.main.bundleIdentifier,
@@ -74,23 +97,6 @@ public enum AppLaunch: Equatable, Sendable {
             retryTimeout: retryTimeout,
             retryInterval: Self.defaultRelaunchLockRetryInterval,
             onReopenFailure: onReopenFailure
-        )
-    }
-
-    @MainActor
-    public func claimInstanceAsync(
-        bundleIdentifier: String? = Bundle.main.bundleIdentifier,
-        defaults: UserDefaults = .standard,
-        retryTimeout: TimeInterval = defaultRelaunchLockRetryTimeout,
-        retryInterval: TimeInterval = defaultRelaunchLockRetryInterval,
-        onReopenFailure: ((Error) -> Void)? = nil
-    ) async -> Bool {
-        guard let (id, lockURL) = Self.lockFileURL(bundleIdentifier: bundleIdentifier) else { return true }
-        return await claimInstanceAsync(
-            at: lockURL, bundleIdentifier: id, defaults: defaults,
-            runningCopiesProvider: { Self.runningCopies(bundleIdentifier: $0) },
-            reopenCopy: { self.reopenRunningCopy(bundleIdentifier: $0, onFailure: $1) },
-            retryTimeout: retryTimeout, retryInterval: retryInterval, onReopenFailure: onReopenFailure
         )
     }
 
@@ -239,6 +245,9 @@ public enum AppLaunch: Equatable, Sendable {
     /// Acquires the exclusive lock file descriptor, optionally retrying for up to `retryTimeout`
     /// seconds when `EWOULDBLOCK` is encountered (for example, while a prior process is terminating
     /// during a Sparkle or permission relaunch).
+    ///
+    /// A positive `retryTimeout` sleeps the calling thread. Startup code should use
+    /// ``acquireLockAsync(at:retryTimeout:retryInterval:shouldContinueRetrying:reopen:)`` instead.
     public func acquireLock(
         at url: URL,
         retryTimeout: TimeInterval,
@@ -269,6 +278,7 @@ public enum AppLaunch: Equatable, Sendable {
         return nil
     }
 
+    /// Async lock acquisition that yields with `Task.sleep` instead of blocking the caller.
     public func acquireLockAsync(
         at url: URL, retryTimeout: TimeInterval = defaultRelaunchLockRetryTimeout,
         retryInterval: TimeInterval = defaultRelaunchLockRetryInterval,

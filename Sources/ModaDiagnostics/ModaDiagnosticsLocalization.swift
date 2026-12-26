@@ -15,6 +15,7 @@ public enum ModaDiagnosticsLocalization {
             "报告会自动脱敏用户路径、邮箱与凭据。": "User paths, emails, and credentials are automatically redacted.",
             "诊断信息仅保存在本机，已自动脱敏路径与凭据，发送前可自行检查。": "Diagnostics stay local with paths and credentials redacted. You can inspect the archive before sharing.",
             "诊断包": "Diagnostic Bundle",
+            "打包脱敏后的环境信息、错误日志与诊断快照，便于离线排查。": "Package redacted environment info, error logs, and diagnostic snapshots for offline troubleshooting.",
             "导出诊断包…": "Export Diagnostics…",
             "导出诊断报告": "Export Diagnostic Report",
             "导出诊断报告…": "Export Diagnostic Report…",

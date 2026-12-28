@@ -379,6 +379,67 @@ struct ModaAppCoreTests {
         #expect(appliedNames == [.darkAqua, .aqua, nil])
     }
 
+    @Test("Follow System refreshes an existing SwiftUI host after either manual appearance", arguments: [true, false])
+    @MainActor
+    func followSystemAppearance(appliesToApplication: Bool) {
+        struct SchemeProbe: View {
+            @Environment(\.colorScheme) private var scheme
+            let record: (ColorScheme) -> Void
+
+            var body: some View {
+                Color.clear.onChange(of: scheme, initial: true) { _, value in record(value) }
+            }
+        }
+
+        _ = NSApplication.shared
+        let suiteName = "ModaKitAppearanceTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // Model system → app → window without changing the process-wide appearance.
+        let system = NSView()
+        let app = NSView()
+        system.addSubview(app)
+        system.appearance = NSAppearance(named: .aqua)
+        let preference = ModaAppearancePreference(defaults: defaults, appliesToApplication: appliesToApplication) {
+            app.appearance = $0
+        }
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 100, height: 100),
+            styleMask: .borderless, backing: .buffered, defer: false
+        )
+        window.appearanceSource = app
+        var rendered: ColorScheme?
+        let host = NSHostingView(rootView: SchemeProbe { rendered = $0 }.modaAppearance(preference))
+        window.contentView = host
+        defer { window.contentView = nil }
+
+        func renderedScheme() -> ColorScheme? {
+            host.layoutSubtreeIfNeeded()
+            return rendered
+        }
+
+        #expect(renderedScheme() == .light)
+        preference.mode = .dark
+        #expect(renderedScheme() == .dark)
+        #expect(app.appearance?.name == (appliesToApplication ? .darkAqua : nil))
+        preference.mode = .system
+        #expect(renderedScheme() == .light)
+        #expect(window.appearance == nil)
+
+        system.appearance = NSAppearance(named: .darkAqua)
+        #expect(renderedScheme() == .dark)
+        preference.mode = .light
+        #expect(renderedScheme() == .light)
+        #expect(app.appearance?.name == (appliesToApplication ? .aqua : nil))
+        preference.mode = .system
+        #expect(renderedScheme() == .dark)
+        #expect(window.appearance == nil)
+
+        system.appearance = NSAppearance(named: .aqua)
+        #expect(renderedScheme() == .light)
+    }
+
     @Test("WindowActivationCoordinator keeps regular policy until last managed window closes")
     @MainActor
     func windowActivationCoordinatorRefCounting() {

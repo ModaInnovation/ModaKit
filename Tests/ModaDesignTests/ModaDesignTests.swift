@@ -10,6 +10,9 @@ import Testing
 
 @Suite("ModaDesign", .serialized)
 struct ModaDesignTests {
+    // Both design suites use the same contrast override. Keep each synchronous
+    // override, color resolution and reset on the main actor.
+    @MainActor
     private func resolvedSRGB(
         _ color: NSColor,
         in appearanceName: NSAppearance.Name,
@@ -46,6 +49,7 @@ struct ModaDesignTests {
     }
 
     @Test("Dynamic theme tokens resolve distinctly across Light, Dark, and High Contrast")
+    @MainActor
     func dynamicThemeResolvesThreeStates() throws {
         let accentLight = try resolvedSRGB(ModaTheme.nsAccent, in: .aqua, highContrast: false)
         let accentDark = try resolvedSRGB(ModaTheme.nsAccent, in: .darkAqua, highContrast: false)
@@ -409,6 +413,7 @@ struct ModaDesignTests {
     }
 
     @Test("ModaTheme.appearanceTraits resolves Light, Dark, VibrantDark, and High Contrast without override")
+    @MainActor
     func appearanceTraitsWithoutOverride() throws {
         ModaTheme.highContrastOverride.withLock { $0 = nil }
         let systemHC = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast

@@ -61,9 +61,9 @@ public enum ModaSecretRedactor {
         }
 
         let scan: (UnsafeBufferPointer<UInt8>?) -> Void = { bytes in
-            if hasMarker(bytes, text, "-----BEGIN "),
-               hasMarker(bytes, text, "PRIVATE KEY-----"),
-               hasMarker(bytes, text, "-----END ") {
+            if hasMarker(bytes, text, pemBegin),
+               hasMarker(bytes, text, pemSuffix),
+               hasMarker(bytes, text, pemEnd) {
                 found.append(contentsOf: scanPEMPrivateKeys(in: text, bytes: bytes))
             }
             for rule in rules where rule.markers.contains(where: { rule.ci ? hasCIMarker(bytes, text, $0) : hasMarker(bytes, text, $0) }) {
@@ -142,13 +142,21 @@ public enum ModaSecretRedactor {
             guard let begin = findBytes(base, count, from: cursor, needle: pemBegin) else { break }
             let labelStart = begin + pemBegin.utf8CodeUnitCount
             guard let headerEnd = pemHeaderEnd(base, count, labelStart: labelStart) else { cursor = labelStart; continue }
-            if nextEnd == nil || nextEnd!.lower < headerEnd { nextEnd = findNextEnd(from: headerEnd) }
+            let needsEnd = nextEnd.map { $0.lower < headerEnd } ?? true
+            if needsEnd { nextEnd = findNextEnd(from: headerEnd) }
             guard let end = nextEnd else { break }
             if end.lower - headerEnd <= maxPEMBody {
                 results.append(ModaSecretMatch(category: .privateKey, range: index(at: begin)..<index(at: end.upper)))
                 cursor = end.upper; nextEnd = nil
             } else {
                 cursor = headerEnd
+                // A header cannot span a newline. Skip complete lines too far from
+                // this END, keeping the full line at the inclusive byte limit.
+                // Search once per END, even for input without line breaks.
+                let earliestHeaderEnd = end.lower - maxPEMBody
+                if needsEnd, let newline = bytes[headerEnd..<earliestHeaderEnd].suffix(maxPEMBody).lastIndex(of: 0x0A) {
+                    cursor = newline + 1
+                }
             }
         }
         return results
@@ -174,10 +182,17 @@ public enum ModaSecretRedactor {
     }
 
     private static func hasMarker(_ bytes: UnsafeBufferPointer<UInt8>?, _ text: String, _ needle: StaticString) -> Bool {
-        if let bytes, let base = bytes.baseAddress {
-            return bytes.count >= needle.utf8CodeUnitCount && memmem(base, bytes.count, needle.utf8Start, needle.utf8CodeUnitCount) != nil
+        guard let bytes, let base = bytes.baseAddress else {
+            return text.contains(String(describing: needle))
         }
-        return text.contains(String(describing: needle))
+        // Most rules have no candidates. Use a byte search before comparing
+        // multi-byte markers, and include the last possible start position.
+        let length = needle.utf8CodeUnitCount
+        guard length > 0, length <= bytes.count,
+              let first = memchr(base, Int32(needle.utf8Start[0]), bytes.count - length + 1) else { return false }
+        if length == 1 { return true }
+        let start = UnsafePointer(first.assumingMemoryBound(to: UInt8.self)) - base
+        return findBytes(base, bytes.count, from: start, needle: needle) != nil
     }
 
     private static func hasCIMarker(_ bytes: UnsafeBufferPointer<UInt8>?, _ text: String, _ lower: StaticString) -> Bool {

@@ -7,6 +7,7 @@ import Testing
 
 @Suite("ModaIconAndControls", .serialized)
 struct ModaIconAndControlsTests {
+    @MainActor
     private func resolvedSRGB(
         _ color: NSColor,
         in appearanceName: NSAppearance.Name

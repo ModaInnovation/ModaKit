@@ -87,6 +87,33 @@ struct ModaSecretRedactorTests {
         #expect(d1 < .milliseconds(50) && d2 < .milliseconds(50), "PEM 1MB scan took \(d1), \(d2)")
     }
 
+    @Test("PEM scanning keeps the earliest eligible header at the exact UTF-8 body limit")
+    func pemBodyLimit() {
+        let label = String(repeating: "A", count: 31)
+        let begin = ["-----BEGIN", label, "PRIVATE", "KEY-----"].joined(separator: " ")
+        let end = ["-----END", label, "PRIVATE", "KEY-----"].joined(separator: " ")
+        let prefix = "日志 " + begin + "\r\n" + String(repeating: "旧行\n", count: 3_000)
+        let inner = "\r\n" + begin + "\n正文"
+        let padding = String(repeating: "x", count: 16_384 - inner.utf8.count)
+        let atLimit = prefix + begin + padding + inner + end
+        #expect(ModaSecretRedactor.redact(atLimit) == prefix + "[REDACTED]")
+
+        let overLimit = prefix + begin + padding + "x" + inner + end
+        #expect(ModaSecretRedactor.redact(overLimit) == prefix + begin + padding + "x\r\n[REDACTED]")
+    }
+
+    @Test("PEM scanning preserves adjacent blocks and other matches without line breaks")
+    func pemInlineBlocks() {
+        let begin = ["-----BEGIN", "EC", "PRIVATE", "KEY-----"].joined(separator: " ")
+        let end = ["-----END", "EC", "PRIVATE", "KEY-----"].joined(separator: " ")
+        let prefix = begin + String(repeating: "x", count: 16_385)
+        let block = begin + "content" + end
+        let token = ["ghp", String(repeating: "Ab12", count: 8)].joined(separator: "_")
+        let text = prefix + block + block + "\0log " + token
+        let result = ModaSecretRedactor.redact(text) { "[\($0.rawValue)]" }
+        #expect(result == prefix + "[privateKey][privateKey]\0log [github]")
+    }
+
     @Test("Handles $-prefixed passwords, bcrypt, CJK/surrogate pairs, bridged NSString, and per-category redaction")
     func edgeCasesAndMultibyteSafety() {
         let dollarPwd = "PASSWORD=$ecretP4ssw0rd!"

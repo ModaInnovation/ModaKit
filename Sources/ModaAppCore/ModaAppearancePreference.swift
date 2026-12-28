@@ -102,10 +102,13 @@ public final class ModaAppearancePreference {
 }
 
 private struct ModaAppearanceModifier: ViewModifier {
+    @Environment(\.colorScheme) private var inheritedScheme
     let preference: ModaAppearancePreference
 
     func body(content: Content) -> some View {
-        content.preferredColorScheme(preference.colorScheme)
+        // AppKit owns the window appearance. Clearing a second, presentation-level
+        // override can leave SwiftUI drawing the previous scheme until the next event.
+        content.environment(\.colorScheme, preference.colorScheme ?? inheritedScheme)
     }
 }
 

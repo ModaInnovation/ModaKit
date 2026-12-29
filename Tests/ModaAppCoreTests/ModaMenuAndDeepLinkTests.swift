@@ -132,9 +132,11 @@ struct ModaMenuAndDeepLinkTests {
         #expect(builtZH.helpMenu.items.first?.title == "ModaTile 帮助")
     }
 
-    @Test("ModaDeepLink round-trips all 7 schemes and allows safe loopback redirect queries")
+    @Test("ModaDeepLink round-trips all 8 schemes and allows safe loopback redirect queries")
     func deepLinkValidRoundTrips() throws {
-        #expect(ModaAppScheme.allCases.count == 7)
+        #expect(ModaAppScheme.allCases.count == 8)
+        #expect(ModaAppScheme.allCases.contains(.modazip))
+        #expect(try ModaDeepLink.parse(ModaDeepLink.build(scheme: .modazip, action: "extract", pathSegments: ["archive.zip"])).scheme == .modazip)
         for scheme in ModaAppScheme.allCases {
             let link = try ModaDeepLink(
                 scheme: scheme,

@@ -487,21 +487,25 @@ public actor ModaEcosystemRemoteCatalog {
         do {
             return try await refreshFromNetwork()
         } catch {
-            return cached?.products ?? []
+            return readVerifiedCache()?.products ?? cached?.products ?? []
         }
     }
 
     @discardableResult
     public func refreshFromNetwork() async throws -> [ModaEcosystemProduct] {
-        let existingCache = readVerifiedCache()
-        let sequenceFloor = maxOptional(highestAcceptedSequence, existingCache?.sequence)
+        let preFetchFloor = maxOptional(highestAcceptedSequence, readVerifiedCache()?.sequence)
 
         let data = try await fetcher(indexURL, timeoutInterval, maxResponseBytes)
         let verified = try Self.verifyEnvelopeData(data, trustedKeys: trustedKeys)
 
-        if let sequenceFloor, verified.document.sequence < sequenceFloor {
+        let currentFloor = maxOptional(
+            maxOptional(preFetchFloor, highestAcceptedSequence),
+            readVerifiedCache()?.sequence
+        )
+
+        if let currentFloor, verified.document.sequence < currentFloor {
             throw ModaEcosystemRemoteCatalogError.sequenceRollback(
-                previous: sequenceFloor,
+                previous: currentFloor,
                 received: verified.document.sequence
             )
         }
@@ -512,7 +516,7 @@ public actor ModaEcosystemRemoteCatalog {
             acceptedSequence: verified.document.sequence
         )
         try writeCache(cachedEntry)
-        highestAcceptedSequence = maxOptional(sequenceFloor, verified.document.sequence)
+        highestAcceptedSequence = maxOptional(currentFloor, verified.document.sequence)
         return verified.products
     }
 

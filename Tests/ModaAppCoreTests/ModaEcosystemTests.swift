@@ -548,4 +548,135 @@ struct ModaEcosystemTests {
         reloaded.setDismissed(false)
         #expect(!defaults.bool(forKey: ModaEcosystemPreferences.recommendationsHiddenKey))
     }
+
+    @Test("ModaEcosystemRemoteCatalog prevents concurrent actor-reentrancy and cross-process rollback overwrites")
+    func remoteCatalogConcurrentAndCrossProcessRollback() async throws {
+        actor FetchGate {
+            private var entered = false
+            private var enteredWaiter: CheckedContinuation<Void, Never>?
+            private var releaseWaiter: CheckedContinuation<Void, Never>?
+            private var released = false
+
+            func markEnteredAndWait() async {
+                entered = true
+                enteredWaiter?.resume()
+                enteredWaiter = nil
+                if !released {
+                    await withCheckedContinuation { continuation in
+                        releaseWaiter = continuation
+                    }
+                }
+            }
+
+            func waitUntilEntered() async {
+                if entered { return }
+                await withCheckedContinuation { continuation in
+                    enteredWaiter = continuation
+                }
+            }
+
+            func release() {
+                released = true
+                releaseWaiter?.resume()
+                releaseWaiter = nil
+            }
+        }
+
+        let privateKey = Curve25519.Signing.PrivateKey()
+        let trustedKeys = ["test-v1": privateKey.publicKey.rawRepresentation]
+
+        func envelope(sequence: UInt64, slug: String) throws -> Data {
+            try makeSignedEnvelopeData(
+                sequence: sequence,
+                keyID: "test-v1",
+                privateKey: privateKey,
+                products: [[
+                    "schemaVersion": "1.0",
+                    "productId": "moda.\(slug)",
+                    "bundleId": "com.modainnovation.moda\(slug)",
+                    "displayName": "moda\(slug.capitalized)",
+                    "summary": "Product \(slug)",
+                    "availability": "available",
+                    "websiteURL": "https://modainnovation.com/moda\(slug)",
+                    "releaseChannel": "stable",
+                ]]
+            )
+        }
+
+        // 1. Concurrent actor-reentrancy on the same catalog instance
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ModaEcoRollback-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let sharedCacheURL = dir.appendingPathComponent("ecosystem-catalog-v1.json")
+
+        let seq10Data = try envelope(sequence: 10, slug: "old")
+        let seq11Data = try envelope(sequence: 11, slug: "new")
+        let callCounter = OSAllocatedUnfairLock(initialState: 0)
+        let reentrancyGate = FetchGate()
+
+        let catalog = ModaEcosystemRemoteCatalog(
+            trustedKeys: trustedKeys,
+            cacheURL: sharedCacheURL,
+            fetcher: { _, _, _ in
+                let callIndex = callCounter.withLock { count -> Int in
+                    count += 1
+                    return count
+                }
+                if callIndex == 1 {
+                    await reentrancyGate.markEnteredAndWait()
+                    return seq10Data
+                }
+                return seq11Data
+            }
+        )
+
+        let slowOldTask = Task {
+            try await catalog.refreshFromNetwork()
+        }
+        await reentrancyGate.waitUntilEntered()
+        let newerResult = try await catalog.refreshFromNetwork()
+        #expect(newerResult.map(\.slug) == ["modanew"])
+        await reentrancyGate.release()
+
+        await #expect(throws: ModaEcosystemRemoteCatalogError.sequenceRollback(previous: 11, received: 10)) {
+            _ = try await slowOldTask.value
+        }
+        let persistedAfterReentrancy = await catalog.cachedProducts()
+        #expect(persistedAfterReentrancy?.map(\.slug) == ["modanew"])
+
+        // 2. Cross-process shared cache rollback (two distinct catalog actors sharing cacheURL)
+        let crossCacheURL = dir.appendingPathComponent("shared-process-cache.json")
+        let seq12Data = try envelope(sequence: 12, slug: "newer")
+        let crossGate = FetchGate()
+
+        let appA = ModaEcosystemRemoteCatalog(
+            trustedKeys: trustedKeys,
+            cacheURL: crossCacheURL,
+            fetcher: { _, _, _ in
+                await crossGate.markEnteredAndWait()
+                return seq10Data
+            }
+        )
+        let appB = ModaEcosystemRemoteCatalog(
+            trustedKeys: trustedKeys,
+            cacheURL: crossCacheURL,
+            fetcher: { _, _, _ in
+                seq12Data
+            }
+        )
+
+        let appATask = Task {
+            try await appA.refreshFromNetwork()
+        }
+        await crossGate.waitUntilEntered()
+        let appBResult = try await appB.refreshFromNetwork()
+        #expect(appBResult.map(\.slug) == ["modanewer"])
+        await crossGate.release()
+
+        await #expect(throws: ModaEcosystemRemoteCatalogError.sequenceRollback(previous: 12, received: 10)) {
+            _ = try await appATask.value
+        }
+        let persistedAfterCrossProcess = await appA.cachedProducts()
+        #expect(persistedAfterCrossProcess?.map(\.slug) == ["modanewer"])
+    }
 }

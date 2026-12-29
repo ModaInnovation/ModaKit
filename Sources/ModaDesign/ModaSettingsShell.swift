@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import ModaAppCore
 import SwiftUI
 
@@ -68,6 +69,8 @@ public final class ModaSettingsWindow: NSWindow {
     /// Global shortcut recording flag that callers or `ShortcutRecorder` integrations can set
     /// while capturing key equivalents so `ModaSettingsWindow` does not intercept `⌘1..9` / `⌘W`.
     public static var isCapturingShortcut: Bool = false
+    internal static let didSelectTabIndexNotification = Notification.Name("ModaSettingsWindow.didSelectTabIndex")
+    internal static let tabIndexUserInfoKey = "tabIndex"
 
     private let managesActivationPolicy: Bool
     private let activationCoordinator: WindowActivationCoordinator
@@ -219,6 +222,11 @@ public final class ModaSettingsWindow: NSWindow {
         case .selectTab(let index):
             if let onSelectTabIndex {
                 onSelectTabIndex(index)
+                NotificationCenter.default.post(
+                    name: Self.didSelectTabIndexNotification,
+                    object: self,
+                    userInfo: [Self.tabIndexUserInfoKey: index]
+                )
                 return true
             }
             return super.performKeyEquivalent(with: event)
@@ -236,6 +244,7 @@ public struct ModaSettingsSidebar<ID: Hashable>: View {
     @Binding public var selection: ID
     public let width: CGFloat
     public let showsMoreApps: Bool
+    public let allowsRemoteCatalog: Bool
     public let locale: ModaLocale
     public let ecosystemStore: ModaEcosystemStore?
     public let isMoreAppsSelected: Bool
@@ -251,6 +260,7 @@ public struct ModaSettingsSidebar<ID: Hashable>: View {
         selection: Binding<ID>,
         width: CGFloat = ModaSettingsLayout.sidebarWidth,
         showsMoreApps: Bool = true,
+        allowsRemoteCatalog: Bool = false,
         locale: ModaLocale = .shared,
         ecosystemStore: ModaEcosystemStore? = nil,
         isMoreAppsSelected: Bool = false,
@@ -265,6 +275,7 @@ public struct ModaSettingsSidebar<ID: Hashable>: View {
         self._selection = selection
         self.width = width
         self.showsMoreApps = showsMoreApps
+        self.allowsRemoteCatalog = allowsRemoteCatalog
         self.locale = locale
         self.ecosystemStore = ecosystemStore
         self.isMoreAppsSelected = isMoreAppsSelected
@@ -366,6 +377,7 @@ public struct ModaSettingsSidebar<ID: Hashable>: View {
             ModaMoreAppsSheet(
                 store: ecosystemStore,
                 locale: locale,
+                allowsRemoteCatalog: allowsRemoteCatalog,
                 onDismiss: { showingMoreAppsSheet = false }
             )
         }
@@ -447,6 +459,37 @@ private struct ModaSettingsNavRow<ID: Hashable>: View {
     }
 }
 
+@MainActor
+private final class WeakWindowBox {
+    weak var window: NSWindow?
+}
+
+private struct HostingWindowTracker: NSViewRepresentable {
+    let box: WeakWindowBox
+
+    final class ProbeView: NSView {
+        weak var box: WeakWindowBox?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            box?.window = window
+        }
+    }
+
+    func makeNSView(context: Context) -> ProbeView {
+        let view = ProbeView(frame: .zero)
+        view.box = box
+        return view
+    }
+
+    func updateNSView(_ nsView: ProbeView, context: Context) {
+        nsView.box = box
+        if let window = nsView.window {
+            box.window = window
+        }
+    }
+}
+
 public struct ModaSettingsContainer<ID: Hashable, Content: View>: View {
     private static var scrollTopAnchorID: String { "moda-settings-scroll-top" }
 
@@ -459,11 +502,13 @@ public struct ModaSettingsContainer<ID: Hashable, Content: View>: View {
     public let pageSubtitle: String?
     public let sidebarWidth: CGFloat
     public let showsMoreApps: Bool
+    public let allowsRemoteCatalog: Bool
     public let locale: ModaLocale
     public let ecosystemStore: ModaEcosystemStore?
     public let onSelect: ((ID) -> Void)?
     @ViewBuilder public let content: () -> Content
     @ViewState private var showingMoreApps = false
+    @ViewState private var hostingWindowBox = WeakWindowBox()
     @Environment(\.accessibilityReduceMotion) private var reducedMotion
 
     public init(
@@ -476,6 +521,7 @@ public struct ModaSettingsContainer<ID: Hashable, Content: View>: View {
         pageSubtitle: String? = nil,
         sidebarWidth: CGFloat = ModaSettingsLayout.sidebarWidth,
         showsMoreApps: Bool = true,
+        allowsRemoteCatalog: Bool = false,
         locale: ModaLocale = .shared,
         ecosystemStore: ModaEcosystemStore? = nil,
         onSelect: ((ID) -> Void)? = nil,
@@ -491,6 +537,7 @@ public struct ModaSettingsContainer<ID: Hashable, Content: View>: View {
         self.pageSubtitle = pageSubtitle
         self.sidebarWidth = sidebarWidth
         self.showsMoreApps = showsMoreApps
+        self.allowsRemoteCatalog = allowsRemoteCatalog
         self.locale = locale
         self.ecosystemStore = ecosystemStore
         self.onSelect = onSelect
@@ -521,6 +568,7 @@ public struct ModaSettingsContainer<ID: Hashable, Content: View>: View {
                 selection: $selection,
                 width: sidebarWidth,
                 showsMoreApps: showsMoreApps,
+                allowsRemoteCatalog: allowsRemoteCatalog,
                 locale: locale,
                 ecosystemStore: ecosystemStore,
                 isMoreAppsSelected: activeMoreApps,
@@ -564,7 +612,11 @@ public struct ModaSettingsContainer<ID: Hashable, Content: View>: View {
                     ScrollView {
                         VStack(alignment: .leading, spacing: ModaSpacing.lg) {
                             if activeMoreApps {
-                                ModaMoreAppsView(store: ecosystemStore, locale: locale)
+                                ModaMoreAppsView(
+                                    store: ecosystemStore,
+                                    locale: locale,
+                                    allowsRemoteCatalog: allowsRemoteCatalog
+                                )
                             } else {
                                 content()
                             }
@@ -591,6 +643,17 @@ public struct ModaSettingsContainer<ID: Hashable, Content: View>: View {
         }
         .foregroundStyle(ModaTheme.textPrimary)
         .tint(ModaTheme.accentFill)
+        .background(HostingWindowTracker(box: hostingWindowBox).allowsHitTesting(false))
+        .onReceive(NotificationCenter.default.publisher(for: ModaSettingsWindow.didSelectTabIndexNotification)) { notification in
+            guard let senderWindow = notification.object as? NSWindow,
+                  let hostingWindow = hostingWindowBox.window,
+                  senderWindow === hostingWindow else {
+                return
+            }
+            if showingMoreApps {
+                showingMoreApps = false
+            }
+        }
         .ignoresSafeArea()
     }
 

@@ -188,6 +188,7 @@ public struct ModaEcosystemPromoCard: View {
                 ModaMoreAppsSheet(
                     store: store,
                     locale: locale,
+                    allowsRemoteCatalog: allowsRemoteCatalog,
                     onDismiss: { showingMoreAppsSheet = false }
                 )
             }
@@ -211,17 +212,20 @@ public struct ModaEcosystemPromoCard: View {
 public struct ModaMoreAppsView: View {
     @ObservedObject public var store: ModaEcosystemStore
     public let locale: ModaLocale
+    public let allowsRemoteCatalog: Bool
     public let autoRefresh: Bool
 
     @MainActor
     public init(
         store: ModaEcosystemStore? = nil,
         locale: ModaLocale = .shared,
+        allowsRemoteCatalog: Bool = false,
         autoRefresh: Bool = true
     ) {
         ModaDesignLocalization.register()
         self.store = store ?? .shared
         self.locale = locale
+        self.allowsRemoteCatalog = allowsRemoteCatalog
         self.autoRefresh = autoRefresh
     }
 
@@ -357,7 +361,7 @@ public struct ModaMoreAppsView: View {
         }
         .onAppear {
             if autoRefresh {
-                store.refresh(allowsRemoteCatalog: true)
+                store.refresh(allowsRemoteCatalog: allowsRemoteCatalog)
             }
         }
     }
@@ -367,6 +371,7 @@ public struct ModaMoreAppsView: View {
 public struct ModaMoreAppsSheet: View {
     @ObservedObject public var store: ModaEcosystemStore
     public let locale: ModaLocale
+    public let allowsRemoteCatalog: Bool
     public let onDismiss: (() -> Void)?
 
     @Environment(\.dismiss) private var dismiss
@@ -375,11 +380,13 @@ public struct ModaMoreAppsSheet: View {
     public init(
         store: ModaEcosystemStore? = nil,
         locale: ModaLocale = .shared,
+        allowsRemoteCatalog: Bool = false,
         onDismiss: (() -> Void)? = nil
     ) {
         ModaDesignLocalization.register()
         self.store = store ?? .shared
         self.locale = locale
+        self.allowsRemoteCatalog = allowsRemoteCatalog
         self.onDismiss = onDismiss
     }
 
@@ -409,7 +416,11 @@ public struct ModaMoreAppsSheet: View {
                 .frame(height: 0.75)
 
             ScrollView {
-                ModaMoreAppsView(store: store, locale: locale)
+                ModaMoreAppsView(
+                    store: store,
+                    locale: locale,
+                    allowsRemoteCatalog: allowsRemoteCatalog
+                )
                     .padding(.horizontal, ModaSettingsLayout.contentInset)
                     .padding(.vertical, ModaSpacing.lg)
             }

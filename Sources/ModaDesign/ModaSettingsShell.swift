@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import ModaAppCore
 import SwiftUI
 
@@ -68,6 +69,8 @@ public final class ModaSettingsWindow: NSWindow {
     /// Global shortcut recording flag that callers or `ShortcutRecorder` integrations can set
     /// while capturing key equivalents so `ModaSettingsWindow` does not intercept `⌘1..9` / `⌘W`.
     public static var isCapturingShortcut: Bool = false
+    internal static let didSelectTabIndexNotification = Notification.Name("ModaSettingsWindow.didSelectTabIndex")
+    internal static let tabIndexUserInfoKey = "tabIndex"
 
     private let managesActivationPolicy: Bool
     private let activationCoordinator: WindowActivationCoordinator
@@ -219,6 +222,11 @@ public final class ModaSettingsWindow: NSWindow {
         case .selectTab(let index):
             if let onSelectTabIndex {
                 onSelectTabIndex(index)
+                NotificationCenter.default.post(
+                    name: Self.didSelectTabIndexNotification,
+                    object: self,
+                    userInfo: [Self.tabIndexUserInfoKey: index]
+                )
                 return true
             }
             return super.performKeyEquivalent(with: event)
@@ -235,7 +243,14 @@ public struct ModaSettingsSidebar<ID: Hashable>: View {
     public let items: [ModaSettingsNavItem<ID>]
     @Binding public var selection: ID
     public let width: CGFloat
+    public let showsMoreApps: Bool
+    public let allowsRemoteCatalog: Bool
+    public let locale: ModaLocale
+    public let ecosystemStore: ModaEcosystemStore?
+    public let isMoreAppsSelected: Bool
+    public let onSelectMoreApps: (() -> Void)?
     public let onSelect: ((ID) -> Void)?
+    @ViewState private var showingMoreAppsSheet = false
 
     public init(
         productSuffix: String,
@@ -244,15 +259,32 @@ public struct ModaSettingsSidebar<ID: Hashable>: View {
         items: [ModaSettingsNavItem<ID>],
         selection: Binding<ID>,
         width: CGFloat = ModaSettingsLayout.sidebarWidth,
+        showsMoreApps: Bool = true,
+        allowsRemoteCatalog: Bool = false,
+        locale: ModaLocale = .shared,
+        ecosystemStore: ModaEcosystemStore? = nil,
+        isMoreAppsSelected: Bool = false,
+        onSelectMoreApps: (() -> Void)? = nil,
         onSelect: ((ID) -> Void)? = nil
     ) {
+        ModaDesignLocalization.register()
         self.productSuffix = productSuffix
         self.brandPrefix = brandPrefix
         self.appIcon = appIcon ?? NSApplication.shared.applicationIconImage
         self.items = items
         self._selection = selection
         self.width = width
+        self.showsMoreApps = showsMoreApps
+        self.allowsRemoteCatalog = allowsRemoteCatalog
+        self.locale = locale
+        self.ecosystemStore = ecosystemStore
+        self.isMoreAppsSelected = isMoreAppsSelected
+        self.onSelectMoreApps = onSelectMoreApps
         self.onSelect = onSelect
+    }
+
+    private var shouldShowMoreApps: Bool {
+        showsMoreApps && !(ecosystemStore?.isCurrentAppHub ?? ModaEcosystemCatalog.isCurrentAppHub())
     }
 
     public var body: some View {
@@ -273,25 +305,51 @@ public struct ModaSettingsSidebar<ID: Hashable>: View {
             .padding(.top, ModaSettingsLayout.titleBarHeight)
             .padding(.bottom, 8)
 
-            VStack(alignment: .leading, spacing: 2) {
-                ForEach(primaryItems) { item in
-                    ModaSettingsNavRow(item: item, selected: item.id == selection) {
-                        select(item.id)
+            VStack(alignment: .leading, spacing: 0) {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(primaryItems) { item in
+                        ModaSettingsNavRow(item: item, selected: item.id == selection && !isMoreAppsSelected) {
+                            select(item.id)
+                        }
+                    }
+
+                    if !primaryItems.isEmpty && !systemItems.isEmpty {
+                        Rectangle()
+                            .fill(ModaTheme.separator)
+                            .frame(height: 0.75)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
+                    }
+
+                    ForEach(systemItems) { item in
+                        ModaSettingsNavRow(item: item, selected: item.id == selection && !isMoreAppsSelected) {
+                            select(item.id)
+                        }
                     }
                 }
 
-                if !primaryItems.isEmpty && !systemItems.isEmpty {
+                Spacer(minLength: 0)
+
+                if shouldShowMoreApps {
                     Rectangle()
                         .fill(ModaTheme.separator)
                         .frame(height: 0.75)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 8)
-                }
 
-                ForEach(systemItems) { item in
-                    ModaSettingsNavRow(item: item, selected: item.id == selection) {
-                        select(item.id)
+                    ModaSettingsNavRow(
+                        item: ModaSettingsNavItem(
+                            id: "moda-more-apps",
+                            title: ModaDesignLocalization.localized("更多 Moda 应用", in: locale),
+                            symbol: "square.grid.2x2",
+                            group: .system,
+                            hasBadge: false
+                        ),
+                        selected: isMoreAppsSelected
+                    ) {
+                        openMoreApps()
                     }
+                    .padding(.bottom, 12)
                 }
             }
             .focusable()
@@ -302,8 +360,6 @@ public struct ModaSettingsSidebar<ID: Hashable>: View {
             .onKeyPress(.downArrow) {
                 moveSelection(by: 1)
             }
-
-            Spacer(minLength: 0)
         }
         .padding(.horizontal, 10)
         .frame(width: width)
@@ -317,6 +373,14 @@ public struct ModaSettingsSidebar<ID: Hashable>: View {
             // 系统侧栏材质偏暖灰，叠一层冷调底色，和右侧工作区保持同一色系。
             .overlay(ModaTheme.sidebarTint)
         }
+        .sheet(isPresented: $showingMoreAppsSheet) {
+            ModaMoreAppsSheet(
+                store: ecosystemStore,
+                locale: locale,
+                allowsRemoteCatalog: allowsRemoteCatalog,
+                onDismiss: { showingMoreAppsSheet = false }
+            )
+        }
     }
 
     private func select(_ id: ID) {
@@ -324,7 +388,27 @@ public struct ModaSettingsSidebar<ID: Hashable>: View {
         onSelect?(id)
     }
 
+    private func openMoreApps() {
+        if let onSelectMoreApps {
+            onSelectMoreApps()
+        } else {
+            showingMoreAppsSheet = true
+        }
+    }
+
     private func moveSelection(by delta: Int) -> KeyPress.Result {
+        let ordered = ModaSettingsNavigation.orderedItems(items)
+        let canNavigateMoreApps = shouldShowMoreApps && onSelectMoreApps != nil
+        if isMoreAppsSelected {
+            if delta < 0, let last = ordered.last {
+                select(last.id)
+            }
+            return .handled
+        }
+        if delta > 0, canNavigateMoreApps, let last = ordered.last, selection == last.id {
+            onSelectMoreApps?()
+            return .handled
+        }
         guard let next = ModaSettingsNavigation.adjacentID(in: items, current: selection, delta: delta) else {
             return .ignored
         }
@@ -375,6 +459,37 @@ private struct ModaSettingsNavRow<ID: Hashable>: View {
     }
 }
 
+@MainActor
+private final class WeakWindowBox {
+    weak var window: NSWindow?
+}
+
+private struct HostingWindowTracker: NSViewRepresentable {
+    let box: WeakWindowBox
+
+    final class ProbeView: NSView {
+        weak var box: WeakWindowBox?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            box?.window = window
+        }
+    }
+
+    func makeNSView(context: Context) -> ProbeView {
+        let view = ProbeView(frame: .zero)
+        view.box = box
+        return view
+    }
+
+    func updateNSView(_ nsView: ProbeView, context: Context) {
+        nsView.box = box
+        if let window = nsView.window {
+            box.window = window
+        }
+    }
+}
+
 public struct ModaSettingsContainer<ID: Hashable, Content: View>: View {
     private static var scrollTopAnchorID: String { "moda-settings-scroll-top" }
 
@@ -386,8 +501,14 @@ public struct ModaSettingsContainer<ID: Hashable, Content: View>: View {
     public let pageTitle: String
     public let pageSubtitle: String?
     public let sidebarWidth: CGFloat
+    public let showsMoreApps: Bool
+    public let allowsRemoteCatalog: Bool
+    public let locale: ModaLocale
+    public let ecosystemStore: ModaEcosystemStore?
     public let onSelect: ((ID) -> Void)?
     @ViewBuilder public let content: () -> Content
+    @ViewState private var showingMoreApps = false
+    @ViewState private var hostingWindowBox = WeakWindowBox()
     @Environment(\.accessibilityReduceMotion) private var reducedMotion
 
     public init(
@@ -399,9 +520,14 @@ public struct ModaSettingsContainer<ID: Hashable, Content: View>: View {
         pageTitle: String,
         pageSubtitle: String? = nil,
         sidebarWidth: CGFloat = ModaSettingsLayout.sidebarWidth,
+        showsMoreApps: Bool = true,
+        allowsRemoteCatalog: Bool = false,
+        locale: ModaLocale = .shared,
+        ecosystemStore: ModaEcosystemStore? = nil,
         onSelect: ((ID) -> Void)? = nil,
         @ViewBuilder content: @escaping () -> Content
     ) {
+        ModaDesignLocalization.register()
         self.productSuffix = productSuffix
         self.brandPrefix = brandPrefix
         self.appIcon = appIcon ?? NSApplication.shared.applicationIconImage
@@ -410,11 +536,29 @@ public struct ModaSettingsContainer<ID: Hashable, Content: View>: View {
         self.pageTitle = pageTitle
         self.pageSubtitle = pageSubtitle
         self.sidebarWidth = sidebarWidth
+        self.showsMoreApps = showsMoreApps
+        self.allowsRemoteCatalog = allowsRemoteCatalog
+        self.locale = locale
+        self.ecosystemStore = ecosystemStore
         self.onSelect = onSelect
         self.content = content
     }
 
+    private var shouldShowMoreApps: Bool {
+        showsMoreApps && !(ecosystemStore?.isCurrentAppHub ?? ModaEcosystemCatalog.isCurrentAppHub())
+    }
+
+    private var activeMoreApps: Bool {
+        shouldShowMoreApps && showingMoreApps
+    }
+
     public var body: some View {
+        let activeTitle = activeMoreApps
+            ? ModaDesignLocalization.localized("更多 Moda 应用", in: locale)
+            : pageTitle
+        let activeSubtitle: String? = activeMoreApps ? nil : pageSubtitle
+        let transitionAnimation = ModaMotion.animation(ModaMotion.quick, reducedMotion: reducedMotion)
+
         HStack(spacing: 0) {
             ModaSettingsSidebar(
                 productSuffix: productSuffix,
@@ -423,9 +567,21 @@ public struct ModaSettingsContainer<ID: Hashable, Content: View>: View {
                 items: items,
                 selection: $selection,
                 width: sidebarWidth,
-                onSelect: onSelect
+                showsMoreApps: showsMoreApps,
+                allowsRemoteCatalog: allowsRemoteCatalog,
+                locale: locale,
+                ecosystemStore: ecosystemStore,
+                isMoreAppsSelected: activeMoreApps,
+                onSelectMoreApps: {
+                    showingMoreApps = true
+                },
+                onSelect: { id in
+                    showingMoreApps = false
+                    onSelect?(id)
+                }
             )
-            .animation(ModaMotion.animation(ModaMotion.quick, reducedMotion: reducedMotion), value: selection)
+            .animation(transitionAnimation, value: selection)
+            .animation(transitionAnimation, value: activeMoreApps)
 
             Rectangle()
                 .fill(ModaTheme.separator)
@@ -435,12 +591,12 @@ public struct ModaSettingsContainer<ID: Hashable, Content: View>: View {
                 VStack(alignment: .leading, spacing: 0) {
                     // Fixed title height keeps the title aligned with the sidebar brand on every
                     // page, whether or not the page has a subtitle.
-                    Text(pageTitle)
+                    Text(activeTitle)
                         .font(ModaTypography.pageTitle)
                         .frame(height: ModaSettingsLayout.headingHeight)
                         .accessibilityAddTraits(.isHeader)
-                    if let pageSubtitle, !pageSubtitle.isEmpty {
-                        Text(pageSubtitle)
+                    if let activeSubtitle, !activeSubtitle.isEmpty {
+                        Text(activeSubtitle)
                             .font(ModaTypography.caption)
                             .foregroundStyle(ModaTheme.textSecondary)
                             .padding(.top, -6)
@@ -449,12 +605,21 @@ public struct ModaSettingsContainer<ID: Hashable, Content: View>: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.top, ModaSettingsLayout.titleBarHeight)
                 .padding(.bottom, 10)
-                .animation(ModaMotion.animation(ModaMotion.quick, reducedMotion: reducedMotion), value: selection)
+                .animation(transitionAnimation, value: selection)
+                .animation(transitionAnimation, value: activeMoreApps)
 
                 ScrollViewReader { proxy in
                     ScrollView {
                         VStack(alignment: .leading, spacing: ModaSpacing.lg) {
-                            content()
+                            if activeMoreApps {
+                                ModaMoreAppsView(
+                                    store: ecosystemStore,
+                                    locale: locale,
+                                    allowsRemoteCatalog: allowsRemoteCatalog
+                                )
+                            } else {
+                                content()
+                            }
                         }
                         .frame(maxWidth: .infinity, alignment: .topLeading)
                         .id(Self.scrollTopAnchorID)
@@ -463,23 +628,43 @@ public struct ModaSettingsContainer<ID: Hashable, Content: View>: View {
                     .scrollBounceBehavior(.basedOnSize)
                     .scrollIndicators(.automatic)
                     .onChange(of: selection) { _, _ in
-                        if reducedMotion {
-                            proxy.scrollTo(Self.scrollTopAnchorID, anchor: .top)
-                        } else {
-                            withAnimation(ModaMotion.quick) {
-                                proxy.scrollTo(Self.scrollTopAnchorID, anchor: .top)
-                            }
-                        }
+                        showingMoreApps = false
+                        scrollToTop(proxy)
+                    }
+                    .onChange(of: showingMoreApps) { _, _ in
+                        scrollToTop(proxy)
                     }
                 }
             }
             .padding(.horizontal, ModaSettingsLayout.contentInset)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .background(ModaTheme.surfaceWindow)
+            .environment(\.modaOpenMoreApps, shouldShowMoreApps ? { showingMoreApps = true } : nil)
         }
         .foregroundStyle(ModaTheme.textPrimary)
         .tint(ModaTheme.accentFill)
+        .background(HostingWindowTracker(box: hostingWindowBox).allowsHitTesting(false))
+        .onReceive(NotificationCenter.default.publisher(for: ModaSettingsWindow.didSelectTabIndexNotification)) { notification in
+            guard let senderWindow = notification.object as? NSWindow,
+                  let hostingWindow = hostingWindowBox.window,
+                  senderWindow === hostingWindow else {
+                return
+            }
+            if showingMoreApps {
+                showingMoreApps = false
+            }
+        }
         .ignoresSafeArea()
+    }
+
+    private func scrollToTop(_ proxy: ScrollViewProxy) {
+        if reducedMotion {
+            proxy.scrollTo(Self.scrollTopAnchorID, anchor: .top)
+        } else {
+            withAnimation(ModaMotion.quick) {
+                proxy.scrollTo(Self.scrollTopAnchorID, anchor: .top)
+            }
+        }
     }
 }
 

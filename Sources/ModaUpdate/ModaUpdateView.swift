@@ -20,6 +20,8 @@ public struct ModaUpdateView: View {
     @ObservedObject public var center: UpdateCenter
     public let autoStart: Bool
     public let locale: ModaLocale
+    public let showsEcosystemPromo: Bool
+    public let ecosystemStore: ModaEcosystemStore?
     @Environment(\.locale) private var environmentLocale
 
     @MainActor
@@ -32,7 +34,9 @@ public struct ModaUpdateView: View {
         downloadsURL: URL? = nil,
         center: UpdateCenter? = nil,
         autoStart: Bool = true,
-        locale: ModaLocale = .shared
+        locale: ModaLocale = .shared,
+        showsEcosystemPromo: Bool = true,
+        ecosystemStore: ModaEcosystemStore? = nil
     ) {
         ModaUpdateLocalization.register()
         self.productSuffix = productSuffix
@@ -44,6 +48,12 @@ public struct ModaUpdateView: View {
         self.center = center ?? .shared
         self.autoStart = autoStart
         self.locale = locale
+        self.showsEcosystemPromo = showsEcosystemPromo
+        self.ecosystemStore = ecosystemStore
+    }
+
+    internal var shouldShowEcosystemPromo: Bool {
+        showsEcosystemPromo && !(ecosystemStore?.isCurrentAppHub ?? ModaEcosystemCatalog.isCurrentAppHub())
     }
 
     internal var externalLinks: [ExternalLink] {
@@ -76,6 +86,21 @@ public struct ModaUpdateView: View {
     }
 
     public var body: some View {
+        if shouldShowEcosystemPromo {
+            VStack(spacing: ModaSpacing.lg) {
+                updateCard
+                ModaEcosystemPromoCard(
+                    store: ecosystemStore,
+                    locale: locale,
+                    allowsRemoteCatalog: center.automatic
+                )
+            }
+        } else {
+            updateCard
+        }
+    }
+
+    private var updateCard: some View {
         ModaSettingsCard(paddingHorizontal: 18, paddingVertical: 8) {
             VStack(spacing: 0) {
                 VStack(spacing: 8) {

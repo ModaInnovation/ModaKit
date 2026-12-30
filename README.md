@@ -16,7 +16,7 @@ Shared SwiftUI design system, macOS app core, global hotkeys, system permissions
 | `ModaUpdate` | `ModaDesign`, `ModaAppCore`, Sparkle 2.11.0 | Unified Sparkle `UpdateCenter` state machine (with `updateBlocker` & `onEvent` hooks) and `ModaUpdateView` |
 | `ModaHotKey` | `ModaDesign`, `ModaAppCore` | Carbon global shortcut engine (`HotKeyCenter<Action>`), legacy-compatible `KeyCombo` JSON model, `CopySymbolicHotKeys` & editing-shortcut validation (`HotKeyValidationPolicy`), and `ShortcutRecorder` / `ModaHotKeyRow` |
 | `ModaPermissions` | `ModaDesign`, `ModaAppCore` | 3-state `AccessibilityAccess` with macOS 27.3 `dlsym` per-app trust & versioned `AccessPane`, `ScreenCaptureAccess`, `PostEventAccess` with fallback deep links, and `ModaPermissionRow` / `ModaAccessGuideCard` |
-| `ModaDiagnostics` | `ModaDesign`, `ModaAppCore` | Privacy-redacted ring & rolling JSONL logger (`DiagnosticRedactor`, `DiagnosticCenter`), `DiagnosticEnvironment`, extensible ZIP bundle export (`DiagnosticBundleExporter`), URL-length-protected issue reporting (`IssueReportBuilder`, `FeedbackConfig`), and `ModaDiagnosticsSection` / `ModaFeedbackView` |
+| `ModaDiagnostics` | `ModaDesign`, `ModaAppCore`, internal `CModaDiagnostics` | Privacy-redacted ring & rolling JSONL logger (`DiagnosticRedactor`, `DiagnosticCenter`), opt-in `DiagnosticSession` and `DiagnosticRun`, `DiagnosticEnvironment`, extensible ZIP bundle export (`DiagnosticBundleExporter`), URL-length-protected issue reporting (`IssueReportBuilder`, `FeedbackConfig`), and `ModaDiagnosticsSection` / `ModaFeedbackView` |
 | `ModaHub` | `ModaAppCore` | Shared Moda Release Protocol v1 models, signed product index verification and caching, installed product discovery, Sparkle appcast compatibility mapping, and the process-safe update operation lock used by Hub and Sparkle |
 
 ## Usage
@@ -25,7 +25,7 @@ Add `ModaKit` to your `Package.swift` and depend only on the products you need:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/ModaInnovation/ModaKit.git", from: "0.6.2"),
+    .package(url: "https://github.com/ModaInnovation/ModaKit.git", from: "0.8.0"),
 ],
 targets: [
     .executableTarget(
@@ -148,6 +148,43 @@ ModaDiagnosticsSection(
     }
 )
 ```
+
+#### Opt-in runtime diagnostics (0.8.0)
+
+On the main actor, retain `DiagnosticRun(center: diagnostics)` after claiming the app instance.
+Call `run?.finish()` from `applicationWillTerminate`. A small owner-only marker tracks the
+process ID and start/end times. An unfinished run can also mean force quit or power loss.
+Only a matching fatal macOS IPS report produces `previous_crash`. The utility task checks
+up to four recent same-executable reports (2 MiB each) in the user's DiagnosticReports
+directory and verifies the bundle, process ID and launch time. Reports may be absent,
+inaccessible or delayed. Only the exception, signal, launch time and up to 12 frame
+summaries enter the log.
+
+```swift
+// Keep one random ID across a pause and resume. Retain the session only while active.
+let interactionID = UUID()
+let trace = DiagnosticSession(center: diagnostics, category: "editor", id: interactionID)
+let start = DispatchTime.now()
+trace.record("opening")
+// After presenting the app's own windows, on the main actor
+let fields = DiagnosticEnvironment.windowFields(for: window, prompt: prompt)
+trace.record("ready", fields: fields, since: start)
+trace.stop()
+```
+
+Use fixed event names, counts, flags and enum cases. Window fields use AppKit focus,
+level, coarse occlusion and anonymous display labels. `trace.recentEntries(limit:)`
+filters the existing ring by category and trace ID. The rolling log travels in the
+user-initiated ZIP export.
+
+An active session samples process footprint and CPU once per second and on stop.
+Peak CPU is the largest interval average (100% per core). One outstanding main-queue
+probe records a warning after three seconds, the last five event names and the reply
+latency on recovery. A delayed queue can have several causes. The background sampler
+attempts up to 24 main-thread frames without suspending the thread. Missing frame
+pointers or a racing unwind can shorten the sample. To locate a frame, match its
+eight-character build prefix against `dwarfdump --uuid` and add its hexadecimal offset
+to the image's `__TEXT` base for symbolication with the matching binary and dSYM.
 
 ## Development
 

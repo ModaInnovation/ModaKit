@@ -174,16 +174,62 @@ public struct DiagnosticEnvironment: Codable, Equatable, Sendable {
         return collectDisplaysFromCoreGraphics()
     }
 
-    private static func collectDisplaysFromNSScreen() -> [DiagnosticDisplayInfo] {
+    /// A point-in-time view of the app's own windows. Occlusion is AppKit's coarse
+    /// visibility flag. Display labels use the same enumeration as the environment.
+    @MainActor
+    public static func windowFields(for panel: NSWindow?, prompt: NSWindow? = nil) -> [String: String] {
+        let modal = NSApp?.modalWindow
+        let sheet = panel?.attachedSheet
+        let focus: String
+        if modal != nil { focus = "modal" }
+        else if sheet != nil { focus = "sheet" }
+        else if panel?.isKeyWindow == true { focus = "panel" }
+        else if NSApp?.keyWindow == nil { focus = "none" }
+        else { focus = "other" }
+
+        let displays = labeledScreens()
+        var fields = [
+            "focus": focus,
+            "appActive": String(NSApp?.isActive == true),
+            "displayCount": String(displays.count)
+        ]
+        func describe(_ window: NSWindow, prefix: String) {
+            fields[prefix + "Level"] = String(window.level.rawValue)
+            fields[prefix + "Visible"] = String(window.isVisible)
+            fields[prefix + "Occluded"] = String(window.isVisible && !window.occlusionState.contains(.visible))
+            fields[prefix + "Key"] = String(window.isKeyWindow)
+            fields[prefix + "Display"] = displays.first { $0.screen == window.screen }?.label
+        }
+        if let panel {
+            describe(panel, prefix: "panel")
+            fields["mouseEnabled"] = String(!panel.ignoresMouseEvents)
+        }
+        if let prompt = prompt ?? sheet ?? modal {
+            describe(prompt, prefix: "prompt")
+            fields["promptMouseEnabled"] = String(!prompt.ignoresMouseEvents)
+            if let parentScreen = panel?.screen, let promptScreen = prompt.screen {
+                fields["sameDisplay"] = String(parentScreen == promptScreen)
+            }
+        }
+        return fields
+    }
+
+    private static func labeledScreens() -> [(screen: NSScreen, label: String, builtIn: Bool)] {
         var externalIndex = 0
         return NSScreen.screens.map { screen in
             let screenNumber = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?
                 .uint32Value
             let builtIn = screenNumber.map { CGDisplayIsBuiltin($0) != 0 } ?? false
             if !builtIn { externalIndex += 1 }
+            return (screen, DiagnosticRedactor.displayLabel(builtIn: builtIn, externalIndex: externalIndex), builtIn)
+        }
+    }
+
+    private static func collectDisplaysFromNSScreen() -> [DiagnosticDisplayInfo] {
+        labeledScreens().map { screen, label, builtIn in
             let hasNotch = screen.auxiliaryTopLeftArea != nil
             return DiagnosticDisplayInfo(
-                label: DiagnosticRedactor.displayLabel(builtIn: builtIn, externalIndex: externalIndex),
+                label: label,
                 isBuiltIn: builtIn,
                 width: Int(screen.frame.width.rounded()),
                 height: Int(screen.frame.height.rounded()),

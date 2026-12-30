@@ -61,9 +61,10 @@ let package = Package(
             dependencies: ["ModaDesign", "ModaAppCore"],
             swiftSettings: strictConcurrency
         ),
+        .target(name: "CModaDiagnostics"),
         .target(
             name: "ModaDiagnostics",
-            dependencies: ["ModaDesign", "ModaAppCore"],
+            dependencies: ["ModaDesign", "ModaAppCore", "CModaDiagnostics"],
             swiftSettings: strictConcurrency
         ),
         .target(

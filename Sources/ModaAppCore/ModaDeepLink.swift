@@ -1,7 +1,7 @@
 import Foundation
 
 public enum ModaAppScheme: String, CaseIterable, Equatable, Hashable, Sendable {
-    case modashot, modaclean, modatile, modahub, modabar, modapaste, modanitor, modazip
+    case modashot, modaclean, modatile, modahub, modabar, modapaste, modanitor, modazip, modatodo
 }
 
 public enum ModaDeepLinkError: Error, Equatable, Sendable {

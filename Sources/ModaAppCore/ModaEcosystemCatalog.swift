@@ -178,6 +178,21 @@ public enum ModaEcosystemCatalog {
             websiteURL: URL(string: "https://modainnovation.com/modazip"),
             isHub: false
         ),
+        ModaEcosystemProduct(
+            productID: "moda.todo",
+            slug: "modatodo",
+            bundleID: "com.modainnovation.modatodo",
+            displayName: "modaTodo",
+            brandPrefix: "moda",
+            productSuffix: "Todo",
+            summaryEN: "Capture to-dos and keep one in view",
+            summaryZH: "从菜单栏记录待办，用桌面浮条查看当前任务",
+            symbolName: "checkmark.circle",
+            iconResourceName: "moda-icon-modatodo",
+            iconURL: URL(string: "https://modainnovation.com/modatodo/icon.png"),
+            websiteURL: URL(string: "https://modainnovation.com/modatodo"),
+            isHub: false
+        ),
     ]
 
     public static let builtinProducts: [ModaEcosystemProduct] = [hub] + apps
@@ -185,21 +200,23 @@ public enum ModaEcosystemCatalog {
     public static func affinityOrder(for currentSlug: String) -> [String] {
         switch currentSlug.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "modashot":
-            ["modapaste", "modabar", "modatile", "modazip", "modaclean", "modanitor"]
+            ["modapaste", "modabar", "modatile", "modazip", "modaclean", "modanitor", "modatodo"]
         case "modapaste":
-            ["modashot", "modatile", "modabar", "modazip", "modaclean", "modanitor"]
+            ["modashot", "modatile", "modabar", "modazip", "modaclean", "modanitor", "modatodo"]
         case "modabar":
-            ["modatile", "modanitor", "modashot", "modapaste", "modaclean", "modazip"]
+            ["modatile", "modanitor", "modashot", "modapaste", "modaclean", "modazip", "modatodo"]
         case "modatile":
-            ["modabar", "modapaste", "modashot", "modanitor", "modazip", "modaclean"]
+            ["modabar", "modapaste", "modashot", "modanitor", "modazip", "modaclean", "modatodo"]
         case "modaclean":
-            ["modanitor", "modazip", "modabar", "modashot", "modapaste", "modatile"]
+            ["modanitor", "modazip", "modabar", "modashot", "modapaste", "modatile", "modatodo"]
         case "modanitor":
-            ["modaclean", "modabar", "modatile", "modazip", "modashot", "modapaste"]
+            ["modaclean", "modabar", "modatile", "modazip", "modashot", "modapaste", "modatodo"]
         case "modazip":
-            ["modaclean", "modapaste", "modashot", "modatile", "modabar", "modanitor"]
+            ["modaclean", "modapaste", "modashot", "modatile", "modabar", "modanitor", "modatodo"]
+        case "modatodo":
+            ["modapaste", "modashot", "modatile", "modabar", "modanitor", "modaclean", "modazip"]
         default:
-            ["modashot", "modapaste", "modabar", "modatile", "modanitor", "modaclean", "modazip"]
+            ["modashot", "modapaste", "modabar", "modatile", "modanitor", "modaclean", "modazip", "modatodo"]
         }
     }
 

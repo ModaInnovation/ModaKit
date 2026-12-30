@@ -65,14 +65,14 @@ private func makeSignedEnvelopeData(
 
 @Suite("ModaEcosystem", .serialized)
 struct ModaEcosystemTests {
-    @Test("Builtin catalog contains all 8 Moda products with unique identifiers and matches product-index metadata")
+    @Test("Builtin catalog contains all Moda products with unique identifiers and matches product-index metadata")
     func builtinCatalogCompleteness() {
         let products = ModaEcosystemCatalog.builtinProducts
-        #expect(products.count == 8)
-        #expect(ModaEcosystemCatalog.apps.count == 7)
-        #expect(Set(products.map(\.productID)).count == 8)
-        #expect(Set(products.map(\.slug)).count == 8)
-        #expect(Set(products.map(\.bundleID)).count == 8)
+        #expect(products.count == 9)
+        #expect(ModaEcosystemCatalog.apps.count == 8)
+        #expect(Set(products.map(\.productID)).count == products.count)
+        #expect(Set(products.map(\.slug)).count == products.count)
+        #expect(Set(products.map(\.bundleID)).count == products.count)
         #expect(products.filter(\.isHub).count == 1)
         #expect(ModaEcosystemCatalog.hub.slug == "modahub")
         #expect(ModaEcosystemCatalog.hub.websiteURL?.absoluteString == "https://modainnovation.com/downloads")
@@ -86,6 +86,7 @@ struct ModaEcosystemTests {
             ("modanitor", "moda.nitor", "com.modainnovation.modanitor", "modaNitor", "Diagnostics for Mac", "查清 Mac 为什么变慢、不休眠"),
             ("modaclean", "moda.clean", "com.modainnovation.modaclean", "modaClean", "Clean up after AI agents", "清理 AI Agent 留下的文件"),
             ("modazip", "moda.zip", "com.modainnovation.modazip", "modaZip", "Preview, extract and create archives on Mac", "预览、解压和创建压缩包"),
+            ("modatodo", "moda.todo", "com.modainnovation.modatodo", "modaTodo", "Capture to-dos and keep one in view", "从菜单栏记录待办，用桌面浮条查看当前任务"),
         ]
 
         let zh = makeEcosystemLocale(.chinese)
@@ -113,16 +114,18 @@ struct ModaEcosystemTests {
 
     @Test("Affinity orders, current product lookup, hub check, and catalog merge behave accurately")
     func affinityLookupAndMerge() {
-        #expect(ModaEcosystemCatalog.affinityOrder(for: "modashot") == ["modapaste", "modabar", "modatile", "modazip", "modaclean", "modanitor"])
-        #expect(ModaEcosystemCatalog.affinityOrder(for: "modapaste") == ["modashot", "modatile", "modabar", "modazip", "modaclean", "modanitor"])
-        #expect(ModaEcosystemCatalog.affinityOrder(for: "modabar") == ["modatile", "modanitor", "modashot", "modapaste", "modaclean", "modazip"])
-        #expect(ModaEcosystemCatalog.affinityOrder(for: "modatile") == ["modabar", "modapaste", "modashot", "modanitor", "modazip", "modaclean"])
-        #expect(ModaEcosystemCatalog.affinityOrder(for: "modaclean") == ["modanitor", "modazip", "modabar", "modashot", "modapaste", "modatile"])
-        #expect(ModaEcosystemCatalog.affinityOrder(for: "modanitor") == ["modaclean", "modabar", "modatile", "modazip", "modashot", "modapaste"])
-        #expect(ModaEcosystemCatalog.affinityOrder(for: "modazip") == ["modaclean", "modapaste", "modashot", "modatile", "modabar", "modanitor"])
-        #expect(ModaEcosystemCatalog.affinityOrder(for: "unknown") == ["modashot", "modapaste", "modabar", "modatile", "modanitor", "modaclean", "modazip"])
+        #expect(ModaEcosystemCatalog.affinityOrder(for: "modashot") == ["modapaste", "modabar", "modatile", "modazip", "modaclean", "modanitor", "modatodo"])
+        #expect(ModaEcosystemCatalog.affinityOrder(for: "modapaste") == ["modashot", "modatile", "modabar", "modazip", "modaclean", "modanitor", "modatodo"])
+        #expect(ModaEcosystemCatalog.affinityOrder(for: "modabar") == ["modatile", "modanitor", "modashot", "modapaste", "modaclean", "modazip", "modatodo"])
+        #expect(ModaEcosystemCatalog.affinityOrder(for: "modatile") == ["modabar", "modapaste", "modashot", "modanitor", "modazip", "modaclean", "modatodo"])
+        #expect(ModaEcosystemCatalog.affinityOrder(for: "modaclean") == ["modanitor", "modazip", "modabar", "modashot", "modapaste", "modatile", "modatodo"])
+        #expect(ModaEcosystemCatalog.affinityOrder(for: "modanitor") == ["modaclean", "modabar", "modatile", "modazip", "modashot", "modapaste", "modatodo"])
+        #expect(ModaEcosystemCatalog.affinityOrder(for: "modazip") == ["modaclean", "modapaste", "modashot", "modatile", "modabar", "modanitor", "modatodo"])
+        #expect(ModaEcosystemCatalog.affinityOrder(for: "modatodo") == ["modapaste", "modashot", "modatile", "modabar", "modanitor", "modaclean", "modazip"])
+        #expect(ModaEcosystemCatalog.affinityOrder(for: "unknown") == ["modashot", "modapaste", "modabar", "modatile", "modanitor", "modaclean", "modazip", "modatodo"])
 
         #expect(ModaEcosystemCatalog.currentProduct(bundleID: "com.modashot.capture")?.slug == "modashot")
+        #expect(ModaEcosystemCatalog.currentProduct(bundleID: "com.modainnovation.modatodo")?.slug == "modatodo")
         #expect(ModaEcosystemCatalog.currentProduct(bundleID: "COM.MODAINNOVATION.MODAHUB")?.isHub == true)
         #expect(ModaEcosystemCatalog.currentProduct(bundleID: "com.example.other") == nil)
         #expect(ModaEcosystemCatalog.isCurrentAppHub(bundleID: "com.modainnovation.modahub"))
@@ -150,7 +153,7 @@ struct ModaEcosystemTests {
             summaryEN: "Quick notes for Mac", summaryZH: "轻量 Mac 笔记工具", symbolName: "note.text"
         )
         let merged = ModaEcosystemCatalog.mergeCatalog(remote: [duplicateByID, duplicateByBundle, duplicateBySlug, futureProduct])
-        #expect(merged.count == 9)
+        #expect(merged.count == ModaEcosystemCatalog.builtinProducts.count + 1)
         #expect(merged.first(where: { $0.slug == "modabar" })?.displayName == "modaBar")
         #expect(merged.last?.slug == "modanotes")
     }
@@ -240,7 +243,7 @@ struct ModaEcosystemTests {
             installedURLsBySlug: ["modapaste": pasteURL]
         )
         let siblings = recommender.uninstalledSiblings(in: shotSnapshot)
-        #expect(siblings.map(\.slug) == ["modabar", "modatile", "modazip", "modaclean", "modanitor", "modanotes"])
+        #expect(siblings.map(\.slug) == ["modabar", "modatile", "modazip", "modaclean", "modanitor", "modatodo", "modanotes"])
 
         // 2-day bucket rotation and safe negative / extreme offsets
         let pick0 = recommender.recommendedProduct(in: shotSnapshot, date: baseDate, rotationOffset: 0)
@@ -383,7 +386,7 @@ struct ModaEcosystemTests {
         let verified = try ModaEcosystemRemoteCatalog.verifyEnvelopeData(validData, trustedKeys: trustedKeys)
         #expect(verified.products.map(\.slug) == ["modabar", "modanotes"])
         let merged = ModaEcosystemCatalog.mergeCatalog(remote: verified.products)
-        #expect(merged.count == 9)
+        #expect(merged.count == ModaEcosystemCatalog.builtinProducts.count + 1)
         #expect(merged.last?.slug == "modanotes")
         #expect(merged.last?.summaryZH == "轻量 Mac 笔记工具")
 

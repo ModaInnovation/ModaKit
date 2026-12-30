@@ -32,10 +32,9 @@ private func smokeRender<V: View>(_ view: V, size: CGSize, appearance: NSAppeara
 
 @Suite("ModaEcosystemDesign", .serialized)
 struct ModaEcosystemDesignTests {
-    @Test("All 8 bundled ecosystem app icons load at 128x128 from both Bundle.module and ModaEcosystemIconCache")
+    @Test("All bundled ecosystem app icons load at 128x128 from both Bundle.module and ModaEcosystemIconCache")
     @MainActor
     func bundledIconsLoadAt128x128() throws {
-        #expect(ModaEcosystemCatalog.builtinProducts.count == 8)
         for product in ModaEcosystemCatalog.builtinProducts {
             let resourceName = try #require(product.iconResourceName)
             let url = try #require(Bundle.module.url(forResource: resourceName, withExtension: "png"))

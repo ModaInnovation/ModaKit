@@ -674,3 +674,47 @@ struct ModaPermissionsTests {
         #expect(ModaPermissionKind.notificationRefreshRequestCountForTesting() == 2)
     }
 }
+
+@Suite("ModaPermissionsMultilingual")
+struct ModaPermissionsMultilingualTests {
+    @Test("ModaPermissionsLocalization has complete ja/hu translations and guidance helpers localize cleanly")
+    func permissionsMultilingualCompleteness() {
+        let regex = try! NSRegularExpression(pattern: #"%(?:[0-9]+\$)?(?:%%|ld|lld|lu|d|u|f|g|@|s)"#)
+        func specs(_ s: String) -> [String] {
+            regex.matches(in: s, range: NSRange(s.startIndex..., in: s)).compactMap {
+                guard let r = Range($0.range, in: s) else { return nil }
+                let token = String(s[r])
+                if let dollar = token.firstIndex(of: "$") {
+                    return "%" + token[token.index(after: dollar)...]
+                }
+                return token
+            }.sorted()
+        }
+        for lang in [ModaLanguage.japanese, .hungarian] {
+            let table = ModaPermissionsLocalization.table.translations[lang] ?? [:]
+            for (key, enValue) in ModaPermissionsLocalization.table.english {
+                let value = table[key] ?? ""
+                #expect(!value.isEmpty, "Missing \(lang.rawValue) for '\(key)'")
+                #expect(specs(value) == specs(enValue), "Specifier mismatch \(lang.rawValue) for '\(key)'")
+            }
+        }
+        let ja = ModaLocale(
+            defaults: UserDefaults(suiteName: "ModaPermissionsTests.ja.\(UUID().uuidString)")!,
+            preferredLanguages: { ["ja-JP"] },
+            observeSystemLocaleChanges: false,
+            supportedLanguages: ModaLanguage.allConcrete
+        )
+        let hu = ModaLocale(
+            defaults: UserDefaults(suiteName: "ModaPermissionsTests.hu.\(UUID().uuidString)")!,
+            preferredLanguages: { ["hu-HU"] },
+            observeSystemLocaleChanges: false,
+            supportedLanguages: ModaLanguage.allConcrete
+        )
+        #expect(AccessPane.protection.fullPath(in: ja) == "システム設定 → プライバシーとセキュリティ → システムおよびアプリ保護の上書き")
+        #expect(AccessPane.protection.fullPath(in: hu) == "Rendszerbeállítások → Adatvédelem és biztonság → Rendszer- és appvédelem felülbírálása")
+        #expect(ScreenCaptureAccess.guidance(appName: "modaShot", locale: ja).contains("画面収録とシステムオーディオ録音"))
+        #expect(ScreenCaptureAccess.guidance(appName: "modaShot", locale: hu).contains("Képernyő- és rendszerhang-felvétel"))
+        #expect(PostEventAccess.guidance(appName: "modaPaste", pane: .protection, locale: ja).contains("システム保護を上書き"))
+        #expect(PostEventAccess.guidance(appName: "modaPaste", pane: .protection, locale: hu).contains("Rendszervédelem felülbírálása"))
+    }
+}

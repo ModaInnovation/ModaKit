@@ -421,9 +421,10 @@ public enum IssueReportBuilder {
             return (fullURL, false)
         }
 
-        let truncationNotice = locale.language == .chinese
-            ? "\n\n---\n> 报告较长已自动截断，完整脱敏报告已复制到剪贴板，请直接粘贴替换此处。"
-            : "\n\n---\n> Report truncated due to URL length limit. The full redacted report has been copied to your clipboard—please paste it here."
+        let truncationNotice = ModaDiagnosticsLocalization.localized(
+            "\n\n---\n> 报告较长已自动截断，完整脱敏报告已复制到剪贴板，请直接粘贴替换此处。",
+            in: locale
+        )
 
         let noticeOnlyURL = makeURL(
             baseURL: baseURL,

@@ -40,15 +40,18 @@ public struct ModaAppearanceRow: View {
 
 public struct ModaLanguageRow: View {
     public let locale: ModaLocale
+    public let languages: [ModaLanguage]?
     public let symbol: String?
     public let detail: String?
 
     public init(
         locale: ModaLocale = .shared,
+        languages: [ModaLanguage]? = nil,
         symbol: String? = nil,
         detail: String? = nil
     ) {
         self.locale = locale
+        self.languages = languages
         self.symbol = symbol
         self.detail = detail
     }
@@ -63,12 +66,11 @@ public struct ModaLanguageRow: View {
             ModaMenuPicker(
                 locale.localized("语言"),
                 selection: selection,
-                options: [ModaLanguage.system, .chinese, .english]
+                options: languages ?? locale.pickerOptions
             ) { language in
                 switch language {
                 case .system: locale.localized("跟随系统")
-                case .chinese: "简体中文"
-                case .english: "English"
+                default: language.nativeDisplayName
                 }
             }
         }

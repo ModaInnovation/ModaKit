@@ -42,19 +42,15 @@ public enum AccessPane: String, CaseIterable, Equatable, Hashable, Sendable {
     }
 
     public func shortPath(in locale: ModaLocale = .shared) -> String {
+        let privacy = ModaPermissionsLocalization.localized(privacySettingsTitle, in: locale)
         let paneTitle = title(in: locale)
-        return locale.string(
-            "\(privacySettingsTitle) → \(paneTitle)",
-            "Privacy & Security → \(paneTitle)"
-        )
+        return ModaPermissionsLocalization.format("%@ → %@", in: locale, privacy, paneTitle)
     }
 
     public func fullPath(in locale: ModaLocale = .shared) -> String {
+        let privacy = ModaPermissionsLocalization.localized(privacySettingsTitle, in: locale)
         let paneTitle = title(in: locale)
-        return locale.string(
-            "系统设置 → \(privacySettingsTitle) → \(paneTitle)",
-            "System Settings → Privacy & Security → \(paneTitle)"
-        )
+        return ModaPermissionsLocalization.format("系统设置 → %@ → %@", in: locale, privacy, paneTitle)
     }
 
     /// macOS 27.3 的简体中文设置项已改名为「隐私与安全」。
@@ -73,13 +69,15 @@ public enum AccessPane: String, CaseIterable, Equatable, Hashable, Sendable {
     ) -> [String] {
         guard self == .protection else {
             return [
-                locale.string(
-                    "在列表中找到 \(appName)。若未列出，点「＋」从「应用程序」添加。",
-                    "Find \(appName) in the list. If it is not listed, click + to add it from Applications."
+                ModaPermissionsLocalization.format(
+                    "在列表中找到 %@。若未列出，点「＋」从「应用程序」添加。",
+                    in: locale,
+                    appName
                 ),
-                locale.string(
-                    "打开 \(appName) 旁的开关，按系统提示确认。",
-                    "Turn on the switch next to \(appName) and confirm when prompted."
+                ModaPermissionsLocalization.format(
+                    "打开 %@ 旁的开关，按系统提示确认。",
+                    in: locale,
+                    appName
                 ),
             ]
         }
@@ -87,28 +85,30 @@ public enum AccessPane: String, CaseIterable, Equatable, Hashable, Sendable {
         var result: [String] = []
         if access == .limited {
             result.append(
-                locale.string(
-                    "选中 \(appName)，点「−」移除原来的单独授权。",
-                    "Select \(appName) and click − to remove the previous per-app permission."
+                ModaPermissionsLocalization.format(
+                    "选中 %@，点「−」移除原来的单独授权。",
+                    in: locale,
+                    appName
                 )
             )
         }
         result.append(
-            locale.string(
-                "点「＋」选择 \(appName)。若未列出，点「选取 App…」从「应用程序」添加。",
-                "Click + and select \(appName). If it is not listed, click Choose App… to add it from Applications."
+            ModaPermissionsLocalization.format(
+                "点「＋」选择 %@。若未列出，点「选取 App…」从「应用程序」添加。",
+                in: locale,
+                appName
             )
         )
         result.append(
-            locale.string(
+            ModaPermissionsLocalization.localized(
                 "选择「覆盖系统保护」，逐项阅读并确认。",
-                "Choose Override System Protections, review each item, and confirm."
+                in: locale
             )
         )
         result.append(
-            locale.string(
+            ModaPermissionsLocalization.localized(
                 "点「允许系统与 App 保护覆盖」，按提示完成身份验证。",
-                "Click Allow System & App Protection Override and authenticate when prompted."
+                in: locale
             )
         )
         return result

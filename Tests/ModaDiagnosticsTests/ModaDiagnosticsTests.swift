@@ -1132,3 +1132,40 @@ struct ModaDiagnosticsTests {
         #expect(runtimeLog.contains("late_write") && !runtimeLog.contains(fakeSecret))
     }
 }
+
+@Suite("ModaDiagnosticsMultilingual")
+struct ModaDiagnosticsMultilingualTests {
+    @Test("ModaDiagnosticsLocalization has complete ja/hu translations with matching specifiers")
+    func diagnosticsLocalizationCompleteness() {
+        let regex = try! NSRegularExpression(pattern: #"%(?:[0-9]+\$)?(?:%%|ld|lld|lu|d|u|f|g|@|s)"#)
+        func specs(_ s: String) -> [String] {
+            regex.matches(in: s, range: NSRange(s.startIndex..., in: s)).compactMap {
+                Range($0.range, in: s).map { String(s[$0]) }
+            }.sorted()
+        }
+        for lang in [ModaLanguage.japanese, .hungarian] {
+            let table = ModaDiagnosticsLocalization.table.translations[lang] ?? [:]
+            for (key, enValue) in ModaDiagnosticsLocalization.table.english {
+                let value = table[key] ?? ""
+                #expect(!value.isEmpty, "Missing \(lang.rawValue) for '\(key)'")
+                #expect(specs(value) == specs(enValue), "Specifier mismatch \(lang.rawValue) for '\(key)'")
+            }
+        }
+        let ja = ModaLocale(
+            defaults: UserDefaults(suiteName: "ModaDiagnosticsTests.ja.\(UUID().uuidString)")!,
+            preferredLanguages: { ["ja-JP"] },
+            observeSystemLocaleChanges: false,
+            supportedLanguages: ModaLanguage.allConcrete
+        )
+        let hu = ModaLocale(
+            defaults: UserDefaults(suiteName: "ModaDiagnosticsTests.hu.\(UUID().uuidString)")!,
+            preferredLanguages: { ["hu-HU"] },
+            observeSystemLocaleChanges: false,
+            supportedLanguages: ModaLanguage.allConcrete
+        )
+        #expect(ModaDiagnosticsLocalization.localized("诊断与反馈", in: ja) == "診断とフィードバック")
+        #expect(ModaDiagnosticsLocalization.localized("诊断与反馈", in: hu) == "Diagnosztika és visszajelzés")
+        #expect(ModaDiagnosticsLocalization.format("近期 %ld 条错误", in: ja, 3) == "最近のエラー 3 件")
+        #expect(ModaDiagnosticsLocalization.format("近期 %ld 条错误", in: hu, 3) == "3 legutóbbi hiba")
+    }
+}

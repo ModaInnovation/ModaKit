@@ -31,6 +31,10 @@ public enum ModaClientUserAgent {
             return "zh-CN"
         case .english:
             return "en"
+        case .japanese:
+            return "ja"
+        case .hungarian:
+            return "hu"
         case .system:
             return languageCode(for: language.resolved())
         }

@@ -70,14 +70,18 @@ public enum PostEventAccess: Sendable {
         let paneTitle = pane.title(in: locale)
         switch pane {
         case .protection:
-            return locale.string(
-                "在「\(paneTitle)」中点「＋」添加 \(appName)，再选「覆盖系统保护」。",
-                "In \(paneTitle), click + to add \(appName), then choose Override System Protections."
+            return ModaPermissionsLocalization.format(
+                "在「%@」中点「＋」添加 %@，再选「覆盖系统保护」。",
+                in: locale,
+                paneTitle,
+                appName
             )
         case .deviceControl, .accessibility:
-            return locale.string(
-                "在「\(paneTitle)」中允许 \(appName)。",
-                "Allow \(appName) in \(paneTitle)."
+            return ModaPermissionsLocalization.format(
+                "在「%@」中允许 %@。",
+                in: locale,
+                paneTitle,
+                appName
             )
         }
     }

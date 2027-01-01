@@ -7,19 +7,68 @@ public enum ModaLanguage: String, CaseIterable, Sendable, Hashable, Identifiable
     case system = "system"
     case chinese = "zh-Hans"
     case english = "en"
+    case japanese = "ja"
+    case hungarian = "hu"
+
+    public static let defaultSupported: [ModaLanguage] = [.chinese, .english]
+    public static let allConcrete: [ModaLanguage] = [.chinese, .english, .japanese, .hungarian]
 
     public var id: Self { self }
 
-    public func resolved(preferences: [String] = Locale.preferredLanguages) -> ModaLanguage {
+    public var languageCode: String {
+        switch self {
+        case .chinese: "zh"
+        case .english, .system: "en"
+        case .japanese: "ja"
+        case .hungarian: "hu"
+        }
+    }
+
+    public var lprojName: String {
+        switch self {
+        case .chinese: "zh-Hans"
+        case .english, .system: "en"
+        case .japanese: "ja"
+        case .hungarian: "hu"
+        }
+    }
+
+    public var nativeDisplayName: String {
+        switch self {
+        case .system: "System"
+        case .chinese: "简体中文"
+        case .english: "English"
+        case .japanese: "日本語"
+        case .hungarian: "Magyar"
+        }
+    }
+
+    public func resolved(
+        preferences: [String] = Locale.preferredLanguages,
+        supported: [ModaLanguage] = ModaLanguage.defaultSupported
+    ) -> ModaLanguage {
         guard self == .system else { return self }
+        let candidates = Self.normalizedSupported(supported)
         for identifier in preferences {
-            switch Locale(identifier: identifier).language.languageCode?.identifier {
-            case "zh": return .chinese
-            case "en": return .english
-            default: continue
+            guard let code = Locale(identifier: identifier).language.languageCode?.identifier else {
+                continue
+            }
+            if let match = candidates.first(where: { $0.languageCode == code }) {
+                return match
             }
         }
-        return .english
+        return candidates.contains(.english) ? .english : (candidates.first ?? .english)
+    }
+
+    internal static func normalizedSupported(_ languages: [ModaLanguage]) -> [ModaLanguage] {
+        var seen = Set<ModaLanguage>()
+        var result: [ModaLanguage] = []
+        for lang in languages where lang != .system {
+            if seen.insert(lang).inserted {
+                result.append(lang)
+            }
+        }
+        return result.isEmpty ? defaultSupported : result
     }
 }
 
@@ -32,6 +81,7 @@ public final class ModaLocale: @unchecked Sendable {
     private struct LocaleState: Sendable {
         var preference: ModaLanguage
         var language: ModaLanguage
+        var supportedLanguages: [ModaLanguage]
     }
 
     @ObservationIgnored private let defaults: UserDefaults
@@ -51,6 +101,94 @@ public final class ModaLocale: @unchecked Sendable {
         return preferredLanguages()
     }
 
+    public var supportedLanguages: [ModaLanguage] {
+        access(keyPath: \.supportedLanguages)
+        return state.withLock { $0.supportedLanguages }
+    }
+
+    public var pickerOptions: [ModaLanguage] {
+        access(keyPath: \.supportedLanguages)
+        access(keyPath: \.preference)
+        return state.withLock { current in
+            var options: [ModaLanguage] = [.system]
+            options.append(contentsOf: current.supportedLanguages)
+            if current.preference != .system, !options.contains(current.preference) {
+                options.append(current.preference)
+            }
+            return options
+        }
+    }
+
+    public func configureSupportedLanguages(_ languages: [ModaLanguage]) {
+        let normalized = ModaLanguage.normalizedSupported(languages)
+        var languageChanged = false
+
+        writeLock.lock()
+        let current = state.withLock { $0 }
+        let savedRaw = ModaLanguage(rawValue: defaults.string(forKey: Self.defaultsKey) ?? "")
+        var nextPreference = current.preference
+        if current.preference == .system, let savedRaw, savedRaw != .system, normalized.contains(savedRaw) {
+            nextPreference = savedRaw
+        } else if current.preference != .system, !normalized.contains(current.preference) {
+            nextPreference = .system
+        }
+        let nextLanguage = nextPreference.resolved(
+            preferences: readPreferredLanguages(),
+            supported: normalized
+        )
+        let supportedChanged = current.supportedLanguages != normalized
+        let preferenceChanged = current.preference != nextPreference
+        let didLanguageChange = current.language != nextLanguage
+
+        guard supportedChanged || preferenceChanged || didLanguageChange else {
+            writeLock.unlock()
+            return
+        }
+
+        let resolvedPreference = nextPreference
+        let apply = {
+            self.state.withLock {
+                $0.supportedLanguages = normalized
+                $0.preference = resolvedPreference
+                $0.language = nextLanguage
+            }
+        }
+        if supportedChanged && preferenceChanged && didLanguageChange {
+            languageChanged = true
+            withMutation(keyPath: \.supportedLanguages) {
+                withMutation(keyPath: \.preference) {
+                    withMutation(keyPath: \.language, apply)
+                }
+            }
+        } else if supportedChanged && preferenceChanged {
+            withMutation(keyPath: \.supportedLanguages) {
+                withMutation(keyPath: \.preference, apply)
+            }
+        } else if supportedChanged && didLanguageChange {
+            languageChanged = true
+            withMutation(keyPath: \.supportedLanguages) {
+                withMutation(keyPath: \.language, apply)
+            }
+        } else if preferenceChanged && didLanguageChange {
+            languageChanged = true
+            withMutation(keyPath: \.preference) {
+                withMutation(keyPath: \.language, apply)
+            }
+        } else if supportedChanged {
+            withMutation(keyPath: \.supportedLanguages, apply)
+        } else if preferenceChanged {
+            withMutation(keyPath: \.preference, apply)
+        } else if didLanguageChange {
+            languageChanged = true
+            withMutation(keyPath: \.language, apply)
+        }
+        writeLock.unlock()
+
+        if languageChanged {
+            notificationCenter.post(name: Self.changedNotification, object: self)
+        }
+    }
+
     public var preference: ModaLanguage {
         get {
             access(keyPath: \.preference)
@@ -64,7 +202,10 @@ public final class ModaLocale: @unchecked Sendable {
                 writeLock.unlock()
                 return
             }
-            let nextLanguage = newValue.resolved(preferences: readPreferredLanguages())
+            let nextLanguage = newValue.resolved(
+                preferences: readPreferredLanguages(),
+                supported: current.supportedLanguages
+            )
             defaults.set(newValue.rawValue, forKey: Self.defaultsKey)
             withMutation(keyPath: \.preference) {
                 if current.language != nextLanguage {
@@ -102,16 +243,23 @@ public final class ModaLocale: @unchecked Sendable {
         defaults: UserDefaults = .standard,
         preferredLanguages: @escaping () -> [String] = { Locale.preferredLanguages },
         notificationCenter: NotificationCenter = .default,
-        observeSystemLocaleChanges: Bool = true
+        observeSystemLocaleChanges: Bool = true,
+        supportedLanguages: [ModaLanguage] = ModaLanguage.defaultSupported
     ) {
         self.defaults = defaults
         self.preferredLanguages = preferredLanguages
         self.notificationCenter = notificationCenter
+        let normalized = ModaLanguage.normalizedSupported(supportedLanguages)
         let saved = ModaLanguage(rawValue: defaults.string(forKey: Self.defaultsKey) ?? "") ?? .system
+        let effectivePreference: ModaLanguage = (saved == .system || normalized.contains(saved)) ? saved : .system
         self.state = OSAllocatedUnfairLock(
             initialState: LocaleState(
-                preference: saved,
-                language: saved.resolved(preferences: preferredLanguages())
+                preference: effectivePreference,
+                language: effectivePreference.resolved(
+                    preferences: preferredLanguages(),
+                    supported: normalized
+                ),
+                supportedLanguages: normalized
             )
         )
         if observeSystemLocaleChanges {
@@ -135,7 +283,10 @@ public final class ModaLocale: @unchecked Sendable {
     public func refresh() -> Bool {
         writeLock.lock()
         let current = state.withLock { $0 }
-        let next = current.preference.resolved(preferences: readPreferredLanguages())
+        let next = current.preference.resolved(
+            preferences: readPreferredLanguages(),
+            supported: current.supportedLanguages
+        )
         guard current.language != next else {
             writeLock.unlock()
             return false
@@ -152,27 +303,45 @@ public final class ModaLocale: @unchecked Sendable {
         language == .chinese ? zh : en
     }
 
+    private static let lprojURLCache = OSAllocatedUnfairLock<[String: URL?]>(initialState: [:])
+
+    private static func lprojBundle(in bundle: Bundle, lprojName: String) -> Bundle? {
+        let cacheKey = "\(bundle.bundlePath)\0\(lprojName)"
+        let url: URL? = lprojURLCache.withLock { cache in
+            if let cached = cache[cacheKey] {
+                return cached
+            }
+            let resolved = bundle.url(forResource: lprojName, withExtension: "lproj")
+            cache[cacheKey] = resolved
+            return resolved
+        }
+        return url.flatMap(Bundle.init(url:))
+    }
+
     private struct ModuleTranslationState: Sendable {
-        var tables: [String: [String: String]] = [:]
-        /// Pre-merged English lookup. First match in alphabetically sorted domain order wins,
+        var tables: [String: [ModaLanguage: [String: String]]] = [:]
+        /// Pre-merged lookup per language. First match in alphabetically sorted domain order wins,
         /// matching the previous linear scan of `storage.keys.sorted()`.
-        var mergedEnglish: [String: String] = [:]
+        var merged: [ModaLanguage: [String: String]] = [:]
     }
 
     private static let moduleTranslations = OSAllocatedUnfairLock<ModuleTranslationState>(
         initialState: ModuleTranslationState()
     )
 
-    private static func rebuildMergedEnglishLocked(_ state: inout ModuleTranslationState) {
-        var merged: [String: String] = [:]
-        merged.reserveCapacity(state.tables.values.reduce(0) { $0 + $1.count })
+    private static func rebuildMergedLocked(_ state: inout ModuleTranslationState) {
+        var merged: [ModaLanguage: [String: String]] = [:]
         for domain in state.tables.keys.sorted() {
-            guard let table = state.tables[domain] else { continue }
-            for (key, value) in table where merged[key] == nil {
-                merged[key] = value
+            guard let domainTables = state.tables[domain] else { continue }
+            for (lang, table) in domainTables {
+                var target = merged[lang] ?? [:]
+                for (key, value) in table where target[key] == nil {
+                    target[key] = value
+                }
+                merged[lang] = target
             }
         }
-        state.mergedEnglish = merged
+        state.merged = merged
     }
 
     public static func registerTranslations(
@@ -180,10 +349,18 @@ public final class ModaLocale: @unchecked Sendable {
         for domain: String,
         overwrite: Bool = false
     ) {
+        registerTranslations([.english: translations], for: domain, overwrite: overwrite)
+    }
+
+    public static func registerTranslations(
+        _ translations: [ModaLanguage: [String: String]],
+        for domain: String,
+        overwrite: Bool = false
+    ) {
         moduleTranslations.withLock { state in
             guard overwrite || state.tables[domain] == nil else { return }
             state.tables[domain] = translations
-            rebuildMergedEnglishLocked(&state)
+            rebuildMergedLocked(&state)
         }
     }
 
@@ -194,11 +371,11 @@ public final class ModaLocale: @unchecked Sendable {
         moduleTranslations.withLock { state in
             var mutated = false
             for module in modules where state.tables[module.domain] == nil {
-                state.tables[module.domain] = module.english
+                state.tables[module.domain] = module.translations
                 mutated = true
             }
             if mutated {
-                rebuildMergedEnglishLocked(&state)
+                rebuildMergedLocked(&state)
             }
         }
     }
@@ -206,12 +383,12 @@ public final class ModaLocale: @unchecked Sendable {
     internal static func clearRegisteredTranslations(for domain: String) {
         moduleTranslations.withLock { state in
             guard state.tables.removeValue(forKey: domain) != nil else { return }
-            rebuildMergedEnglishLocked(&state)
+            rebuildMergedLocked(&state)
         }
     }
 
     public func localized(_ key: String, bundle: Bundle? = nil) -> String {
-        localized(key, table: nil, bundle: bundle)
+        localized(key, translations: nil, bundle: bundle)
     }
 
     public func localized(
@@ -219,29 +396,71 @@ public final class ModaLocale: @unchecked Sendable {
         table: [String: String]?,
         bundle: Bundle? = nil
     ) -> String {
-        guard language == .english else { return key }
+        localized(key, translations: table.map { [.english: $0] }, bundle: bundle)
+    }
+
+    public func localized(
+        _ key: String,
+        translations: [ModaLanguage: [String: String]]?,
+        bundle: Bundle? = nil
+    ) -> String {
+        let sentinel = "\u{0000}MODA_MISSING\u{0000}"
+        let target = language
+
+        if target == .chinese {
+            if let bundle,
+               let zhBundle = Self.lprojBundle(in: bundle, lprojName: target.lprojName) {
+                let value = zhBundle.localizedString(forKey: key, value: sentinel, table: nil)
+                if value != sentinel {
+                    return value
+                }
+            }
+            return key
+        }
+
+        // 1. Target-language lookup
         if let bundle,
-           let enBundle = bundle.url(forResource: "en", withExtension: "lproj").flatMap(Bundle.init(url:)) {
-            let sentinel = "\u{0000}MODA_MISSING\u{0000}"
-            let value = enBundle.localizedString(forKey: key, value: sentinel, table: nil)
+           let targetBundle = Self.lprojBundle(in: bundle, lprojName: target.lprojName) {
+            let value = targetBundle.localizedString(forKey: key, value: sentinel, table: nil)
             if value != sentinel {
                 return value
             }
         }
-        if let value = table?[key] {
+        if let value = translations?[target]?[key] {
             return value
         }
-        if let value = Self.builtInEnglish[key] {
+        if let value = Self.builtInTranslations[target]?[key] {
             return value
         }
-        if let value = Self.moduleTranslations.withLock({ $0.mergedEnglish[key] }) {
+        if let value = Self.moduleTranslations.withLock({ $0.merged[target]?[key] }) {
             return value
         }
+
+        // 2. English fallback when target is neither Chinese nor English
+        if target != .english {
+            if let bundle,
+               let enBundle = Self.lprojBundle(in: bundle, lprojName: ModaLanguage.english.lprojName) {
+                let value = enBundle.localizedString(forKey: key, value: sentinel, table: nil)
+                if value != sentinel {
+                    return value
+                }
+            }
+            if let value = translations?[.english]?[key] {
+                return value
+            }
+            if let value = Self.builtInEnglish[key] {
+                return value
+            }
+            if let value = Self.moduleTranslations.withLock({ $0.merged[.english]?[key] }) {
+                return value
+            }
+        }
+
         return key
     }
 
     public func format(_ key: String, bundle: Bundle? = nil, arguments: [CVarArg]) -> String {
-        format(key, table: nil, bundle: bundle, arguments: arguments)
+        format(key, translations: nil, bundle: bundle, arguments: arguments)
     }
 
     public func format(
@@ -250,7 +469,16 @@ public final class ModaLocale: @unchecked Sendable {
         bundle: Bundle? = nil,
         arguments: [CVarArg]
     ) -> String {
-        let template = localized(key, table: table, bundle: bundle)
+        format(key, translations: table.map { [.english: $0] }, bundle: bundle, arguments: arguments)
+    }
+
+    public func format(
+        _ key: String,
+        translations: [ModaLanguage: [String: String]]?,
+        bundle: Bundle? = nil,
+        arguments: [CVarArg]
+    ) -> String {
+        let template = localized(key, translations: translations, bundle: bundle)
         return arguments.isEmpty ? template : String(format: template, arguments: arguments)
     }
 
@@ -283,34 +511,98 @@ public final class ModaLocale: @unchecked Sendable {
         "重试": "Retry",
         "完成": "Done",
     ]
+
+    public static let builtInTranslations: [ModaLanguage: [String: String]] = [
+        .english: builtInEnglish,
+        .japanese: [
+            "通用": "一般",
+            "更新": "アップデート",
+            "关于": "情報",
+            "语言": "言語",
+            "外观": "外観",
+            "界面": "外観",
+            "浅色": "ライト",
+            "深色": "ダーク",
+            "系统": "システム",
+            "启动": "起動",
+            "跟随系统": "システムに従う",
+            "登录时启动": "ログイン時に起動",
+            "登录时自动启动应用。": "ログイン時にアプリを自動で起動します。",
+            "跟随 macOS 外观或固定浅色、深色模式。": "macOS の外観に合わせるか、ライトまたはダークを固定します。",
+            "切换界面显示语言。": "アプリの表示言語を切り替えます。",
+            "前往批准": "設定で許可",
+            "请在系统设置中批准登录项。": "ログイン時に起動するには、システム設定でログイン項目を許可してください。",
+            "请将应用放入「应用程序」后重试。": "アプリを「アプリケーション」フォルダに移動してからやり直してください。",
+            "取消": "キャンセル",
+            "关闭": "閉じる",
+            "重试": "再試行",
+            "完成": "完了",
+        ],
+        .hungarian: [
+            "通用": "Általános",
+            "更新": "Frissítések",
+            "关于": "Névjegy",
+            "语言": "Nyelv",
+            "外观": "Megjelenés",
+            "界面": "Megjelenés",
+            "浅色": "Világos",
+            "深色": "Sötét",
+            "系统": "Rendszer",
+            "启动": "Indítás",
+            "跟随系统": "Rendszer követése",
+            "登录时启动": "Indítás bejelentkezéskor",
+            "登录时自动启动应用。": "Az alkalmazás automatikus indítása bejelentkezéskor.",
+            "跟随 macOS 外观或固定浅色、深色模式。": "Kövesse a macOS megjelenését, vagy válassza a világos vagy sötét módot.",
+            "切换界面显示语言。": "A felület megjelenítési nyelvének kiválasztása.",
+            "前往批准": "Engedélyezés a Beállításokban",
+            "请在系统设置中批准登录项。": "A bejelentkezéskori indításhoz engedélyezze a bejelentkezési elemet a Rendszerbeállításokban.",
+            "请将应用放入「应用程序」后重试。": "Helyezze át az alkalmazást az Alkalmazások mappába, majd próbálja újra.",
+            "取消": "Mégse",
+            "关闭": "Bezárás",
+            "重试": "Újra",
+            "完成": "Kész",
+        ],
+    ]
 }
 
 public struct ModaModuleLocalization: Sendable {
     public let domain: String
     public let english: [String: String]
+    public let translations: [ModaLanguage: [String: String]]
 
     public init(domain: String, english: [String: String]) {
+        self.init(domain: domain, english: english, translations: [:])
+    }
+
+    public init(
+        domain: String,
+        english: [String: String],
+        translations: [ModaLanguage: [String: String]]
+    ) {
         self.domain = domain
         self.english = english
+        var merged = translations
+        merged[.english] = english
+        self.translations = merged
     }
 
     public func register() {
-        ModaLocale.registerTranslations(english, for: domain)
+        ModaLocale.registerTranslations(translations, for: domain)
     }
 
     public func localized(_ key: String, in locale: ModaLocale = .shared) -> String {
         register()
-        return locale.localized(key, table: english)
+        return locale.localized(key, translations: translations)
     }
 
     public func format(_ key: String, in locale: ModaLocale = .shared, _ arguments: CVarArg...) -> String {
         register()
-        return locale.format(key, table: english, arguments: arguments)
+        return locale.format(key, translations: translations, arguments: arguments)
     }
 
     public func format(_ key: String, in locale: ModaLocale = .shared, arguments: [CVarArg]) -> String {
         register()
-        return locale.format(key, table: english, arguments: arguments)
+        return locale.format(key, translations: translations, arguments: arguments)
     }
 }
 

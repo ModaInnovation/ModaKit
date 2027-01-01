@@ -913,3 +913,38 @@ struct ModaHotKeyTests {
         #expect(centerChangeCount > changesAfterBegin)
     }
 }
+
+@Suite("ModaHotKeyMultilingual")
+struct ModaHotKeyMultilingualTests {
+    @Test("ModaHotKeyLocalization has complete ja/hu translations with matching specifiers")
+    func hotKeyLocalizationCompleteness() {
+        let regex = try! NSRegularExpression(pattern: #"%(?:[0-9]+\$)?(?:%%|ld|lld|lu|d|u|f|g|@|s)"#)
+        func specs(_ s: String) -> [String] {
+            regex.matches(in: s, range: NSRange(s.startIndex..., in: s)).compactMap {
+                Range($0.range, in: s).map { String(s[$0]) }
+            }.sorted()
+        }
+        for lang in [ModaLanguage.japanese, .hungarian] {
+            let table = ModaHotKeyLocalization.table.translations[lang] ?? [:]
+            for (key, enValue) in ModaHotKeyLocalization.table.english {
+                let value = table[key] ?? ""
+                #expect(!value.isEmpty, "Missing \(lang.rawValue) for '\(key)'")
+                #expect(specs(value) == specs(enValue), "Specifier mismatch \(lang.rawValue) for '\(key)'")
+            }
+        }
+        let ja = ModaLocale(
+            defaults: UserDefaults(suiteName: "ModaHotKeyTests.ja.\(UUID().uuidString)")!,
+            preferredLanguages: { ["ja-JP"] },
+            observeSystemLocaleChanges: false,
+            supportedLanguages: ModaLanguage.allConcrete
+        )
+        let hu = ModaLocale(
+            defaults: UserDefaults(suiteName: "ModaHotKeyTests.hu.\(UUID().uuidString)")!,
+            preferredLanguages: { ["hu-HU"] },
+            observeSystemLocaleChanges: false,
+            supportedLanguages: ModaLanguage.allConcrete
+        )
+        #expect(ModaHotKeyLocalization.format("清除%@快捷键", in: ja, "キャプチャ") == "キャプチャ のショートカットをクリア")
+        #expect(ModaHotKeyLocalization.format("清除%@快捷键", in: hu, "Képernyőkép") == "Képernyőkép billentyűparancs törlése")
+    }
+}

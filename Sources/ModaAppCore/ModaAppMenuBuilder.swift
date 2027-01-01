@@ -1,6 +1,94 @@
 import AppKit
 @preconcurrency import ObjectiveC
 
+internal enum ModaAppMenuLocalization {
+    static let table = ModaModuleLocalization(
+        domain: "ModaAppMenu",
+        english: [
+            "编辑": "Edit",
+            "撤销": "Undo",
+            "重做": "Redo",
+            "剪切": "Cut",
+            "拷贝": "Copy",
+            "粘贴": "Paste",
+            "删除": "Delete",
+            "全选": "Select All",
+            "窗口": "Window",
+            "最小化": "Minimize",
+            "缩放": "Zoom",
+            "关闭窗口": "Close Window",
+            "前置全部窗口": "Bring All to Front",
+            "帮助": "Help",
+            "%@ 帮助": "%@ Help",
+            "关于 %@": "About %@",
+            "检查更新…": "Check for Updates…",
+            "设置…": "Settings…",
+            "隐藏 %@": "Hide %@",
+            "隐藏其他": "Hide Others",
+            "全部显示": "Show All",
+            "退出 %@": "Quit %@",
+        ],
+        translations: [
+            .japanese: [
+                "编辑": "編集",
+                "撤销": "取り消す",
+                "重做": "やり直す",
+                "剪切": "カット",
+                "拷贝": "コピー",
+                "粘贴": "ペースト",
+                "删除": "削除",
+                "全选": "すべてを選択",
+                "窗口": "ウインドウ",
+                "最小化": "しまう",
+                "缩放": "拡大/縮小",
+                "关闭窗口": "ウインドウを閉じる",
+                "前置全部窗口": "すべてを手前に移動",
+                "帮助": "ヘルプ",
+                "%@ 帮助": "%@ ヘルプ",
+                "关于 %@": "%@ について",
+                "检查更新…": "アップデートを確認…",
+                "设置…": "設定…",
+                "隐藏 %@": "%@ を非表示",
+                "隐藏其他": "ほかを非表示",
+                "全部显示": "すべてを表示",
+                "退出 %@": "%@ を終了",
+            ],
+            .hungarian: [
+                "编辑": "Szerkesztés",
+                "撤销": "Visszavonás",
+                "重做": "Újra",
+                "剪切": "Kivágás",
+                "拷贝": "Másolás",
+                "粘贴": "Beillesztés",
+                "删除": "Törlés",
+                "全选": "Összes kijelölése",
+                "窗口": "Ablak",
+                "最小化": "Kis méret",
+                "缩放": "Nagyítás",
+                "关闭窗口": "Ablak bezárása",
+                "前置全部窗口": "Összes előtérbe hozása",
+                "帮助": "Súgó",
+                "%@ 帮助": "%@ súgó",
+                "关于 %@": "A(z) %@ névjegye",
+                "检查更新…": "Frissítések keresése…",
+                "设置…": "Beállítások…",
+                "隐藏 %@": "%@ elrejtése",
+                "隐藏其他": "Többi elrejtése",
+                "全部显示": "Összes megjelenítése",
+                "退出 %@": "Kilépés: %@",
+            ],
+        ]
+    )
+
+    static func localized(_ key: String, in locale: ModaLocale = .shared) -> String {
+        table.localized(key, in: locale)
+    }
+
+    static func format(_ key: String, in locale: ModaLocale = .shared, _ arguments: CVarArg...) -> String {
+        table.format(key, in: locale, arguments: arguments)
+    }
+}
+
 private enum ModaMenuAssociatedKeys {
     static let target: StaticString = "ModaKit.ModaMenuClosureTarget"
 }
@@ -84,23 +172,23 @@ public struct ModaAppMenuBuilder {
 
     public func buildMenuSet() -> ModaBuiltMainMenu {
         let mainMenu = NSMenu(), appMenu = makeAppMenu()
-        let editMenu = makeStandardMenu(locale.string("编辑", "Edit"), [
-            (locale.string("撤销", "Undo"), Selector(("undo:")), "z", [.command]),
-            (locale.string("重做", "Redo"), Selector(("redo:")), "z", [.command, .shift]), nil,
-            (locale.string("剪切", "Cut"), #selector(NSText.cut(_:)), "x", [.command]),
-            (locale.string("拷贝", "Copy"), #selector(NSText.copy(_:)), "c", [.command]),
-            (locale.string("粘贴", "Paste"), #selector(NSText.paste(_:)), "v", [.command]),
-            (locale.string("删除", "Delete"), #selector(NSText.delete(_:)), "", []),
-            (locale.string("全选", "Select All"), #selector(NSText.selectAll(_:)), "a", [.command]),
+        let editMenu = makeStandardMenu(ModaAppMenuLocalization.localized("编辑", in: locale), [
+            (ModaAppMenuLocalization.localized("撤销", in: locale), Selector(("undo:")), "z", [.command]),
+            (ModaAppMenuLocalization.localized("重做", in: locale), Selector(("redo:")), "z", [.command, .shift]), nil,
+            (ModaAppMenuLocalization.localized("剪切", in: locale), #selector(NSText.cut(_:)), "x", [.command]),
+            (ModaAppMenuLocalization.localized("拷贝", in: locale), #selector(NSText.copy(_:)), "c", [.command]),
+            (ModaAppMenuLocalization.localized("粘贴", in: locale), #selector(NSText.paste(_:)), "v", [.command]),
+            (ModaAppMenuLocalization.localized("删除", in: locale), #selector(NSText.delete(_:)), "", []),
+            (ModaAppMenuLocalization.localized("全选", in: locale), #selector(NSText.selectAll(_:)), "a", [.command]),
         ])
-        let windowMenu = makeStandardMenu(locale.string("窗口", "Window"), [
-            (locale.string("最小化", "Minimize"), #selector(NSWindow.performMiniaturize(_:)), "m", [.command]),
-            (locale.string("缩放", "Zoom"), #selector(NSWindow.performZoom(_:)), "", []),
-            (locale.string("关闭窗口", "Close Window"), #selector(NSWindow.performClose(_:)), "w", [.command]), nil,
-            (locale.string("前置全部窗口", "Bring All to Front"), #selector(NSApplication.arrangeInFront(_:)), "", []),
+        let windowMenu = makeStandardMenu(ModaAppMenuLocalization.localized("窗口", in: locale), [
+            (ModaAppMenuLocalization.localized("最小化", in: locale), #selector(NSWindow.performMiniaturize(_:)), "m", [.command]),
+            (ModaAppMenuLocalization.localized("缩放", in: locale), #selector(NSWindow.performZoom(_:)), "", []),
+            (ModaAppMenuLocalization.localized("关闭窗口", in: locale), #selector(NSWindow.performClose(_:)), "w", [.command]), nil,
+            (ModaAppMenuLocalization.localized("前置全部窗口", in: locale), #selector(NSApplication.arrangeInFront(_:)), "", []),
         ])
-        let helpMenu = NSMenu(title: locale.string("帮助", "Help"))
-        helpMenu.addItem(menuItem(locale.string("\(appName) 帮助", "\(appName) Help"),
+        let helpMenu = NSMenu(title: ModaAppMenuLocalization.localized("帮助", in: locale))
+        helpMenu.addItem(menuItem(ModaAppMenuLocalization.format("%@ 帮助", in: locale, appName),
                                   selector: #selector(NSApplication.showHelp(_:)), closure: onHelp))
         if !helpMenuItems.isEmpty { helpMenu.addItem(.separator()); helpMenuItems.forEach { helpMenu.addItem(makeItem($0)) } }
 
@@ -123,20 +211,20 @@ public struct ModaAppMenuBuilder {
 
     private func makeAppMenu() -> NSMenu {
         let menu = NSMenu(title: appName)
-        menu.addItem(menuItem(locale.string("关于 \(appName)", "About \(appName)"),
+        menu.addItem(menuItem(ModaAppMenuLocalization.format("关于 %@", in: locale, appName),
                               selector: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), closure: onAbout))
-        if let onCheckForUpdates { menu.addItem(menuItem(locale.string("检查更新…", "Check for Updates…"), closure: onCheckForUpdates)) }
+        if let onCheckForUpdates { menu.addItem(menuItem(ModaAppMenuLocalization.localized("检查更新…", in: locale), closure: onCheckForUpdates)) }
         appMenuExtras.forEach { menu.addItem(makeItem($0)) }
         if includeSettingsItem {
             menu.addItem(.separator())
-            menu.addItem(menuItem(locale.string("设置…", "Settings…"), key: ",", isEnabled: onSettings != nil, closure: onSettings))
+            menu.addItem(menuItem(ModaAppMenuLocalization.localized("设置…", in: locale), key: ",", isEnabled: onSettings != nil, closure: onSettings))
         }
         menu.addItem(.separator())
-        menu.addItem(menuItem(locale.string("隐藏 \(appName)", "Hide \(appName)"), key: "h", selector: #selector(NSApplication.hide(_:))))
-        menu.addItem(menuItem(locale.string("隐藏其他", "Hide Others"), key: "h", mods: [.option, .command], selector: #selector(NSApplication.hideOtherApplications(_:))))
-        menu.addItem(menuItem(locale.string("全部显示", "Show All"), selector: #selector(NSApplication.unhideAllApplications(_:))))
+        menu.addItem(menuItem(ModaAppMenuLocalization.format("隐藏 %@", in: locale, appName), key: "h", selector: #selector(NSApplication.hide(_:))))
+        menu.addItem(menuItem(ModaAppMenuLocalization.localized("隐藏其他", in: locale), key: "h", mods: [.option, .command], selector: #selector(NSApplication.hideOtherApplications(_:))))
+        menu.addItem(menuItem(ModaAppMenuLocalization.localized("全部显示", in: locale), selector: #selector(NSApplication.unhideAllApplications(_:))))
         menu.addItem(.separator())
-        menu.addItem(menuItem(locale.string("退出 \(appName)", "Quit \(appName)"), key: "q",
+        menu.addItem(menuItem(ModaAppMenuLocalization.format("退出 %@", in: locale, appName), key: "q",
                               selector: #selector(NSApplication.terminate(_:)), closure: onQuit))
         return menu
     }

@@ -622,6 +622,7 @@ public actor ModaEcosystemRemoteCatalog {
             productSuffix: parts.suffix,
             summaryEN: remote.summary,
             summaryZH: summaryZH.isEmpty ? remote.summary : summaryZH,
+            localizedSummaries: remote.localizedSummaries,
             symbolName: "app.badge",
             iconResourceName: "moda-icon-\(slug)",
             iconURL: remote.iconURL,

@@ -239,7 +239,7 @@ private struct RecorderControlContent: View {
         if title.isEmpty {
             return stateText
         }
-        let separator = locale.string("，", ", ")
+        let separator = ModaHotKeyLocalization.localized("，", in: locale)
         return "\(title)\(separator)\(stateText)"
     }
 
@@ -257,7 +257,7 @@ private struct RecorderControlContent: View {
         if title.isEmpty {
             return ModaHotKeyLocalization.localized("清除快捷键", in: locale)
         }
-        return locale.string("清除\(title)快捷键", "Clear \(title) shortcut")
+        return ModaHotKeyLocalization.format("清除%@快捷键", in: locale, title)
     }
 }
 

@@ -968,3 +968,32 @@ private final class MenuCaptureRecorder: @unchecked Sendable {
         }
     }
 }
+
+@Suite("ModaDesignMultilingual")
+struct ModaDesignMultilingualTests {
+    @Test("ModaDesignLocalization has complete ja/hu translations and ModaLanguageRow respects supportedLanguages")
+    @MainActor
+    func designLocalizationCompleteness() {
+        let english = ModaDesignLocalization.table.english
+        for lang in [ModaLanguage.japanese, .hungarian] {
+            let table = ModaDesignLocalization.table.translations[lang] ?? [:]
+            for key in english.keys {
+                #expect(table[key].map { !$0.isEmpty } == true, "Missing \(lang.rawValue) for '\(key)'")
+            }
+        }
+        let suite = "ModaDesignL10n.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let locale = ModaLocale(
+            defaults: defaults,
+            preferredLanguages: { ["ja-JP"] },
+            observeSystemLocaleChanges: false,
+            supportedLanguages: ModaLanguage.allConcrete
+        )
+        #expect(ModaDesignLocalization.localized("更多 Moda 应用", in: locale) == "その他の Moda アプリ")
+        _ = ModaLanguageRow(locale: locale, symbol: "globe").body
+        locale.preference = .hungarian
+        #expect(ModaDesignLocalization.localized("更多 Moda 应用", in: locale) == "További Moda appok")
+        _ = ModaLanguageRow(locale: locale, symbol: "globe").body
+    }
+}

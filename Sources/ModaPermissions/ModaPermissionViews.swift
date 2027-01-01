@@ -259,13 +259,17 @@ public struct ModaAccessGuideCard: View {
             : ModaPermissionsLocalization.localized("需要系统授权", in: locale)
         let resolvedSummary = summary ?? (
             pane == .protection
-                ? locale.string(
-                    "在「\(pane.title(in: locale))」中为 \(appName) 开启完整权限，以便正常使用全部功能。",
-                    "Allow full access for \(appName) in \(pane.title(in: locale)) to use all features."
+                ? ModaPermissionsLocalization.format(
+                    "在「%@」中为 %@ 开启完整权限，以便正常使用全部功能。",
+                    in: locale,
+                    pane.title(in: locale),
+                    appName
                 )
-                : locale.string(
-                    "在「\(pane.title(in: locale))」中允许 \(appName)，以便正常使用全部功能。",
-                    "Allow \(appName) in \(pane.title(in: locale)) to use all features."
+                : ModaPermissionsLocalization.format(
+                    "在「%@」中允许 %@，以便正常使用全部功能。",
+                    in: locale,
+                    pane.title(in: locale),
+                    appName
                 )
         )
         self.init(

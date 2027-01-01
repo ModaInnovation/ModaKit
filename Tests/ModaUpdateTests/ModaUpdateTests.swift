@@ -647,3 +647,38 @@ struct ModaUpdateTests {
         #expect(center.progress == 1)
     }
 }
+
+@Suite("ModaUpdateMultilingual")
+struct ModaUpdateMultilingualTests {
+    @Test("ModaUpdateLocalization has complete ja/hu translations with matching specifiers")
+    func updateLocalizationCompleteness() {
+        let regex = try! NSRegularExpression(pattern: #"%(?:[0-9]+\$)?(?:%%|ld|lld|lu|d|u|f|g|@|s)"#)
+        func specs(_ s: String) -> [String] {
+            regex.matches(in: s, range: NSRange(s.startIndex..., in: s)).compactMap {
+                Range($0.range, in: s).map { String(s[$0]) }
+            }.sorted()
+        }
+        for lang in [ModaLanguage.japanese, .hungarian] {
+            let table = ModaUpdateLocalization.table.translations[lang] ?? [:]
+            for (key, enValue) in ModaUpdateLocalization.table.english {
+                let value = table[key] ?? ""
+                #expect(!value.isEmpty, "Missing \(lang.rawValue) for '\(key)'")
+                #expect(specs(value) == specs(enValue), "Specifier mismatch \(lang.rawValue) for '\(key)'")
+            }
+        }
+        let ja = ModaLocale(
+            defaults: UserDefaults(suiteName: "ModaUpdateTests.ja.\(UUID().uuidString)")!,
+            preferredLanguages: { ["ja-JP"] },
+            observeSystemLocaleChanges: false,
+            supportedLanguages: ModaLanguage.allConcrete
+        )
+        let hu = ModaLocale(
+            defaults: UserDefaults(suiteName: "ModaUpdateTests.hu.\(UUID().uuidString)")!,
+            preferredLanguages: { ["hu-HU"] },
+            observeSystemLocaleChanges: false,
+            supportedLanguages: ModaLanguage.allConcrete
+        )
+        #expect(ModaUpdateLocalization.format("发现新版本 %@", in: ja, "2.0.0") == "新バージョン 2.0.0 が利用可能です")
+        #expect(ModaUpdateLocalization.format("发现新版本 %@", in: hu, "2.0.0") == "Új verzió érhető el: 2.0.0")
+    }
+}

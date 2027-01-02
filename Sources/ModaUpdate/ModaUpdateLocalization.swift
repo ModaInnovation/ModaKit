@@ -37,7 +37,7 @@ public enum ModaUpdateLocalization {
             "另一个更新操作正在进行": "Another update operation is in progress",
             "无法创建更新锁，请检查权限后重试": "Unable to acquire update lock. Check permissions and try again.",
             "更新配置缺失或无效：%@": "Update configuration is missing or invalid: %@",
-            "自动检测更新时会附带应用版本、macOS 主次版本、芯片架构与界面语言（不含个人或硬件信息）；关闭后不再自动联网检测。": "Automatic update checks include the app version, macOS major.minor version, architecture, and interface language (no personal or hardware details). Turn off to stop automatic update requests.",
+            "自动检测更新时会附带应用版本、macOS 主次版本、芯片架构、界面语言，以及不含设备 ID 的周期活跃与安装周计数（不含个人或硬件信息）；关闭后不再自动联网检测。": "Automatic update checks include the app version, macOS major.minor version, architecture, interface language, and device-ID-free period activity and install-week flags (no personal or hardware details). Turn off to stop automatic update requests.",
         ],
         translations: [
             .japanese: [
@@ -73,7 +73,7 @@ public enum ModaUpdateLocalization {
                 "另一个更新操作正在进行": "別のアップデート処理が実行中です",
                 "无法创建更新锁，请检查权限后重试": "アップデートロックを取得できません。権限を確認して再試行してください。",
                 "更新配置缺失或无效：%@": "アップデート設定が見つからないか無効です：%@",
-                "自动检测更新时会附带应用版本、macOS 主次版本、芯片架构与界面语言（不含个人或硬件信息）；关闭后不再自动联网检测。": "自動確認では、アプリバージョン、macOS のメジャー/マイナーバージョン、アーキテクチャ、表示言語を送信します（個人情報やハードウェア情報は含まれません）。オフにすると自動通信を停止します。",
+                "自动检测更新时会附带应用版本、macOS 主次版本、芯片架构、界面语言，以及不含设备 ID 的周期活跃与安装周计数（不含个人或硬件信息）；关闭后不再自动联网检测。": "自動確認では、アプリバージョン、macOS のメジャー/マイナーバージョン、アーキテクチャ、表示言語、および端末 ID を含まない期間アクティブ・インストール週フラグを送信します（個人情報やハードウェア情報は含まれません）。オフにすると自動通信を停止します。",
             ],
             .hungarian: [
                 "软件更新": "Szoftverfrissítések",
@@ -108,7 +108,7 @@ public enum ModaUpdateLocalization {
                 "另一个更新操作正在进行": "Egy másik frissítési művelet már folyamatban van",
                 "无法创建更新锁，请检查权限后重试": "Nem sikerült létrehozni a frissítési zárolást. Ellenőrizze a jogosultságokat, majd próbálja újra.",
                 "更新配置缺失或无效：%@": "A frissítési beállítás hiányzik vagy érvénytelen: %@",
-                "自动检测更新时会附带应用版本、macOS 主次版本、芯片架构与界面语言（不含个人或硬件信息）；关闭后不再自动联网检测。": "Az automatikus frissítésellenőrzés tartalmazza az alkalmazás verzióját, a macOS fő- és alverzióját, az architektúrát és a felület nyelvét (személyes vagy hardveradatok nélkül). Kikapcsolva nem történik automatikus kérés.",
+                "自动检测更新时会附带应用版本、macOS 主次版本、芯片架构、界面语言，以及不含设备 ID 的周期活跃与安装周计数（不含个人或硬件信息）；关闭后不再自动联网检测。": "Az automatikus frissítésellenőrzés tartalmazza az alkalmazás verzióját, a macOS fő- és alverzióját, az architektúrát, a felület nyelvét, valamint eszközazonosító nélküli időszakos aktivitási és telepítési heti jelzőket (személyes vagy hardveradatok nélkül). Kikapcsolva nem történik automatikus kérés.",
             ],
         ]
     )

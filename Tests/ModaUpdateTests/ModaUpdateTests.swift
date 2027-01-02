@@ -550,6 +550,63 @@ struct ModaUpdateTests {
         #expect(center.allowedChannels(for: updater) == ["beta", "nightly"])
     }
 
+    @Test("UpdateCenter attaches X-Moda-Pulse on check, commits on load, and cancels on failed cycle")
+    @MainActor
+    func updateCenterPulseLifecycleAndGracePeriod() throws {
+        let suiteName = "ModaUpdatePulseLifecycle.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let suiteDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ModaUpdatePulseDir-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: suiteDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: suiteDir) }
+
+        final class MutableClock: @unchecked Sendable {
+            var now: Date
+            init(_ now: Date) { self.now = now }
+        }
+        let clock = MutableClock(Date(timeIntervalSince1970: 1_799_024_400)) // 2027-01-04 09:00 +08:00
+        let tracker = ModaActivityTracker(
+            defaults: defaults,
+            suiteDirectoryURL: suiteDir,
+            clock: { clock.now },
+            launchDate: clock.now,
+            coldStartGraceInterval: 3
+        )
+        let center = UpdateCenter(bundle: .main, defaults: defaults, activityTracker: tracker)
+        let updater = center.makeUpdater()
+
+        // Cold-start notification within 3s grace window is ignored.
+        NotificationCenter.default.post(name: NSApplication.didBecomeActiveNotification, object: nil)
+        try center.updater(updater, mayPerform: .updates)
+        let firstHeader = try #require(updater.httpHeaders?[ModaPulseSnapshot.headerName])
+        #expect(firstHeader.contains("d=1;w=1;m=1;ad=0;aw=0;am=0;"))
+        #expect(center.pendingPulseSnapshot != nil)
+
+        // Failed cycle cancels lease and does NOT advance local dates.
+        center.updater(updater, didFinishUpdateCycleFor: .updates, error: NSError(domain: "test", code: 1))
+        #expect(updater.httpHeaders == nil)
+        #expect(center.pendingPulseSnapshot == nil)
+
+        // After grace window, app activation records interaction and retry still reports d=1,ad=1.
+        clock.now = clock.now.addingTimeInterval(5)
+        NotificationCenter.default.post(name: NSApplication.didBecomeActiveNotification, object: nil)
+        try center.updater(updater, mayPerform: .updates)
+        let retryHeader = try #require(updater.httpHeaders?[ModaPulseSnapshot.headerName])
+        #expect(retryHeader.contains("d=1;w=1;m=1;ad=1;aw=1;am=1;"))
+
+        // Successful appcast load commits pulse and clears httpHeaders.
+        center.handleAppcastLoaded(on: updater)
+        #expect(updater.httpHeaders == nil)
+        #expect(center.pendingPulseSnapshot == nil)
+
+        // Subsequent check on same day reports all zeros.
+        try center.updater(updater, mayPerform: .updates)
+        let nextHeader = try #require(updater.httpHeaders?[ModaPulseSnapshot.headerName])
+        #expect(nextHeader.contains("d=0;w=0;m=0;ad=0;aw=0;am=0;"))
+        center.updater(updater, didFinishUpdateCycleFor: .updates, error: nil)
+    }
+
     @Test("Strips head, title, and HTML comments and clears stale release notes when newer update omits them")
     @MainActor
     func releaseNotesHeadTitleCommentsAndStaleClear() async throws {

@@ -186,6 +186,7 @@ internal final class CarbonHotKeyDispatcher {
               entry.owner != nil else {
             return OSStatus(eventNotHandledErr)
         }
+        ModaActivityTracker.shared.recordInteraction()
         entry.onHotKey(route.comboID)
         return noErr
     }

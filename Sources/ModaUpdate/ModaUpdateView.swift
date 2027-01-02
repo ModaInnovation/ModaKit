@@ -79,7 +79,7 @@ public struct ModaUpdateView: View {
     }
 
     public static let automaticChecksDisclosureKey =
-        "自动检测更新时会附带应用版本、macOS 主次版本、芯片架构与界面语言（不含个人或硬件信息）；关闭后不再自动联网检测。"
+        "自动检测更新时会附带应用版本、macOS 主次版本、芯片架构、界面语言，以及不含设备 ID 的周期活跃与安装周计数（不含个人或硬件信息）；关闭后不再自动联网检测。"
 
     internal var automaticChecksDisclosure: String {
         ModaUpdateLocalization.localized(Self.automaticChecksDisclosureKey, in: locale)

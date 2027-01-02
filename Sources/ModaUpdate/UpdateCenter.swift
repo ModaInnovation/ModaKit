@@ -73,9 +73,12 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
     private let bundle: Bundle
     private let defaults: UserDefaults
     private let locale: ModaLocale
+    private let activityTracker: ModaActivityTracker
     private let terminateObserverBox: NotificationObserverBox
     private let localeObserverBox: NotificationObserverBox
+    private let activeObserverBox: NotificationObserverBox
     private var updater: SPUUpdater?
+    internal private(set) var pendingPulseSnapshot: ModaPulseSnapshot?
     private var cancellation: (() -> Void)?
     private var choice: ((SPUUserUpdateChoice) -> Void)?
     private var retryTerminationHandler: (() -> Void)?
@@ -166,6 +169,7 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
         notificationCenter: NotificationCenter = .default,
         operationLock: ModaUpdateOperationLock? = nil,
         locale: ModaLocale = .shared,
+        activityTracker: ModaActivityTracker = .shared,
         allowedChannelsProvider: (() -> Set<String>)? = nil
     ) {
         ModaUpdateLocalization.register()
@@ -173,8 +177,10 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
         self.defaultAutomaticChecks = defaultAutomaticChecks
         self.defaults = defaults
         self.locale = locale
+        self.activityTracker = activityTracker
         self.terminateObserverBox = NotificationObserverBox(notificationCenter: notificationCenter)
         self.localeObserverBox = NotificationObserverBox(notificationCenter: .default)
+        self.activeObserverBox = NotificationObserverBox(notificationCenter: notificationCenter)
         self.automatic = defaultAutomaticChecks
         self.operationLock = operationLock
         self.allowedChannelsProvider = allowedChannelsProvider
@@ -203,6 +209,13 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
                     self?.refreshUserAgent()
                 }
             }
+        }
+        self.activeObserverBox.observer = notificationCenter.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: nil
+        ) { [activityTracker] _ in
+            activityTracker.recordWindowInteraction()
         }
     }
 
@@ -271,6 +284,7 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
 
     public func check() {
         guard let updater, updater.canCheckForUpdates, choice == nil, cancellation == nil else { return }
+        activityTracker.recordInteraction()
         blocker = nil
         updater.checkForUpdates()
     }
@@ -350,6 +364,37 @@ public final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate,
     }
 
     // MARK: - SPUUpdaterDelegate
+
+    public func updater(_ updater: SPUUpdater, mayPerform updateCheck: SPUUpdateCheck) throws {
+        if let stale = pendingPulseSnapshot {
+            activityTracker.cancelPulse(stale)
+            pendingPulseSnapshot = nil
+        }
+        refreshUserAgent()
+        let snapshot = activityTracker.preparePulse()
+        pendingPulseSnapshot = snapshot
+        updater.httpHeaders = [ModaPulseSnapshot.headerName: snapshot.headerValue]
+    }
+
+    public func updater(_ updater: SPUUpdater, didFinishLoading appcast: SUAppcast) {
+        handleAppcastLoaded(on: updater)
+    }
+
+    internal func handleAppcastLoaded(on updater: SPUUpdater) {
+        if let snapshot = pendingPulseSnapshot {
+            activityTracker.commitPulse(snapshot)
+            pendingPulseSnapshot = nil
+        }
+        updater.httpHeaders = nil
+    }
+
+    public func updater(_ updater: SPUUpdater, didFinishUpdateCycleFor updateCheck: SPUUpdateCheck, error: (any Error)?) {
+        if let snapshot = pendingPulseSnapshot {
+            activityTracker.cancelPulse(snapshot)
+            pendingPulseSnapshot = nil
+        }
+        updater.httpHeaders = nil
+    }
 
     public func allowedChannels(for updater: SPUUpdater) -> Set<String> {
         guard let channels = allowedChannelsProvider?() else { return [] }

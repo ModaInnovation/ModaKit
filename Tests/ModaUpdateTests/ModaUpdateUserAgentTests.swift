@@ -444,8 +444,8 @@ struct ModaUpdateUserAgentTests {
         defer { enDefaults.removePersistentDomain(forName: enSuite) }
         let center = UpdateCenter(bundle: .main)
 
-        let expectedZh = "自动检测更新时会附带应用版本、macOS 主次版本、芯片架构与界面语言（不含个人或硬件信息）；关闭后不再自动联网检测。"
-        let expectedEn = "Automatic update checks include the app version, macOS major.minor version, architecture, and interface language (no personal or hardware details). Turn off to stop automatic update requests."
+        let expectedZh = "自动检测更新时会附带应用版本、macOS 主次版本、芯片架构、界面语言，以及不含设备 ID 的周期活跃与安装周计数（不含个人或硬件信息）；关闭后不再自动联网检测。"
+        let expectedEn = "Automatic update checks include the app version, macOS major.minor version, architecture, interface language, and device-ID-free period activity and install-week flags (no personal or hardware details). Turn off to stop automatic update requests."
 
         let zhView = ModaUpdateView(productSuffix: "Shot", center: center, autoStart: false, locale: zh)
         let enView = ModaUpdateView(productSuffix: "Shot", center: center, autoStart: false, locale: en)

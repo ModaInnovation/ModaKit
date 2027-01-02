@@ -60,6 +60,7 @@ public final class WindowActivationCoordinator {
             windows[id] = WindowEntry(window: window, closeObserver: observer)
         }
         promoteIfNeeded(activate: activate)
+        ModaActivityTracker.shared.recordWindowInteraction()
     }
 
     public func unregister(_ window: NSWindow) {
@@ -74,6 +75,7 @@ public final class WindowActivationCoordinator {
         pruneReleasedWindows(updatePolicyIfEmpty: false)
         tokens.insert(token)
         promoteIfNeeded(activate: activate)
+        ModaActivityTracker.shared.recordWindowInteraction()
     }
 
     public func unregister(token: AnyHashable) {
